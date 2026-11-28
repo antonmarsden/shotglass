@@ -1996,7 +1996,7 @@ impl Player {
                 });
                 return;
             }
-            Command::HideLayer { id } | Command::SoloLayer { id }
+            Command::HideLayer { layer: id } | Command::SoloLayer { layer: id }
                 if !self
                     .movie
                     .as_ref()
@@ -2004,12 +2004,12 @@ impl Player {
             {
                 Err(format!("no layer \"{id}\""))
             }
-            Command::HideLayer { id } => {
+            Command::HideLayer { layer: id } => {
                 self.layer_mute.insert(id);
                 self.apply_hidden();
                 Ok(Value::Null)
             }
-            Command::SoloLayer { id } => {
+            Command::SoloLayer { layer: id } => {
                 self.layer_solo = Some(id);
                 self.apply_hidden();
                 Ok(Value::Null)

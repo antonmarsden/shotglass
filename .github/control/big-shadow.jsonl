@@ -1,0 +1,20 @@
+# CI smoke script for the player control channel (#146), run on llvmpipe:
+# behaviour only (timings mean nothing on software OpenGL).
+{"id": "ready", "cmd": "wait", "until": "ready", "timeout": 120}
+{"id": "reset", "cmd": "stats", "reset": true}
+{"id": "play", "cmd": "play"}
+{"id": "to-frame-30", "cmd": "wait", "until": "frame", "frame": 30, "timeout": 120}
+{"id": "pause", "cmd": "pause"}
+# Playing never loads a texture or footage frame on the spot, or catches a buffer up.
+{"cmd": "expect", "stat": "blocking_texture_loads", "max": 0}
+{"cmd": "expect", "stat": "blocking_footage_loads", "max": 0}
+{"cmd": "expect", "stat": "blocking_catchups", "max": 0}
+{"cmd": "expect", "stat": "frames_rendered", "min": 1}
+{"cmd": "expect", "stat": "playing", "max": 0}
+{"id": "scrub", "cmd": "scrub", "from": 1, "to": 6, "duration": 1}
+{"id": "settle", "cmd": "wait", "until": "ready", "timeout": 120}
+{"cmd": "expect", "stat": "scrub_exact_frames", "min": 1}
+{"id": "seek", "cmd": "seek", "frame": 90}
+{"cmd": "expect", "stat": "frame", "min": 90, "max": 90}
+{"id": "shot", "cmd": "screenshot", "path": "control-big-shadow-90.png"}
+{"cmd": "expect", "stat": "compile_failures", "max": 0}

@@ -1,0 +1,12 @@
+# CI smoke script: the player's layer mute / solo through the control channel (#146).
+{"cmd": "wait", "until": "ready", "timeout": 120}
+{"cmd": "seek", "t": 1.0}
+{"cmd": "solo_layer", "layer": "title"}
+{"cmd": "wait", "until": "ready", "timeout": 120}
+{"cmd": "screenshot", "path": "control-layers-solo-title.png"}
+{"cmd": "show_all"}
+{"cmd": "hide_layer", "layer": "vignette"}
+{"cmd": "screenshot", "path": "control-layers-no-vignette.png"}
+{"cmd": "show_all"}
+{"cmd": "screenshot", "path": "control-layers-all.png"}
+{"cmd": "expect", "stat": "compile_failures", "max": 0}

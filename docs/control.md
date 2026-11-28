@@ -59,7 +59,7 @@ a new protocol version.
 | `seek` | `t` (seconds) or `frame` | Moves the playhead. The reply gives where it landed. |
 | `scrub` | `from`, `to`, `duration` (s, default 1) | Drags the timeline from `from` to `to`, the same way the mouse does (scrub preview, #137). If the film was playing, it plays again after the release. |
 | `wait` | `seconds`, or `until` + `timeout` (s, default 30) | `until`: `"ready"` (shaders compiled, textures loaded, buffers caught up and the exact frame drawn), `"reloaded"` (the next reload that works), `"frame"` with `frame: n` (the playhead reaches n, or a loop film wraps), `"end"`. |
-| `hide_layer` / `solo_layer` | `id` | The player's layer mute and solo. Only the preview changes, never an export. |
+| `hide_layer` / `solo_layer` | `layer` (its id) | The player's layer mute and solo. Only the preview changes, never an export. |
 | `show_all` | | Clears mutes and solo. |
 | `screenshot` | `path` | Draws the frame under the playhead and saves it as a PNG: the film's picture at the current render scale, without the UI. The reply gives `w`, `h`, `t` and `frame`. |
 | `stats` | `reset` (bool) | Replies with the stats below. `reset` starts the counters and samples from zero again after this reply. |
@@ -118,3 +118,6 @@ scripts to check what happens, not how fast.
   asks for.
 - With `--control` on, playback is the same: no extra passes, no waits. A screenshot
   only redraws the current frame once.
+
+CI runs the scripts in [`.github/control/`](../.github/control/) on llvmpipe under Xvfb
+(behaviour only) and uploads their reports and screenshots with the demo strip.

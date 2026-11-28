@@ -76,10 +76,10 @@ pub enum Command {
         timeout: Option<f64>,
     },
     HideLayer {
-        id: String,
+        layer: String,
     },
     SoloLayer {
-        id: String,
+        layer: String,
     },
     ShowAll,
     Screenshot {
@@ -204,11 +204,12 @@ pub fn lookup<'a>(stats: &'a Value, name: &str) -> Option<&'a Value> {
     name.split('.').try_fold(stats, |v, k| v.get(k))
 }
 
-/// Judge an `expect`: Ok(value) or Err(message).
+/// Judge an `expect`: Ok(value) or Err(message). Booleans count as 0 / 1.
 pub fn judge(stats: &Value, stat: &str, min: Option<f64>, max: Option<f64>) -> Result<f64, String> {
-    let v = lookup(stats, stat)
-        .ok_or_else(|| format!("no stat named `{stat}`"))?
+    let v = lookup(stats, stat).ok_or_else(|| format!("no stat named `{stat}`"))?;
+    let v = v
         .as_f64()
+        .or_else(|| v.as_bool().map(|b| f64::from(u8::from(b))))
         .ok_or_else(|| format!("`{stat}` isn't a number"))?;
     if let Some(lo) = min
         && v < lo
@@ -565,6 +566,10 @@ mod tests {
     fn expect_judges_dotted_stats() {
         let s = json!({ "drops": 0, "gpu_ms": { "p95": 12.5 }, "renderer": "x" });
         assert_eq!(judge(&s, "drops", None, Some(0.0)), Ok(0.0));
+        assert_eq!(
+            judge(&json!({ "playing": true }), "playing", Some(1.0), None),
+            Ok(1.0)
+        );
         assert!(
             judge(&s, "gpu_ms.p95", None, Some(10.0))
                 .unwrap_err()
