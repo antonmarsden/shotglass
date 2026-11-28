@@ -15,6 +15,10 @@ shotglass play movies/big-shadow --script check.jsonl --report out.json   # run 
   whole file is parsed first, so a typo fails before the window opens. Blank lines
   and lines starting with `#` or `//` are skipped. With `--control` too, the script
   runs first and then the channel takes over.
+- With `--control stdio`, closing stdin (end of file) quits the player, as the end
+  of a script does.
+- `tcp:` serves one client at a time; the next connection is served when the
+  current one closes. Each client gets a `hello`.
 - `--report` writes JSON when the player quits: the protocol version, `ok`, each
   command with its reply and how long it took (`ms`), and the final `stats`.
 - The exit code isn't zero if any command failed: a bad line, a failed `expect`, a

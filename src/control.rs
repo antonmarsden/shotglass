@@ -21,7 +21,8 @@ pub const PROTOCOL: u32 = 1;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Transport {
     Stdio,
-    /// `tcp:127.0.0.1:7777`: one client at a time; a new one replaces the last.
+    /// `tcp:127.0.0.1:7777`: one client at a time; the next connection is served
+    /// when the current one closes.
     Tcp(String),
 }
 
@@ -199,6 +200,12 @@ pub fn parse_line(line: &str) -> Result<Option<Request>, (Value, String)> {
     }
 }
 
+/// Has a `wait until frame` started at loop count `loops0` reached `target`? The
+/// playhead got there, or a loop film wrapped since (it passed every frame).
+pub fn frame_reached(target: u64, frame: u64, loops0: u64, loops: u64) -> bool {
+    loops > loops0 || frame >= target
+}
+
 /// Look up a dotted name (`gpu_ms.p95`) in a stats object.
 pub fn lookup<'a>(stats: &'a Value, name: &str) -> Option<&'a Value> {
     name.split('.').try_fold(stats, |v, k| v.get(k))
@@ -252,6 +259,9 @@ pub struct Control {
     script_done: bool,
     failed: bool,
     started: Instant,
+    /// The TCP transport's bound address (port 0 picks one).
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests
+    pub addr: Option<std::net::SocketAddr>,
 }
 
 enum Incoming {
@@ -273,6 +283,7 @@ impl Control {
     ) -> anyhow::Result<Control> {
         let (tx, rx) = channel();
         let mut out = None;
+        let mut addr = None;
         if let Some(path) = script {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| anyhow::anyhow!("couldn't read {}: {e}", path.display()))?;
@@ -313,9 +324,10 @@ impl Control {
                     wake();
                 });
             }
-            Some(Transport::Tcp(addr)) => {
-                let listener = std::net::TcpListener::bind(&addr)
-                    .map_err(|e| anyhow::anyhow!("--control tcp:{addr}: {e}"))?;
+            Some(Transport::Tcp(spec)) => {
+                let listener = std::net::TcpListener::bind(&spec)
+                    .map_err(|e| anyhow::anyhow!("--control tcp:{spec}: {e}"))?;
+                addr = Some(listener.local_addr()?);
                 eprintln!("control: listening on {}", listener.local_addr()?);
                 let (otx, orx) = channel::<String>();
                 let client: std::sync::Arc<std::sync::Mutex<Option<std::net::TcpStream>>> =
@@ -351,6 +363,7 @@ impl Control {
             script_done: false,
             failed: false,
             started: Instant::now(),
+            addr,
         };
         c.send(&hello());
         Ok(c)
@@ -481,9 +494,215 @@ fn read_lines(r: impl BufRead, tx: &Sender<Incoming>, wake: &impl Fn()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn cmd(s: &str) -> Command {
         parse_line(s).unwrap().unwrap().command
+    }
+
+    /// A fresh scratch folder under target/tmp for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp/control")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Poll `next` until a request arrives (the reader runs on a thread).
+    fn next_within(c: &mut Control, secs: u64) -> Option<Request> {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            if let Some(r) = c.next() {
+                return Some(r);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    fn read_json(r: &mut impl BufRead) -> Value {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+
+    #[test]
+    fn a_frame_wait_ends_at_the_frame_or_after_a_wrap() {
+        assert!(!frame_reached(30, 29, 0, 0));
+        assert!(frame_reached(30, 30, 0, 0));
+        assert!(frame_reached(30, 31, 0, 0));
+        // A loop film wrapped since the wait started: every frame was passed.
+        assert!(frame_reached(30, 2, 0, 1));
+        // Wraps before the wait started don't count (a bug: `loops() > 0`).
+        assert!(!frame_reached(30, 2, 3, 3));
+    }
+
+    #[test]
+    fn a_script_runs_in_order_then_ends_and_reports() {
+        let d = scratch("script");
+        let script = d.join("s.jsonl");
+        std::fs::write(
+            &script,
+            "# comment\n{\"id\":1,\"cmd\":\"play\"}\n\n// another\n{\"id\":2,\"cmd\":\"stats\"}\n{\"cmd\":\"quit\"}\n",
+        )
+        .unwrap();
+        let report = d.join("r.json");
+        let mut c = Control::start(None, Some(&script), Some(report.clone()), || {}).unwrap();
+        let names: Vec<_> = std::iter::from_fn(|| c.next()).collect();
+        assert_eq!(
+            names.iter().map(|r| r.command.name()).collect::<Vec<_>>(),
+            ["play", "stats", "quit"]
+        );
+        assert!(c.finished(), "a script ends after its last command");
+        assert!(c.next().is_none());
+        let t = Instant::now();
+        c.reply(&names[0], t, Ok(Value::Null));
+        c.reply(&names[1], t, Ok(json!({ "drops": 0 })));
+        assert!(!c.failed());
+        c.reply(&names[2], t, Err("boom".into()));
+        assert!(c.failed());
+        c.write_report(json!({ "frames_rendered": 3 })).unwrap();
+        let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(r["protocol"], json!(PROTOCOL));
+        assert_eq!(r["ok"], json!(false));
+        assert_eq!(r["stats"]["frames_rendered"], json!(3));
+        let steps = r["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["command"], json!("{\"id\":1,\"cmd\":\"play\"}"));
+        assert_eq!(steps[0]["reply"], json!({ "id": 1, "ok": true }));
+        assert_eq!(
+            steps[1]["reply"],
+            json!({ "id": 2, "ok": true, "drops": 0 })
+        );
+        assert_eq!(
+            steps[2]["reply"],
+            json!({ "id": null, "ok": false, "error": "boom" })
+        );
+        assert!(steps.iter().all(|s| s["ms"].as_f64().is_some()));
+    }
+
+    #[test]
+    fn a_bad_script_fails_at_start_with_its_line() {
+        let d = scratch("bad-script");
+        let script = d.join("s.jsonl");
+        std::fs::write(&script, "{\"cmd\":\"play\"}\n# ok\n{\"cmd\":\"seek\"}\n").unwrap();
+        let e = Control::start(None, Some(&script), None, || {})
+            .err()
+            .unwrap();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("s.jsonl:3:") && e.contains("`t` or `frame`"),
+            "{e}"
+        );
+        let e = Control::start(None, Some(&d.join("none.jsonl")), None, || {})
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains("couldn't read"));
+    }
+
+    #[test]
+    fn no_report_asked_writes_nothing() {
+        let d = scratch("no-report");
+        let script = d.join("s.jsonl");
+        std::fs::write(&script, "{\"cmd\":\"quit\"}\n").unwrap();
+        let c = Control::start(None, Some(&script), None, || {}).unwrap();
+        c.write_report(json!({})).unwrap();
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replies_merge_objects_and_wrap_other_values() {
+        let d = scratch("replies");
+        let script = d.join("s.jsonl");
+        std::fs::write(&script, "{\"id\":\"x\",\"cmd\":\"stats\"}\n").unwrap();
+        let report = d.join("r.json");
+        let mut c = Control::start(None, Some(&script), Some(report.clone()), || {}).unwrap();
+        let r = c.next().unwrap();
+        c.reply(&r, Instant::now(), Ok(json!(4.5)));
+        c.write_report(Value::Null).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(
+            v["steps"][0]["reply"],
+            json!({ "id": "x", "ok": true, "value": 4.5 })
+        );
+    }
+
+    #[test]
+    fn tcp_round_trips_and_serves_the_next_client() {
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = woke.clone();
+        let mut c = Control::start(
+            Some(Transport::Tcp("127.0.0.1:0".into())),
+            None,
+            None,
+            move || {
+                w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        let addr = c.addr.expect("a bound address");
+        for client in 0..2 {
+            let s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            let hello = read_json(&mut r);
+            assert_eq!(hello["event"], json!("hello"), "client {client}");
+            assert_eq!(hello["protocol"], json!(PROTOCOL));
+
+            writeln!(w, "{{\"id\":{client},\"cmd\":\"seek\",\"frame\":9}}").unwrap();
+            let req = next_within(&mut c, 10).expect("the command arrives");
+            assert_eq!(
+                req.command,
+                Command::Seek {
+                    t: None,
+                    frame: Some(9)
+                }
+            );
+            c.reply(&req, Instant::now(), Ok(json!({ "frame": 9 })));
+            assert_eq!(
+                read_json(&mut r),
+                json!({ "id": client, "ok": true, "frame": 9 })
+            );
+
+            // A bad line is answered by `next` with its id, and marks the session failed.
+            writeln!(w, "{{\"id\":\"bad\",\"cmd\":\"fly\"}}").unwrap();
+            let (until, steps) = (Instant::now() + Duration::from_secs(10), c.steps.len());
+            while c.steps.len() == steps && Instant::now() < until {
+                assert!(c.next().is_none());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(c.failed());
+            let bad = read_json(&mut r);
+            assert_eq!(
+                (bad["id"].clone(), bad["ok"].clone()),
+                (json!("bad"), json!(false))
+            );
+
+            c.event("reloaded", json!({ "reloads": 1 }));
+            assert_eq!(
+                read_json(&mut r),
+                json!({ "event": "reloaded", "reloads": 1 })
+            );
+            // Dropping both halves closes the connection: the next client is served.
+        }
+        assert!(woke.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+        assert!(
+            !c.finished(),
+            "a TCP channel doesn't end when a client leaves"
+        );
+    }
+
+    #[test]
+    fn tcp_reports_an_address_it_cant_bind() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let spec = format!("127.0.0.1:{}", taken.local_addr().unwrap().port());
+        let e = Control::start(Some(Transport::Tcp(spec.clone())), None, None, || {})
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains(&format!("tcp:{spec}")));
     }
 
     #[test]

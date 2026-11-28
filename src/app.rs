@@ -42,7 +42,25 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let failed = Arc::new(AtomicBool::new(false));
     let flag = failed.clone();
-    let mut control = Some(control);
+    // Start the channel before the window opens, so a bad script or an address
+    // that can't be bound fails at once. Lines that arrive before the first frame
+    // wait in the queue; the repaint hook is set once egui exists.
+    let ctx_slot: Arc<std::sync::OnceLock<egui::Context>> = Arc::default();
+    let mut control = if control.wanted() {
+        let slot = ctx_slot.clone();
+        Some(Control::start(
+            control.transport,
+            control.script.as_deref(),
+            control.report,
+            move || {
+                if let Some(ctx) = slot.get() {
+                    ctx.request_repaint();
+                }
+            },
+        )?)
+    } else {
+        None
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
@@ -55,16 +73,8 @@ pub fn run(
         options,
         Box::new(move |cc| {
             let mut app = Player::new(cc, path, start, scale).map_err(|e| format!("{e:#}"))?;
-            let opts = control.take().unwrap_or_default();
-            if opts.wanted() {
-                let ctx = cc.egui_ctx.clone();
-                let c = Control::start(
-                    opts.transport,
-                    opts.script.as_deref(),
-                    opts.report,
-                    move || ctx.request_repaint(),
-                )
-                .map_err(|e| format!("{e:#}"))?;
+            let _ = ctx_slot.set(cc.egui_ctx.clone());
+            if let Some(c) = control.take() {
                 app.control = Some(c);
                 app.control_failed = flag.clone();
             }
@@ -88,6 +98,8 @@ enum Op {
         /// When a `seconds` wait ends, or a `until` wait times out.
         deadline: Instant,
         reloads: u32,
+        /// The clock's loop count when the wait started (a loop film's wrap).
+        loops: u64,
     },
     Scrub {
         req: Request,
@@ -1993,6 +2005,7 @@ impl Player {
                     frame,
                     deadline: started + Duration::from_secs_f64(secs),
                     reloads: self.reloads,
+                    loops: self.clock.loops(),
                 });
                 return;
             }
@@ -2096,16 +2109,18 @@ impl Player {
                 frame,
                 deadline,
                 reloads,
+                loops,
             } => {
                 let done = match until {
                     None => Instant::now() >= deadline,
                     Some(Until::Ready) => self.is_ready(),
                     Some(Until::Reloaded) => self.reloads > reloads,
-                    Some(Until::Frame) => {
-                        let n = frame.unwrap_or(0);
-                        let looped = self.clock.loops() > 0;
-                        looped || self.current_frame() >= n
-                    }
+                    Some(Until::Frame) => control::frame_reached(
+                        frame.unwrap_or(0),
+                        self.current_frame(),
+                        loops,
+                        self.clock.loops(),
+                    ),
                     Some(Until::End) => {
                         !self.clock.playing()
                             && !self.catchup_paused
@@ -2129,6 +2144,7 @@ impl Player {
                         frame,
                         deadline,
                         reloads,
+                        loops,
                     })
                 }
             }
@@ -2258,16 +2274,16 @@ impl Player {
 
     /// Write the report once (on quit, or when the window closes).
     fn finish_control(&mut self) {
+        // A command still running gets its reply: it didn't finish.
+        if let Some(op) = self.op.take() {
+            let (Op::Wait { req, started, .. }
+            | Op::Scrub { req, started, .. }
+            | Op::Screenshot { req, started, .. }) = op;
+            let e = format!("the player quit while `{}` was running", req.command.name());
+            self.respond(&req, started, Err(e));
+        }
         let stats = self.stats();
         if let Some(c) = self.control.take() {
-            if let Some(op) = &self.op {
-                let req = match op {
-                    Op::Wait { req, .. } | Op::Scrub { req, .. } | Op::Screenshot { req, .. } => {
-                        req
-                    }
-                };
-                eprintln!("control: quit while `{}` was running", req.command.name());
-            }
             if c.failed() {
                 self.control_failed.store(true, Ordering::Relaxed);
             }
