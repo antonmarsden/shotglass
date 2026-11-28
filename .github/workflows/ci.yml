@@ -62,6 +62,12 @@ jobs:
           xvfb-run -a ./target/debug/shotglass check movies/big-shadow --web --size 320x180 --frames 1
           xvfb-run -a ./target/debug/shotglass strip movies/big-shadow --count 8 --size 320x180 --out strip.png
           xvfb-run -a ./target/debug/shotglass export movies/big-shadow --size 320x180 --out big-shadow.webm
+      - name: Player control channel smoke scripts (software OpenGL, behaviour only)
+        # The real player window under Xvfb, driven by .github/control/*.jsonl (#146):
+        # a failed command or expect exits non-zero. No sound card: the system clock.
+        run: |
+          xvfb-run -a ./target/debug/shotglass play movies/big-shadow --script .github/control/big-shadow.jsonl --report control-big-shadow.json
+          xvfb-run -a ./target/debug/shotglass play tests/films/layers --script .github/control/layers.jsonl --report control-layers.json
       - name: Strict GLSL check (glslang, no GPU) on the demo movie and the test films
         run: |
           ./target/debug/shotglass check movies/big-shadow --web --no-gpu
@@ -76,6 +82,8 @@ jobs:
           path: |
             strip.png
             big-shadow.webm
+            control-*.json
+            control-*.png
 
   windows:
     runs-on: windows-latest

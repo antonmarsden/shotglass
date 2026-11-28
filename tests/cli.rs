@@ -94,3 +94,40 @@ fn strict_counts_every_kind_of_warning() {
     assert!(!ok);
     assert!(stderr.contains("2 warning(s)"), "{stderr}");
 }
+
+/// `play --script/--control` problems fail before the player window opens, so
+/// these run without OpenGL (#146).
+#[test]
+fn play_refuses_a_bad_script_or_control_before_opening_a_window() {
+    let dir = root().join("target/tmp/cli-control");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("bad.jsonl");
+    std::fs::write(
+        &script,
+        "{\"cmd\":\"play\"}\n{\"cmd\":\"wait\",\"until\":\"soon\"}\n",
+    )
+    .unwrap();
+    let film = root().join("tests/films/layers");
+    let run = |extra: &[&std::ffi::OsStr]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_shotglass"))
+            .arg("play")
+            .arg(&film)
+            .args(extra)
+            .output()
+            .expect("couldn't run the shotglass binary");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, stderr) = run(&["--script".as_ref(), script.as_os_str()]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("bad.jsonl:2:") && stderr.contains("unknown variant `soon`"),
+        "{stderr}"
+    );
+    let (ok, stderr) = run(&["--control".as_ref(), "pipe".as_ref()]);
+    assert!(!ok);
+    assert!(stderr.contains("--control must be"), "{stderr}");
+}

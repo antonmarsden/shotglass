@@ -93,6 +93,7 @@ The detailed user documentation lives in [`docs/`](docs/):
 - [Sound](docs/sound.md): Music, per-shot sound and the mix pass, all synthesised on the GPU in GLSL.
 - [Loop films](docs/loop-films.md): Films that play forever (`loop = true`), Shadertoy-style, with a seamless picture and sound.
 - [The player](docs/player.md): The interactive player, avoiding frame drops, and how long films stay fast.
+- [Player control channel](docs/control.md): Driving the player from a script or another program (JSON lines over stdio or TCP): seek, scrub, wait, screenshots, playback stats and a report.
 - [Projects and libraries](docs/libraries.md): Projects (`shotglass.toml`), shared GLSL libraries, `shotglass.lock`, local overrides, licences, freezing and bundling.
 - [Testing GLSL and quality metrics](docs/testing-and-quality.md): `shotglass test` (GLSL unit/property tests, metric tests) and `shotglass quality` (picture and sound metrics with limits).
 - [Command line and export](docs/cli.md): Every `shotglass` command and its options, and exporting a film to video (WebM built in, other formats with ffmpeg).
