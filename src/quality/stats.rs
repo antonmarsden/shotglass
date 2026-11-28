@@ -168,6 +168,8 @@ pub struct FrameReport {
     pub index: usize,
     pub time: f32,
     pub frame: i32,
+    /// The shot's id; `"a>b"` in a transition from shot a to shot b.
+    pub shot: String,
     /// The film frames `@prev` and `@next` showed, when a metric read them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prev: Option<u64>,
@@ -175,6 +177,17 @@ pub struct FrameReport {
     pub next: Option<u64>,
     /// GPU time of the 1× render (`cost`); None without a GPU timer.
     pub cost_ms: Option<f32>,
+}
+
+/// Where a picture metric measured its largest value: the exact render frame.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Worst {
+    /// Index into `frames` (and the heatmap sheet).
+    pub index: usize,
+    pub frame: i32,
+    pub time: f32,
+    pub shot: String,
+    pub max: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -187,8 +200,14 @@ pub struct MetricReport {
     pub variants: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f64>,
-    /// Per frame, in `frames` order.
-    pub frames: Vec<Reduced>,
+    /// Per frame, in `frames` order; null where the metric was skipped (its other
+    /// frame is across a cut, and it doesn't set `cross_cuts`).
+    pub frames: Vec<Option<Reduced>>,
+    /// How many frames were skipped so.
+    pub skipped: usize,
+    /// Picture metrics: the sample with the largest measure, to revisit (#164).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst: Option<Worst>,
     pub total: Totals,
     /// Limits by stat name.
     pub limits: BTreeMap<String, Bound>,
@@ -287,11 +306,18 @@ impl MetricReport {
         let over = t
             .over
             .map_or(String::new(), |o| format!("  over {:.4}%", o * 100.0));
-        let at = self
-            .max_at
-            .map_or(String::new(), |s| format!(" at {s:.4}s"));
+        let at = match (&self.max_at, &self.worst) {
+            (Some(s), _) => format!(" at {s:.4}s"),
+            (None, Some(w)) => format!(" at frame {} ({:.4}s, {})", w.frame, w.time, w.shot),
+            _ => String::new(),
+        };
+        let skipped = if self.skipped > 0 {
+            format!("  skipped {} (cuts)", self.skipped)
+        } else {
+            String::new()
+        };
         println!(
-            "{:<5} {:<16} mean {:>10}  p95 {:>10}  max {:>10}{at}{over}  invalid {}   ({}{v})",
+            "{:<5} {:<16} mean {:>10}  p95 {:>10}  max {:>10}{at}{over}  invalid {}{skipped}   ({}{v})",
             if self.pass { "ok" } else { "FAIL" },
             self.name,
             fmt_opt(t.mean),
@@ -329,8 +355,8 @@ impl Report {
         for f in &self.frames {
             let cost = f.cost_ms.map_or("-".into(), |c| format!("{c:.2} ms"));
             println!(
-                "#{:<3} {:>7.2}s  frame {:<6} cost {cost}",
-                f.index, f.time, f.frame
+                "#{:<3} {:>7.2}s  frame {:<6} shot {:<12} cost {cost}",
+                f.index, f.time, f.frame, f.shot
             );
         }
         self.metrics.iter().for_each(MetricReport::print);
@@ -393,6 +419,7 @@ mod tests {
             range: (0.0, 1.0),
             threshold: Some(0.5),
             limits,
+            cross_cuts: false,
         }
     }
 

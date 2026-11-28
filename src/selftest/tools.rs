@@ -73,8 +73,11 @@ pub(super) fn quality_clicks(gl: &Gl, dir: &Path) -> Result<String> {
     }
     // Block 1 never sees the click: its largest is the film's start (silence before
     // sample 0, so 0.2·sin(2π·220/48000) ≈ 0.0058 at sample 1).
-    if c.frames[0].max.is_none_or(|x| x > 0.01) {
-        bail!("block 1 max {:?}: the step leaked into it", c.frames[0].max);
+    if c.frames[0].and_then(|f| f.max).is_none_or(|x| x > 0.01) {
+        bail!(
+            "block 1 max {:?}: the step leaked into it",
+            c.frames[0].and_then(|f| f.max)
+        );
     }
     if c.pass || rep.pass || !c.failures[0].starts_with("max 0.2") {
         bail!("failures: {:?}", c.failures);
@@ -235,7 +238,7 @@ duration=2
         bail!("frames (n, prev, next): {ends:?}, want {want:?}");
     }
     let flip = &rep.metrics[0];
-    let means: Vec<_> = flip.frames.iter().map(|f| f.mean).collect();
+    let means: Vec<_> = flip.frames.iter().map(|f| f.and_then(|f| f.mean)).collect();
     if means != [Some(2.0), Some(3.0), Some(1.0)] || flip.variants != ["frame", "prev", "next"] {
         bail!("flip: means {means:?}, variants {:?}", flip.variants);
     }
@@ -624,4 +627,95 @@ t/q.test.toml
         bail!("summary {sum:?}, expected 8 passed, 1 failed, 1 broken");
     }
     Ok(format!("{} cases", sum.passed + sum.failed + sum.broken))
+}
+
+/// Temporal metrics (#164): a 0.3 px line moving 0.37 px a frame, point-sampled in
+/// shot a (it pops between pixels: shimmer) and drawn with exact pixel coverage in
+/// shot b (the same motion, anti-aliased). A metric comparing the frame-to-frame change
+/// at 1× with that of the supersampled reference (`@prev_reference`) scores shot a
+/// worse; frame 30 (b's first, its `@prev` in a) is skipped by default and measured
+/// with `cross_cuts = true`; the worst sample names its frame and shot.
+pub(super) fn quality_temporal_alias(gl: &Gl, dir: &Path) -> Result<String> {
+    let line = "float X = 20.0 + 0.37 * float(iFrame);\n  float w = 64.0 / iResolution.x;";
+    let alias = "void mainMetric(out vec4 value, in vec2 fragCoord) {
+  vec2 uv = fragCoord / iResolution.xy;
+  float d = abs((getFrame(uv).r - getPrev(uv).r) - (getReference(uv).r - getPrevReference(uv).r));
+  value = vec4(vec3(d), d);
+}
+";
+    write(
+        dir,
+        &[
+            (
+                "point.glsl",
+                &scene(&format!(
+                    "{line}\n  fragColor = vec4(vec3(step(abs(uv.x * 64.0 - X), 0.15)), 1.0);"
+                )),
+            ),
+            (
+                "cover.glsl",
+                &scene(&format!(
+                    "{line}\n  float p0 = floor(uv.x * iResolution.x) * w;\n  \
+                     float c = max(0.0, min(p0 + w, X + 0.15) - max(p0, X - 0.15)) / w;\n  \
+                     fragColor = vec4(vec3(c), 1.0);"
+                )),
+            ),
+            ("q/alias.glsl", alias),
+            ("q/alias_x.glsl", alias),
+            (
+                "quality.toml",
+                "size = \"64x16\"\nreference = 8\n[[metric]]\nuse = \"q/alias.glsl\"\n\
+                 [[metric]]\nuse = \"q/alias_x.glsl\"\ncross_cuts = true\n",
+            ),
+        ],
+    )?;
+    let m = movie(
+        dir,
+        "shotglass = \"0.1.4\"\nfps = 30\n[[shot]]\nid=\"a\"\nscene=\"point.glsl\"\nduration=1\n\
+         [[shot]]\nid=\"b\"\nscene=\"cover.glsl\"\nduration=1\n",
+    )?;
+    strict_metrics(&m)?;
+    let cfg = crate::quality::Config::of_film(&m)?.ok_or_else(|| anyhow!("no quality.toml"))?;
+    let frames: Vec<u64> = (5..25).chain([30]).chain(35..55).collect();
+    let times: Vec<f32> = frames.iter().map(|&n| m.frame_time(n)).collect();
+    let rep = crate::quality::run(gl.clone(), &m, &cfg, &times, false)?;
+    let shots: Vec<&str> = rep.frames.iter().map(|f| f.shot.as_str()).collect();
+    if shots[0] != "a" || shots[20] != "b" || rep.frames[20].prev != Some(29) {
+        bail!(
+            "frame 30: shot {}, prev {:?}",
+            shots[20],
+            rep.frames[20].prev
+        );
+    }
+    let (a, x) = (&rep.metrics[0], &rep.metrics[1]);
+    if a.skipped != 1 || a.frames[20].is_some() || x.skipped != 0 || x.frames[20].is_none() {
+        bail!(
+            "skipped: {} (frame 30 {:?}), cross_cuts {}",
+            a.skipped,
+            a.frames[20],
+            x.skipped
+        );
+    }
+    if a.variants != ["frame", "reference", "prev", "prev_reference"] {
+        bail!("variants {:?}", a.variants);
+    }
+    let mean = |r: std::ops::Range<usize>| {
+        let v: Vec<f64> = a.frames[r]
+            .iter()
+            .map(|f| f.and_then(|f| f.mean).unwrap_or(0.0))
+            .collect();
+        v.iter().sum::<f64>() / v.len() as f64
+    };
+    let (point, cover) = (mean(0..20), mean(21..41));
+    if !(point > 4.0 * cover && point > 1e-3) {
+        bail!("shimmer {point:.6} vs anti-aliased {cover:.6}: want the shimmer clearly worse");
+    }
+    let w = a.worst.as_ref().ok_or_else(|| anyhow!("no worst sample"))?;
+    if w.shot != "a" || frames[w.index] != w.frame as u64 {
+        bail!("worst {w:?}");
+    }
+    Ok(format!(
+        "shimmer {point:.5} vs covered {cover:.5}; worst frame {}",
+        w.frame
+    ))
 }
