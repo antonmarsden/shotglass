@@ -95,6 +95,7 @@ impl Bound {
 struct RawConfig {
     count: Option<usize>,
     at: Option<Vec<toml::Value>>,
+    frames: Option<String>,
     size: Option<String>,
     reference: Option<u32>,
     #[serde(default)]
@@ -194,6 +195,9 @@ pub struct Config {
     /// `at = [...]`: explicit sample times (as `--at` spells them: seconds, `shot`,
     /// `shot+offset`), instead of `count` evenly spaced frames.
     pub at: Option<Vec<String>>,
+    /// `frames = "120..140"`: every film frame in the range (inclusive), instead of
+    /// `count` or `at` (#164: short-lived defects).
+    pub frames: Option<(u64, u64)>,
     pub size: (i32, i32),
     /// Supersampling factor N of `@reference` (N×N samples per pixel).
     pub reference: u32,
@@ -215,6 +219,9 @@ pub struct Metric {
     pub threshold: Option<f64>,
     /// Limits, by stat (mean, min, max, over, then percentiles).
     pub limits: Vec<(Stat, Bound)>,
+    /// `cross_cuts = true`: compare frames across cuts and transitions too (#164);
+    /// by default a sample whose other frame is in another shot is skipped.
+    pub cross_cuts: bool,
 }
 
 impl Metric {
@@ -364,9 +371,14 @@ pub fn parse_metric(t: &toml::Table, taken: &[Metric]) -> Result<Metric> {
             number(v).ok_or_else(|| anyhow!("metric \"{name}\": threshold must be a number"))?,
         ),
     };
+    let cross_cuts = match t.get("cross_cuts") {
+        None => false,
+        Some(toml::Value::Boolean(b)) => *b,
+        Some(_) => bail!("metric \"{name}\": cross_cuts must be true or false"),
+    };
     let mut limits = vec![];
     for (k, v) in t {
-        if ["use", "name", "params", "range", "threshold"].contains(&k.as_str()) {
+        if ["use", "name", "params", "range", "threshold", "cross_cuts"].contains(&k.as_str()) {
             continue;
         }
         let stat = Stat::parse(k).ok_or_else(|| {
@@ -389,6 +401,7 @@ pub fn parse_metric(t: &toml::Table, taken: &[Metric]) -> Result<Metric> {
         range,
         threshold,
         limits,
+        cross_cuts,
     })
 }
 
@@ -423,6 +436,13 @@ impl Config {
                     .collect::<Result<Vec<_>>>()?,
             ),
         };
+        let frames = match raw.frames.as_deref() {
+            None => None,
+            Some(_) if raw.count.is_some() || at.is_some() => {
+                bail!("set one of count, at and frames")
+            }
+            Some(f) => Some(parse_frames(f)?),
+        };
         if raw.metric.is_empty() && raw.sound.is_none() {
             bail!("nothing to measure: no [[metric]] entries and no [sound] table");
         }
@@ -439,12 +459,34 @@ impl Config {
         Ok(Config {
             count,
             at,
+            frames,
             size,
             reference,
             metrics,
             sound,
         })
     }
+}
+
+/// The most frames a `frames` range may hold.
+pub const MAX_FRAMES: u64 = 256;
+
+/// `"first..last"`: film frames, both included, at most `MAX_FRAMES`.
+pub fn parse_frames(s: &str) -> Result<(u64, u64)> {
+    let bad = || anyhow!("frames \"{s}\" must be \"first..last\" (film frames, both included)");
+    let (a, b) = s.split_once("..").ok_or_else(bad)?;
+    let a: u64 = a.trim().parse().map_err(|_| bad())?;
+    let b: u64 = b.trim().parse().map_err(|_| bad())?;
+    if b < a {
+        bail!("frames \"{s}\" must go up");
+    }
+    if b - a + 1 > MAX_FRAMES {
+        bail!(
+            "frames \"{s}\" is {} frames; at most {MAX_FRAMES}",
+            b - a + 1
+        );
+    }
+    Ok((a, b))
 }
 
 impl Config {
@@ -693,6 +735,49 @@ over = { max = 0.01 }
         let c = Config::parse("[[metric]]\nuse = \"q/m\"\n").unwrap();
         assert_eq!((c.count, c.size, c.reference), (8, (384, 216), 4));
         assert!(c.metrics[0].limits.is_empty());
+    }
+
+    #[test]
+    fn frames_and_cross_cuts() {
+        let c = Config::parse(
+            "frames = \"120..140\"
+[[metric]]
+use = \"q/m\"
+cross_cuts = true
+[[metric]]
+use = \"q/n\"
+",
+        )
+        .unwrap();
+        assert_eq!(c.frames, Some((120, 140)));
+        assert!(c.metrics[0].cross_cuts && !c.metrics[1].cross_cuts);
+        for bad in [
+            "frames = \"5\"",
+            "frames = \"9..3\"",
+            "frames = \"0..256\"",
+            "frames = \"1..2\"
+count = 3",
+            "frames = \"1..2\"
+at = [1]",
+        ] {
+            let text = format!(
+                "{bad}
+[[metric]]
+use = \"q/m\"
+"
+            );
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+        assert!(
+            Config::parse(
+                "[[metric]]
+use = \"q/m\"
+cross_cuts = 1
+"
+            )
+            .is_err()
+        );
+        assert_eq!(parse_frames("0..255").unwrap(), (0, 255));
     }
 
     #[test]

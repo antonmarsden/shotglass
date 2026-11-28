@@ -339,6 +339,10 @@ const CHECKS: &[Check] = &[
         run: quality_temporal,
     },
     Check {
+        name: "quality temporal metrics: shimmer vs the supersampled change (@prev_reference), cuts skipped, worst frame",
+        run: quality_temporal_alias,
+    },
+    Check {
         name: "quality sound: BS.1770 loudness and true peak of a synthesised sine, sound-only config, limits",
         run: quality_sound,
     },

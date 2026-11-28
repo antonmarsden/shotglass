@@ -10,7 +10,12 @@
 //! - `@frame` (`getFrame(uv)`): the frame at 1×;
 //! - `@reference` (`getReference(uv)`): rendered at N×N and box-filtered to 1×;
 //! - `@prev` / `@next` (`getPrev(uv)` / `getNext(uv)`): film frames n − 1 and n + 1
-//!   (clamped to the film, wrapped in a loop film).
+//!   (clamped to the film, wrapped in a loop film);
+//! - `@prev_reference` (`getPrevReference(uv)`): `@reference` of frame n − 1 (#164).
+//!
+//! A metric that reads another frame is measured only where that frame is in the same
+//! shot (not across a cut, never in a transition) unless it sets `cross_cuts = true`;
+//! a skipped sample is `null` in its per-frame values.
 //!
 //! Measures are reduced on the GPU (`gpu.rs`: sum, min, max, over-threshold, finite and
 //! non-finite counts in 4×4 blocks, and a 256-bin histogram for percentiles). Two
@@ -26,20 +31,20 @@ mod loudness;
 mod stats;
 pub mod testing;
 
-pub use config::{Config, Kind, QUALITY_FILE, SOUND_MARGIN_DB, tighten};
+pub use config::{Config, Kind, QUALITY_FILE, SOUND_MARGIN_DB, parse_frames, tighten};
 pub use stats::Report;
 
 use crate::gfx::Tracked;
 use crate::gfx::{Frame, FrameInfo, Renderer};
 use crate::library::Library;
-use crate::movie::{Movie, TransitionKind};
+use crate::movie::{At, Movie, TransitionKind};
 use crate::shader::{Assembled, Builder, Dialect, mentions_ident};
 use crate::validate::{Source, Stage};
 use anyhow::{Context, Result, anyhow, bail};
 use config::Metric;
 use eframe::glow::{self, HasContext};
 use gpu::{Gpu, Texels};
-use stats::{FrameReport, MetricReport, Reduced, SoundReport, Totals};
+use stats::{FrameReport, MetricReport, Reduced, SoundReport, Totals, Worst};
 use std::path::Path;
 use std::sync::Arc;
 use toodee::{CopyOps, TooDeeOps, TooDeeOpsMut, TranslateOps};
@@ -52,11 +57,13 @@ uniform sampler2D sg_frame;
 uniform sampler2D sg_reference;
 uniform sampler2D sg_prev;
 uniform sampler2D sg_next;
+uniform sampler2D sg_prev_reference;
 out vec4 shotglass_out;
 vec4 getFrame(vec2 uv) { return texture(sg_frame, uv); }
 vec4 getReference(vec2 uv) { return texture(sg_reference, uv); }
 vec4 getPrev(vec2 uv) { return texture(sg_prev, uv); }
 vec4 getNext(vec2 uv) { return texture(sg_next, uv); }
+vec4 getPrevReference(vec2 uv) { return texture(sg_prev_reference, uv); }
 float notMeasured() { return uintBitsToFloat(0xff800000u); }
 ";
 
@@ -100,12 +107,19 @@ const FRAME_ZERO: FrameInfo = FrameInfo {
     scale: 1.0,
 };
 
+/// How many render variants there are beyond `@frame`.
+pub const N_VARIANTS: usize = 4;
+
 /// Render variants beyond `@frame`: (name, the function that reads it, its sampler).
-const VARIANTS: [(&str, &str, &str); 3] = [
+const VARIANTS: [(&str, &str, &str); N_VARIANTS] = [
     ("reference", "getReference", "sg_reference"),
     ("prev", "getPrev", "sg_prev"),
     ("next", "getNext", "sg_next"),
+    ("prev_reference", "getPrevReference", "sg_prev_reference"),
 ];
+
+/// The variants that are other film frames (`@prev`, `@next`, `@prev_reference`).
+const TEMPORAL: [bool; N_VARIANTS] = [false, true, true, true];
 
 /// The fragment shader for a metric: the metric header, its params as `#define`s,
 /// the metric (a library's or a film file), the footer that calls `mainMetric`.
@@ -140,7 +154,7 @@ pub fn metric_source_in(
 }
 
 /// Which of `VARIANTS` a metric reads (calls their function outside the header).
-pub fn variants_read(src: &Assembled) -> [bool; 3] {
+pub fn variants_read(src: &Assembled) -> [bool; N_VARIANTS] {
     let text = src.text.replacen(METRIC_HEADER, "", 1);
     VARIANTS.map(|(_, f, _)| mentions_ident(&text, f))
 }
@@ -152,6 +166,41 @@ pub fn neighbour(m: &Movie, n: u64, delta: i64) -> u64 {
     match m.loop_frames {
         Some(f) => k.rem_euclid(f as i64) as u64,
         None => k.clamp(0, m.frame_count().saturating_sub(1) as i64) as u64,
+    }
+}
+
+/// The shot at time `t`; None in a transition (a boundary itself).
+fn segment_at(m: &Movie, t: f32) -> Option<usize> {
+    match m.at(m.wrap(t)) {
+        At::Shot { shot, .. } => Some(shot),
+        At::Transition { .. } => None,
+    }
+}
+
+/// The shot film frame `n` is in (as rendered: at `frame_time(n)`).
+fn segment(m: &Movie, n: u64) -> Option<usize> {
+    segment_at(m, m.frame_time(m.wrap_frame(n)))
+}
+
+/// Whether a metric reading `read` crosses a cut at a sample at shot `here` whose
+/// other frames are `frames`: one it reads is in another shot, or the sample (or
+/// that frame) is in a transition.
+fn crosses_cut(
+    m: &Movie,
+    here: Option<usize>,
+    read: &[bool; N_VARIANTS],
+    frames: &[Option<u64>; N_VARIANTS],
+) -> bool {
+    (0..N_VARIANTS).any(|v| {
+        read[v] && frames[v].is_some_and(|k| here.is_none_or(|h| segment(m, k) != Some(h)))
+    })
+}
+
+/// The report's name for where time `t` is: the shot id, `"a>b"` in a transition.
+fn shot_name(m: &Movie, t: f32) -> String {
+    match m.at(t) {
+        At::Shot { shot, .. } => m.shots[shot].id.clone(),
+        At::Transition { from, to, .. } => format!("{}>{}", m.shots[from].id, m.shots[to].id),
     }
 }
 
@@ -231,7 +280,7 @@ fn render(r: &mut Renderer, m: &Movie, (w, h): (usize, usize), info: &FrameInfo)
 /// The metrics compiled for this driver, and which variants each reads.
 struct Programs {
     progs: Vec<glow::Program>,
-    reads: Vec<[bool; 3]>,
+    reads: Vec<[bool; N_VARIANTS]>,
 }
 
 impl Programs {
@@ -260,7 +309,7 @@ impl Programs {
                     })?;
                     let read = match kind {
                         Kind::Picture => variants_read(&src),
-                        Kind::Sound => [false; 3],
+                        Kind::Sound => [false; N_VARIANTS],
                     };
                     Ok((prog, read))
                 });
@@ -279,7 +328,7 @@ impl Programs {
     }
 
     /// Whether any metric reads variant `v`.
-    fn wanted(&self) -> [bool; 3] {
+    fn wanted(&self) -> [bool; N_VARIANTS] {
         std::array::from_fn(|v| self.reads.iter().any(|r| r[v]))
     }
 
@@ -293,8 +342,8 @@ impl Programs {
 /// The variants of one sample frame that some metric reads, as GL textures (`VARIANTS`
 /// order), and the film frames `@prev`/`@next` showed.
 struct Variants {
-    tex: [Option<glow::Texture>; 3],
-    frames: [Option<u64>; 3],
+    tex: [Option<glow::Texture>; N_VARIANTS],
+    frames: [Option<u64>; N_VARIANTS],
 }
 
 impl Variants {
@@ -305,22 +354,37 @@ impl Variants {
         info: &FrameInfo,
         size: (usize, usize),
         n: usize,
-        wanted: [bool; 3],
+        wanted: [bool; N_VARIANTS],
     ) -> Result<Variants> {
         let mut v = Variants {
-            tex: [None; 3],
-            frames: [None; 3],
+            tex: [None; N_VARIANTS],
+            frames: [None; N_VARIANTS],
         };
         let out = (|| -> Result<()> {
-            if wanted[0] {
-                let big = render(r, m, (size.0 * n, size.1 * n), info)?;
-                v.tex[0] = Some(unsafe { gpu::upload(gl, &box_filter(&big, n))? });
-            }
-            for (i, delta) in [(1, -1i64), (2, 1)] {
-                if wanted[i] {
-                    let k = neighbour(m, info.frame.max(0) as u64, delta);
-                    let f = render(r, m, size, &FrameInfo::frame(m, k))?;
-                    v.tex[i] = Some(unsafe { gpu::upload(gl, &frame_texels(&f))? });
+            let here = info.frame.max(0) as u64;
+            // (variant, frame offset, supersampled)
+            for (i, delta, big) in [
+                (0, 0i64, true),
+                (1, -1, false),
+                (2, 1, false),
+                (3, -1, true),
+            ] {
+                if !wanted[i] {
+                    continue;
+                }
+                let k = neighbour(m, here, delta);
+                let at = if delta == 0 {
+                    FrameInfo { ..*info }
+                } else {
+                    FrameInfo::frame(m, k)
+                };
+                let texels = if big {
+                    box_filter(&render(r, m, (size.0 * n, size.1 * n), &at)?, n)
+                } else {
+                    frame_texels(&render(r, m, size, &at)?)
+                };
+                v.tex[i] = Some(unsafe { gpu::upload(gl, &texels)? });
+                if TEMPORAL[i] {
                     v.frames[i] = Some(k);
                 }
             }
@@ -385,7 +449,8 @@ unsafe fn measure(
 /// What `run` collects per metric over the sample frames.
 #[derive(Default)]
 struct Collected {
-    frames: Vec<Reduced>,
+    /// None: skipped (across a cut).
+    frames: Vec<Option<Reduced>>,
     histograms: Vec<Vec<u64>>,
     sheet: Option<Frame>,
 }
@@ -485,7 +550,7 @@ fn run_sound_metrics(
                         let at = largest(&g.map.read(gl, 0), count);
                         *w = at.map(|(v, i)| (v, start + i)).or(*w);
                     }
-                    c.frames.push(reduced);
+                    c.frames.push(Some(reduced));
                     c.histograms.push(g.histogram(gl, x.range, count as i32));
                 }
             }
@@ -556,7 +621,7 @@ pub fn run(
         .collect();
     let mut frames = vec![];
     let result = (|| -> Result<()> {
-        if wanted[0] {
+        if wanted[0] || wanted[3] {
             let max = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) } as usize;
             if size.0 * n > max || size.1 * n > max {
                 bail!(
@@ -588,10 +653,17 @@ pub fn run(
                     }
                 };
                 let inputs = variants.inputs(frame_tex);
-                for ((x, prog), c) in cfg.metrics.iter().zip(&progs.progs).zip(&mut collected) {
+                // The sample is rendered at info.t, which needn't be its frame's start.
+                let here = segment_at(m, info.t);
+                let metric = cfg.metrics.iter().zip(&progs.progs).zip(&progs.reads);
+                for (((x, prog), read), c) in metric.zip(&mut collected) {
+                    if !x.cross_cuts && crosses_cut(m, here, read, &variants.frames) {
+                        c.frames.push(None);
+                        continue;
+                    }
                     let got =
                         unsafe { measure(&gl, g, *prog, x, &inputs, &info, c.sheet.is_some()) };
-                    c.frames.push(got.reduced);
+                    c.frames.push(Some(got.reduced));
                     c.histograms.push(got.histogram);
                     if let (Some(sheet), Some(heat)) = (&mut c.sheet, &got.heatmap) {
                         let (x0, y0) = layout.origin(i);
@@ -606,7 +678,8 @@ pub fn run(
                     index: i,
                     time: t,
                     frame: info.frame,
-                    prev: variants.frames[1],
+                    shot: shot_name(m, info.t),
+                    prev: variants.frames[1].or(variants.frames[3]),
                     next: variants.frames[2],
                     cost_ms,
                 });
@@ -621,15 +694,31 @@ pub fn run(
 
 /// One metric's totals over what it measured (frames, or sound blocks), judged.
 fn metric_report(m: &Movie, x: &Metric, c: Collected, variants: Vec<&'static str>) -> MetricReport {
-    let total = Totals::combine(x, &c.frames, &c.histograms);
-    let failures = stats::judge(x, &total);
+    let measured: Vec<Reduced> = c.frames.iter().flatten().copied().collect();
+    let total = Totals::combine(x, &measured, &c.histograms);
+    let failures = if measured.is_empty() && !c.frames.is_empty() {
+        let n = c.frames.len();
+        x.limits
+            .iter()
+            .filter(|(_, b)| b.is_set())
+            .map(|(s, _)| {
+                format!(
+                    "{s}: every sample ({n}) was skipped: its other frame is across a cut                      (pick samples within a shot, or set cross_cuts = true)"
+                )
+            })
+            .collect()
+    } else {
+        stats::judge(x, &total)
+    };
     MetricReport {
         name: x.name.clone(),
         use_: x.use_.clone(),
         library_version: library_version(m, &x.use_),
         variants,
         threshold: x.threshold,
+        skipped: c.frames.iter().filter(|f| f.is_none()).count(),
         frames: c.frames,
+        worst: None,
         total,
         limits: x.limits.iter().map(|(s, b)| (s.to_string(), *b)).collect(),
         pass: failures.is_empty(),
@@ -639,11 +728,28 @@ fn metric_report(m: &Movie, x: &Metric, c: Collected, variants: Vec<&'static str
     }
 }
 
+/// The sample with the largest per-frame max (the first, on a tie).
+fn worst(values: &[Option<Reduced>], frames: &[FrameReport]) -> Option<Worst> {
+    let (i, max) = values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((i, r.as_ref()?.max?)))
+        .reduce(|a, b| if b.1 > a.1 { b } else { a })?;
+    let f = frames.get(i)?;
+    Some(Worst {
+        index: i,
+        frame: f.frame,
+        time: f.time,
+        shot: f.shot.clone(),
+        max,
+    })
+}
+
 /// The report: each metric's totals over the frames, judged against its limits.
 fn report(
     m: &Movie,
     cfg: &Config,
-    reads: &[[bool; 3]],
+    reads: &[[bool; N_VARIANTS]],
     collected: Vec<Collected>,
     frames: Vec<FrameReport>,
     sound: Option<SoundReport>,
@@ -662,11 +768,13 @@ fn report(
                     .filter(|(_, r)| **r)
                     .map(|(v, _)| v.0),
             );
-            metric_report(m, x, c, variants)
+            let mut rep = metric_report(m, x, c, variants);
+            rep.worst = worst(&rep.frames, &frames);
+            rep
         })
         .collect();
     Report {
-        schema: 4,
+        schema: 5,
         engine: env!("CARGO_PKG_VERSION"),
         film: m
             .root
@@ -705,6 +813,125 @@ mod tests {
         assert_eq!(heatmap(&t), f);
     }
 
+    fn film(text: &str) -> Movie {
+        let (p, m) = crate::project::split_fixture(text);
+        let project = crate::project::Project::parse(&p, Path::new(".")).unwrap();
+        Movie::parse_in(&m, Path::new("."), &project).unwrap()
+    }
+
+    /// 30 fps: a cut off the frame grid at 1.01 s (a → b), then a 0.5 s transition
+    /// into c.
+    const CUTS: &str = r#"
+        fps = 30
+        [[shot]]
+        id = "a"
+        scene = "a.glsl"
+        duration = 1.01
+        [[shot]]
+        id = "b"
+        scene = "b.glsl"
+        duration = 2
+        [[shot]]
+        id = "c"
+        scene = "c.glsl"
+        duration = 2
+        transition = { type = "fx/x.glsl", duration = 0.5 }
+    "#;
+
+    #[test]
+    fn samples_across_cuts_and_transitions_are_found() {
+        let m = film(CUTS);
+        let prev = [false, true, false, false];
+        let at = |t: f32| {
+            let n = m.frame_at(t) as u64;
+            let mut f = [None; N_VARIANTS];
+            f[1] = Some(neighbour(&m, n, -1));
+            crosses_cut(&m, segment_at(&m, t), &prev, &f)
+        };
+        assert!(!at(0.5), "inside a");
+        // 1.02 s renders shot b but is in frame 30, which starts (1.0 s) in a: the
+        // sample's own time decides, so @prev (frame 29, a) crosses the cut.
+        assert_eq!(segment_at(&m, 1.02), Some(1));
+        assert!(at(1.02));
+        assert!(!at(1.5), "inside b");
+        let start_c = m.shots[2].start;
+        assert_eq!(segment_at(&m, start_c + 0.1), None, "in the transition");
+        assert!(at(start_c + 0.1));
+        assert!(at(start_c + 0.5 + 0.01), "@prev still in the transition");
+        assert!(!at(start_c + 1.0), "inside c");
+        // A metric that reads no other frame never crosses.
+        assert!(!crosses_cut(
+            &m,
+            None,
+            &[true, false, false, false],
+            &[None; 4]
+        ));
+        assert_eq!(shot_name(&m, start_c + 0.1), "b>c");
+        assert_eq!(shot_name(&m, 0.0), "a");
+    }
+
+    fn red(max: f64) -> Reduced {
+        Reduced {
+            mean: Some(max / 2.0),
+            min: Some(0.0),
+            max: Some(max),
+            over: None,
+            pixels: 1,
+            invalid: 0,
+            unmeasured: 0,
+        }
+    }
+
+    fn frame_report(i: usize, shot: &str) -> FrameReport {
+        FrameReport {
+            index: i,
+            time: i as f32,
+            frame: 10 * i as i32,
+            shot: shot.into(),
+            prev: None,
+            next: None,
+            cost_ms: None,
+        }
+    }
+
+    #[test]
+    fn worst_is_the_first_largest_measured_sample() {
+        let frames: Vec<_> = ["a", "a", "b", "b"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| frame_report(i, s))
+            .collect();
+        let v = [Some(red(0.2)), None, Some(red(0.7)), Some(red(0.7))];
+        let w = worst(&v, &frames).unwrap();
+        assert_eq!(
+            (w.index, w.frame, w.shot.as_str(), w.max),
+            (2, 20, "b", 0.7)
+        );
+        assert_eq!(worst(&[None, None], &frames), None);
+    }
+
+    #[test]
+    fn a_metric_skipped_everywhere_says_why() {
+        let x = config::parse_metric(
+            &toml::from_str(
+                "use = \"q/m.glsl\"
+mean = { max = 0.1 }",
+            )
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let m = film(CUTS);
+        let c = Collected {
+            frames: vec![None, None],
+            ..Default::default()
+        };
+        let rep = metric_report(&m, &x, c, vec!["frame", "prev"]);
+        assert!(!rep.pass);
+        assert_eq!(rep.skipped, 2);
+        assert!(rep.failures[0].contains("skipped"), "{:?}", rep.failures);
+    }
+
     #[test]
     fn variant_use_is_detected_outside_the_header() {
         let a = |s: &str| Assembled {
@@ -717,15 +944,19 @@ mod tests {
         };
         assert_eq!(
             variants_read(&a("v = getReference(uv);")),
-            [true, false, false]
+            [true, false, false, false]
         );
         assert_eq!(
             variants_read(&a("v = getPrev(uv) - getNext(uv);")),
-            [false, true, true]
+            [false, true, true, false]
+        );
+        assert_eq!(
+            variants_read(&a("v = getPrev(uv) - getPrevReference(uv);")),
+            [false, true, false, true]
         );
         assert_eq!(
             variants_read(&a("v = getFrame(uv); // mygetReferenceX getPrevious")),
-            [false, false, false]
+            [false, false, false, false]
         );
     }
 }

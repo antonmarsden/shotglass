@@ -17,7 +17,8 @@
 //! mean = { max = 0.01 }
 //! ```
 //!
-//! A picture case binds `frame` (required), `reference`, `prev` and `next`: each the
+//! A picture case binds `frame` (required), `reference`, `prev`, `next` and
+//! `prev_reference`: each the
 //! variant its metric reads (`getFrame`, …), and each a variant the metric reads must
 //! be given. A sound case binds `sound`: a 48 kHz 16-bit stereo WAV, or a .glsl with
 //! `vec2 mainSound(int samp, float time)` run for `samples` samples. Paths are relative
@@ -32,8 +33,8 @@ use super::gpu::{self, Gpu, Texels};
 use super::stats::Reduced;
 use super::stats::{self, Totals};
 use super::{
-    FRAME_ZERO, Kind, Programs, SOUND_W, VARIANTS, frame_texels, loudness, metric_source_in,
-    run_sound_metrics,
+    FRAME_ZERO, Kind, N_VARIANTS, Programs, SOUND_W, VARIANTS, frame_texels, loudness,
+    metric_source_in, run_sound_metrics,
 };
 use crate::WebChecks;
 
@@ -49,13 +50,14 @@ use toodee::TooDeeOps;
 /// Keys a test file's top level may set as defaults for its cases.
 const DEFAULTS: [&str; 6] = ["use", "params", "range", "threshold", "size", "samples"];
 /// Keys of a case that aren't the metric's.
-const CASE_KEYS: [&str; 9] = [
+const CASE_KEYS: [&str; 10] = [
     "name",
     "expect",
     "frame",
     "reference",
     "prev",
     "next",
+    "prev_reference",
     "sound",
     "size",
     "samples",
@@ -74,10 +76,10 @@ pub struct Case {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inputs {
-    /// `frame`, then `reference`, `prev`, `next` (`VARIANTS` order); generated at `size`.
+    /// `frame`, then `reference`, `prev`, `next`, `prev_reference` (`VARIANTS` order); generated at `size`.
     Picture {
         frame: PathBuf,
-        variants: [Option<PathBuf>; 3],
+        variants: [Option<PathBuf>; N_VARIANTS],
         size: (usize, usize),
     },
     /// A WAV, or GLSL run for `samples` samples.
@@ -139,7 +141,12 @@ fn parse_case(name: &str, mut t: toml::Table, dir: &Path) -> Result<Case> {
         }
     };
     let frame = path("frame")?;
-    let variants = [path("reference")?, path("prev")?, path("next")?];
+    let variants = [
+        path("reference")?,
+        path("prev")?,
+        path("next")?,
+        path("prev_reference")?,
+    ];
     let sound = path("sound")?;
     let size = match t.remove("size") {
         None => (64, 64),
@@ -161,6 +168,9 @@ fn parse_case(name: &str, mut t: toml::Table, dir: &Path) -> Result<Case> {
         Some(_) => bail!("expect must be \"pass\" or \"fail\""),
     };
     debug_assert!(CASE_KEYS.iter().all(|k| !t.contains_key(*k)));
+    if t.contains_key("cross_cuts") {
+        bail!("cross_cuts is for a film's quality.toml: a metric test has no shots");
+    }
     let mut metric = parse_metric(&t, &[])?;
     metric.name = name.to_string();
     let inputs = match (frame, sound) {
@@ -340,7 +350,7 @@ fn measure_case(
             }
             let (mut col, _) = run_sound_metrics(gl, d, src, x, &s, false)?;
             let col = col.remove(0);
-            (col.frames, col.histograms)
+            (col.frames.into_iter().flatten().collect(), col.histograms)
         }
         Inputs::Picture {
             frame,
@@ -605,10 +615,33 @@ max = { max = 0.5 }
         assert_eq!(cs[0].metric.defines, [("STEP".into(), "4.0".into())]);
         assert!(!cs[0].expect_fail);
         assert_eq!(
+            parse(
+                "[[case]]
+name = \"p\"
+use = \"q/m\"
+frame = \"f.png\"
+prev = \"p.png\"
+prev_reference = \"r.png\"",
+                Path::new("t"),
+            )
+            .unwrap()[0]
+                .inputs,
+            Inputs::Picture {
+                frame: Path::new("t").join("f.png"),
+                variants: [
+                    None,
+                    Some(Path::new("t").join("p.png")),
+                    None,
+                    Some(Path::new("t").join("r.png"))
+                ],
+                size: (64, 64),
+            }
+        );
+        assert_eq!(
             cs[1].inputs,
             Inputs::Picture {
                 frame: Path::new("t").join("gen/steps.glsl"),
-                variants: [Some(Path::new("t").join("a.png")), None, None],
+                variants: [Some(Path::new("t").join("a.png")), None, None, None],
                 size: (32, 16),
             }
         );

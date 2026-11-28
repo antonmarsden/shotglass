@@ -300,8 +300,12 @@ enum Cmd {
         #[arg(long)]
         count: Option<usize>,
         /// Explicit times instead of --count.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "count")]
         at: Option<String>,
+        /// Every film frame in a range, both ends included ("120..140", at most 256),
+        /// instead of --count or --at: for short-lived defects.
+        #[arg(long, conflicts_with_all = ["count", "at"])]
+        frames: Option<String>,
         /// Frame size (default: quality.toml's size, else 384x216).
         #[arg(long)]
         size: Option<String>,
@@ -541,6 +545,7 @@ fn real_main() -> Result<()> {
             movie,
             count,
             at,
+            frames,
             size,
             out,
             compare,
@@ -568,8 +573,11 @@ fn real_main() -> Result<()> {
                 });
                 quality_cmd(
                     f,
-                    count,
-                    at.as_deref(),
+                    Pick {
+                        count,
+                        at: at.as_deref(),
+                        frames: frames.as_deref(),
+                    },
                     size.as_deref(),
                     &dir,
                     golden.as_deref().map(|g| (g, bless, budget)),
@@ -1028,10 +1036,16 @@ fn refuse_source_folder(out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How `quality` picks its sample frames on the command line.
+struct Pick<'a> {
+    count: Option<usize>,
+    at: Option<&'a str>,
+    frames: Option<&'a str>,
+}
+
 fn quality_cmd(
     movie: &Path,
-    count: Option<usize>,
-    at: Option<&str>,
+    Pick { count, at, frames }: Pick,
     size: Option<&str>,
     out: &Path,
     golden: Option<(&Path, bool, f32)>,
@@ -1049,19 +1063,31 @@ fn quality_cmd(
     if let Some(s) = size {
         cfg.size = parse_size(s)?;
     }
-    // --at, then --count, then quality.toml's at, then its count.
-    let toml_at = cfg
-        .at
-        .as_ref()
-        .filter(|_| count.is_none())
-        .map(|a| a.join(","));
-    let times = match at.or(toml_at.as_deref()) {
-        Some(a) => parse_times(a, &m).with_context(|| format!("sample times \"{a}\""))?,
-        None => {
-            let n = count.unwrap_or(cfg.count).max(1);
-            (0..n)
-                .map(|i| m.duration * (i as f32 + 0.5) / n as f32)
-                .collect()
+    // --frames, --at, --count, then quality.toml's frames, at, count.
+    let cli = count.is_some() || at.is_some() || frames.is_some();
+    let range = match frames {
+        Some(f) => Some(quality::parse_frames(f)?),
+        None => cfg.frames.filter(|_| !cli),
+    };
+    let toml_at = cfg.at.as_ref().filter(|_| !cli).map(|a| a.join(","));
+    let times = if let Some((a, b)) = range {
+        let last = m.frame_count().saturating_sub(1);
+        if a > last {
+            bail!("frames {a}..{b}: the film's last frame is {last}");
+        }
+        if b > last {
+            eprintln!("note: frames {a}..{b} measured as {a}..{last} (the film's last frame)");
+        }
+        (a..=b.min(last)).map(|n| m.frame_time(n)).collect()
+    } else {
+        match at.or(toml_at.as_deref()) {
+            Some(a) => parse_times(a, &m).with_context(|| format!("sample times \"{a}\""))?,
+            None => {
+                let n = count.unwrap_or(cfg.count).max(1);
+                (0..n)
+                    .map(|i| m.duration * (i as f32 + 0.5) / n as f32)
+                    .collect()
+            }
         }
     };
     refuse_source_folder(out)?;

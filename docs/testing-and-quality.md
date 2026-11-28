@@ -139,7 +139,7 @@ tests/quality/banding.test.toml
 ```
 
 - A picture case sets `frame` and, for each other variant its metric reads, `reference`,
-  `prev`, `next` (a variant the metric reads must be given, and one it doesn't read is
+  `prev`, `next`, `prev_reference` (a variant the metric reads must be given, and one it doesn't read is
   refused). PNGs give the size; a `.glsl` input defines `void mainImage(out vec4
   fragColor, in vec2 fragCoord)` and is drawn at `size` (or the frame's), stored at 8
   bits like a rendered frame.
@@ -167,6 +167,7 @@ counts as good depends on the film, so metrics are GLSL from libraries (the kit'
 # quality.toml, next to movie.toml
 count = 8            # sample frames (--count / --at override)
 # at = ["intro+0.5", 3.25]   # or explicit times, as --at spells them (not with count)
+# frames = "120..140"        # or every film frame in a range, both included (≤ 256; --frames)
 size = "384x216"     # frame size (--size overrides)
 reference = 4        # @reference: N×N samples per pixel (2-8)
 
@@ -179,6 +180,7 @@ threshold = 0.1                # `over` counts pixels whose measure is above thi
 mean = { max = 0.02 }          # limits, over all frames: mean, min, max,
 p95 = { max = 0.1 }            #   p1..p99 (percentiles),
 over = { max = 0.01 }          #   over (share of pixels above threshold)
+# cross_cuts = true            # compare frames across cuts and transitions (default: skip)
 ```
 
 A metric defines `void mainMetric(out vec4 value, in vec2 fragCoord)`: `value.a` is the
@@ -191,8 +193,26 @@ sample frame:
 | `@reference` | `getReference(uv)` | the frame rendered at N×N size and box-filtered to 1× |
 | `@prev` | `getPrev(uv)` | the previous film frame (n − 1; frame 0 at the start, the period's last frame in a loop film) |
 | `@next` | `getNext(uv)` | the next film frame (n + 1; the last frame at the end, frame 0 in a loop film) |
+| `@prev_reference` | `getPrevReference(uv)` | `@reference` of the previous film frame |
 
 Each variant other than `@frame` is rendered only for metrics that call its function.
+
+**Temporal metrics.** All variants are rendered offline, before any encoding, so a
+metric can compare consecutive frames directly: flicker, unintended holds, a jump
+within a shot. With `@reference` and `@prev_reference` it can tell sampling artefacts
+from real change: the frame-to-frame change at 1× (`getFrame − getPrev`) against the
+same change in the supersampled reference (`getReference − getPrevReference`) is large
+where edges shimmer or crawl, and small for motion the reference shows too. Such scores
+are review cues: intentional motion and stillness can look the same.
+
+A metric that reads another frame (`@prev`, `@next`, `@prev_reference`) is measured
+only where that frame is in the same shot: a sample whose other frame is across a cut,
+or in a transition, is skipped (`null` in its per-frame values, counted as `skipped`),
+unless the metric sets `cross_cuts = true`. Sparse samples (`count`) suit quick checks;
+`frames = "120..140"` (or `--frames`) measures every frame of a short range to chase a
+defect that lasts a few frames. Each metric's `worst` names the sample with the largest
+measure (its index in the heatmap sheet, film frame, time and shot), the exact frame
+`shotglass still` renders.
 
 `iResolution`, `iTime` and `iFrame` are those of the sample frame. Params become
 `#define`s: a number is a float (an integer too: `STEP = 4` is `4.0`, so write
@@ -213,8 +233,9 @@ Values outside `range` count in the end bins. Two checks are fixed: **invalid** 
 NaN/+Inf measures, which are left out of everything else and always fail the metric;
 **cost** reports the GPU time of each frame (never gated; meaningless on software
 OpenGL). `check` validates metric shaders strictly like every other shader (`check
---web` too). `quality.json` (`schema` 4: adds `unmeasured`) records the engine and library versions, the
-size, each frame (with the `@prev`/`@next` frames shown), each metric's variants,
+--web` too). `quality.json` (`schema` 5: adds each frame's `shot`, metrics' `skipped` and
+`worst`, `null` per-frame values) records the engine and library versions, the
+size, each frame (its shot, with the `@prev`/`@next` frames shown), each metric's variants,
 per-frame values, totals (with percentiles and the histogram), limits and failures,
 and the `sound` section (with its metrics).
 
