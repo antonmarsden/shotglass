@@ -7,7 +7,7 @@ Every `shotglass` command and its options, and exporting a film to video (WebM b
 ## Command line
 
 ```sh
-shotglass play   <movie> [--at T] [--scale auto|0.1..1.0]
+shotglass play   <movie> [--at T] [--scale auto|0.1..1.0] [--control stdio|tcp:HOST:PORT] [--script FILE] [--report FILE]
 shotglass still  <movie> --at 3.5,moon,closeup+2 [--size 1280x720] [--out stills/]
 shotglass strip  <movie> [--count 12 | --at ...] [--size 384x216] [--cols 4] [--out strip.png]
                  [--compare ref.png [--bless] [--tolerance 8] [--budget 0.1%] [--max-mean 0.25]]

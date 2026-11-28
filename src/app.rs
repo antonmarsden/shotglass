@@ -1,21 +1,48 @@
 //! The player window: viewer, timeline, transport controls, live reload, performance.
 
 use crate::audio::{AudioOut, Clock};
+use crate::control::{self, Command, Control, Request, Until};
 use crate::gfx::{FrameInfo, Renderer, ShaderError};
 use crate::movie::{At, Movie};
 use crate::sound::Soundtrack;
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use eframe::glow;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use toodee::TooDeeOps;
 
 /// Seconds of sound synthesised ahead of the playhead while playing.
 const SOUND_AHEAD: f32 = 6.0;
 
-pub fn run(path: PathBuf, start: f32, scale: Option<f32>) -> anyhow::Result<()> {
+/// The control channel's settings for `run` (#146).
+#[derive(Default)]
+pub struct ControlOptions {
+    pub transport: Option<control::Transport>,
+    pub script: Option<PathBuf>,
+    pub report: Option<PathBuf>,
+}
+
+impl ControlOptions {
+    fn wanted(&self) -> bool {
+        self.transport.is_some() || self.script.is_some() || self.report.is_some()
+    }
+}
+
+pub fn run(
+    path: PathBuf,
+    start: f32,
+    scale: Option<f32>,
+    control: ControlOptions,
+) -> anyhow::Result<()> {
+    let failed = Arc::new(AtomicBool::new(false));
+    let flag = failed.clone();
+    let mut control = Some(control);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
@@ -27,12 +54,70 @@ pub fn run(path: PathBuf, start: f32, scale: Option<f32>) -> anyhow::Result<()> 
         "shotglass",
         options,
         Box::new(move |cc| {
-            let app = Player::new(cc, path, start, scale).map_err(|e| format!("{e:#}"))?;
+            let mut app = Player::new(cc, path, start, scale).map_err(|e| format!("{e:#}"))?;
+            let opts = control.take().unwrap_or_default();
+            if opts.wanted() {
+                let ctx = cc.egui_ctx.clone();
+                let c = Control::start(
+                    opts.transport,
+                    opts.script.as_deref(),
+                    opts.report,
+                    move || ctx.request_repaint(),
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                app.control = Some(c);
+                app.control_failed = flag.clone();
+            }
             Ok(Box::new(app))
         }),
     )
-    .map_err(|e| anyhow::anyhow!("{e}"))
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if failed.load(Ordering::Relaxed) {
+        anyhow::bail!("control: a command or expectation failed");
+    }
+    Ok(())
 }
+
+/// A control command that takes more than one frame (#146).
+enum Op {
+    Wait {
+        req: Request,
+        started: Instant,
+        until: Option<Until>,
+        frame: Option<u64>,
+        /// When a `seconds` wait ends, or a `until` wait times out.
+        deadline: Instant,
+        reloads: u32,
+    },
+    Scrub {
+        req: Request,
+        started: Instant,
+        from: f64,
+        to: f64,
+        duration: f64,
+    },
+    Screenshot {
+        req: Request,
+        started: Instant,
+        path: PathBuf,
+    },
+}
+
+/// Counters `stats` reports since its last `reset` (#146).
+const COUNTERS: [&str; 12] = [
+    "frames_rendered",
+    "drops",
+    "stalls",
+    "stalls_sound",
+    "blocking_texture_loads",
+    "blocking_footage_loads",
+    "blocking_audio_reads",
+    "blocking_catchups",
+    "footage_misses",
+    "underruns",
+    "scrub_preview_frames",
+    "scrub_exact_frames",
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum ScaleMode {
@@ -317,6 +402,26 @@ struct Player {
     last_input: Instant,
     show_panel: bool,
     scrub_resume: Option<bool>,
+    /// The control channel (#146), when `--control`/`--script` is on.
+    control: Option<Control>,
+    control_failed: Arc<AtomicBool>,
+    op: Option<Op>,
+    quitting: bool,
+    /// Counter values at the last `stats` reset.
+    base: [u64; COUNTERS.len()],
+    frames_rendered: u64,
+    compile_failures: u32,
+    scrub_preview_frames: u64,
+    scrub_exact_frames: u64,
+    /// When the last scrub was released, until an exact frame is up.
+    scrub_release: Option<Instant>,
+    time_to_exact_ms: Vec<f32>,
+    /// GPU and wall frame times while playing, since the last `stats` reset.
+    gpu_samples: Vec<f32>,
+    frame_samples: Vec<f32>,
+    /// (seconds since start, scale) at every auto scale change.
+    scale_history: Vec<(f32, f32)>,
+    started: Instant,
 }
 
 impl Player {
@@ -408,6 +513,21 @@ impl Player {
             last_input: Instant::now(),
             show_panel: true,
             scrub_resume: None,
+            control: None,
+            control_failed: Arc::default(),
+            op: None,
+            quitting: false,
+            base: [0; COUNTERS.len()],
+            frames_rendered: 0,
+            compile_failures: 0,
+            scrub_preview_frames: 0,
+            scrub_exact_frames: 0,
+            scrub_release: None,
+            time_to_exact_ms: vec![],
+            gpu_samples: vec![],
+            frame_samples: vec![],
+            scale_history: vec![],
+            started: Instant::now(),
         };
         p.clock.set_gain(p.volume);
         p.reload();
@@ -426,6 +546,10 @@ impl Player {
             Ok(m) => m,
             Err(e) => {
                 self.load_error = Some(format!("{e:#}"));
+                self.compile_failures += 1;
+                if let Some(c) = &self.control {
+                    c.event("compile_failed", json!({ "errors": [format!("{e:#}")] }));
+                }
                 return;
             }
         };
@@ -450,6 +574,11 @@ impl Player {
                     }
                     self.say(msg);
                 }
+                if let Some(c) = &self.control
+                    && self.reloads > 1
+                {
+                    c.event("reloaded", json!({ "reloads": self.reloads - 1 }));
+                }
                 let looping = m.loop_frames.is_some();
                 if looping != self.loop_film {
                     self.loop_film = looping;
@@ -465,6 +594,11 @@ impl Player {
                 }
             }
             Err(errors) => {
+                self.compile_failures += 1;
+                if let Some(c) = &self.control {
+                    let e: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+                    c.event("compile_failed", json!({ "errors": e }));
+                }
                 self.shader_errors = errors;
                 self.say("shader error | showing the last working version".into());
             }
@@ -838,6 +972,9 @@ impl Player {
             } else {
                 self.clock.pause();
                 self.clock.seek(self.duration());
+                if let Some(c) = &self.control {
+                    c.event("end", json!({ "t": self.duration() }));
+                }
             }
         }
     }
@@ -885,6 +1022,10 @@ impl Player {
         }
         let Some(dt) = dt else { return };
         Perf::push(&mut self.perf.frame_ms, dt);
+        if self.control.is_some() && self.frame_samples.len() < 1 << 20 {
+            self.frame_samples.push(dt);
+            self.gpu_samples.extend(gpu);
+        }
         let mut mk = std::mem::take(&mut self.perf.pending);
         mk.rendered = rendered.is_some();
         mk.film_ms = film_ms;
@@ -940,6 +1081,7 @@ impl Player {
             let avg = recent.iter().sum::<f32>() / recent.len() as f32;
             if let Some(next) = next_scale(scale, avg, budget) {
                 self.auto_scale = next;
+                self.note_scale();
                 self.perf.gpu_recent.clear(); // measure afresh at the new scale
                 self.perf.cooldown = 10;
             }
@@ -949,6 +1091,7 @@ impl Player {
                 self.perf.misses += 1;
                 if self.perf.misses >= 3 {
                     self.auto_scale = (scale * 0.85).max(0.3);
+                    self.note_scale();
                     self.perf.misses = 0;
                     self.perf.calm = 0;
                     self.perf.cooldown = 30;
@@ -957,6 +1100,7 @@ impl Player {
                 self.perf.calm += 1;
                 if self.perf.calm > 60 && scale < 1.0 {
                     self.auto_scale = (scale * 1.1).min(1.0);
+                    self.note_scale();
                     self.perf.calm = 0;
                     self.perf.misses = 0;
                 }
@@ -980,6 +1124,9 @@ impl Player {
             self.gpu_lost = true;
             self.clock.pause();
             self.catchup_paused = false;
+            if let Some(c) = &self.control {
+                c.event("context_lost", Value::Null);
+            }
         }
     }
 
@@ -1048,6 +1195,14 @@ impl Player {
         }
         let tex = Some(tex);
         self.rendered_key = Some(key);
+        self.frames_rendered += 1;
+        if scrubbing {
+            if self.renderer.buffer_approximate() {
+                self.scrub_preview_frames += 1;
+            } else {
+                self.scrub_exact_frames += 1;
+            }
+        }
         if let Some(tex) = tex
             && self.tex.map(|(t, _)| t) != Some(tex)
         {
@@ -1714,7 +1869,421 @@ impl Player {
     }
 }
 
+// ------------------------------------------------------------ control channel (#146)
+
+impl Player {
+    fn note_scale(&mut self) {
+        if self.control.is_some() {
+            let at = self.started.elapsed().as_secs_f32();
+            self.scale_history.push((at, self.auto_scale));
+        }
+    }
+
+    /// Apply queued commands and advance the one in progress. Called at the top of a
+    /// frame and again after its render; never waits.
+    fn run_control(&mut self, ctx: &egui::Context) {
+        if self.control.is_none() || self.quitting {
+            return;
+        }
+        // An exact frame is up after a scrub's release (or after a drag in the UI).
+        if let Some(at) = self.scrub_release
+            && self.scrub_resume.is_none()
+            && !self.renderer.buffer_approximate()
+            && self.rendered_key.is_some()
+        {
+            self.time_to_exact_ms
+                .push(at.elapsed().as_secs_f32() * 1000.0);
+            self.scrub_release = None;
+        }
+        loop {
+            if let Some(op) = self.op.take() {
+                match self.poll_op(op) {
+                    Some(op) => {
+                        self.op = Some(op);
+                        return;
+                    }
+                    None => continue,
+                }
+            }
+            let Some(c) = self.control.as_mut() else {
+                return;
+            };
+            match c.next() {
+                Some(req) => self.apply(req, ctx),
+                None => {
+                    if c.finished() {
+                        self.quit(ctx);
+                    }
+                    return;
+                }
+            }
+            if self.quitting {
+                return;
+            }
+        }
+    }
+
+    fn respond(&mut self, req: &Request, started: Instant, result: Result<Value, String>) {
+        if let Some(c) = self.control.as_mut() {
+            c.reply(req, started, result);
+            if c.failed() {
+                self.control_failed.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn apply(&mut self, req: Request, ctx: &egui::Context) {
+        let started = Instant::now();
+        let result: Result<Value, String> = match req.command.clone() {
+            Command::Play => {
+                if !self.clock.playing() && !self.catchup_paused {
+                    self.toggle_play();
+                }
+                Ok(Value::Null)
+            }
+            Command::Pause => {
+                if playback_state(self.clock.playing(), self.catchup_paused) {
+                    self.toggle_play();
+                }
+                Ok(Value::Null)
+            }
+            Command::Seek { t, frame } => match (&self.movie, frame) {
+                (Some(m), Some(n)) => {
+                    let n = n.min(m.frame_count().saturating_sub(1));
+                    let t = m.frame_time_precise(n);
+                    self.seek_precise(t);
+                    Ok(json!({ "t": t, "frame": n }))
+                }
+                (None, Some(_)) => Err("no film loaded".into()),
+                (_, None) => {
+                    let t = t.unwrap_or(0.0);
+                    self.seek_precise(t);
+                    Ok(json!({ "t": self.clock.time_precise() }))
+                }
+            },
+            Command::Scrub { from, to, duration } => {
+                if self.scrub_resume.is_none() {
+                    self.scrub_resume =
+                        Some(playback_state(self.clock.playing(), self.catchup_paused));
+                }
+                self.clock.pause();
+                self.catchup_paused = false;
+                self.scrub_release = None;
+                self.seek_precise(from);
+                self.op = Some(Op::Scrub {
+                    req,
+                    started,
+                    from,
+                    to,
+                    duration,
+                });
+                return;
+            }
+            Command::Wait {
+                seconds,
+                until,
+                frame,
+                timeout,
+            } => {
+                let secs = seconds.or(timeout).unwrap_or(30.0).max(0.0);
+                self.op = Some(Op::Wait {
+                    req,
+                    started,
+                    until,
+                    frame,
+                    deadline: started + Duration::from_secs_f64(secs),
+                    reloads: self.reloads,
+                });
+                return;
+            }
+            Command::HideLayer { id } | Command::SoloLayer { id }
+                if !self
+                    .movie
+                    .as_ref()
+                    .is_some_and(|m| m.layers.iter().any(|l| l.id == id)) =>
+            {
+                Err(format!("no layer \"{id}\""))
+            }
+            Command::HideLayer { id } => {
+                self.layer_mute.insert(id);
+                self.apply_hidden();
+                Ok(Value::Null)
+            }
+            Command::SoloLayer { id } => {
+                self.layer_solo = Some(id);
+                self.apply_hidden();
+                Ok(Value::Null)
+            }
+            Command::ShowAll => {
+                self.layer_mute.clear();
+                self.layer_solo = None;
+                self.apply_hidden();
+                Ok(Value::Null)
+            }
+            Command::Screenshot { path } => {
+                // Draw the playhead's frame afresh (a seek may not be drawn yet).
+                self.rendered_key = None;
+                self.op = Some(Op::Screenshot { req, started, path });
+                return;
+            }
+            Command::Stats { reset } => {
+                let s = self.stats();
+                if reset {
+                    self.base = self.counters();
+                    self.gpu_samples.clear();
+                    self.frame_samples.clear();
+                    self.time_to_exact_ms.clear();
+                    self.scale_history.clear();
+                }
+                Ok(s)
+            }
+            Command::Reload => {
+                self.reload();
+                if self.load_error.is_none() && self.shader_errors.is_empty() {
+                    Ok(json!({ "reloads": self.reloads.saturating_sub(1) }))
+                } else {
+                    Err("the reload failed: showing the last working version".into())
+                }
+            }
+            Command::Resize { w, h } => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
+                Ok(Value::Null)
+            }
+            Command::Expect { stat, min, max } => {
+                control::judge(&self.stats(), &stat, min, max).map(|v| json!({ "value": v }))
+            }
+            Command::Quit => {
+                self.respond(&req, started, Ok(Value::Null));
+                self.quit(ctx);
+                return;
+            }
+        };
+        self.respond(&req, started, result);
+    }
+
+    fn apply_hidden(&mut self) {
+        let hidden = self.hidden_layers();
+        self.renderer.set_hidden_layers(hidden);
+        self.rendered_key = None;
+    }
+
+    /// Everything the frame needs is in: compiled, loaded, caught up, drawn exact.
+    fn is_ready(&self) -> bool {
+        let (ready, total) = self.renderer.progress();
+        let (loaded, textures) = self.renderer.texture_progress();
+        self.movie.is_some()
+            && ready == total
+            && loaded == textures
+            && self.renderer.catchup_progress().is_none()
+            && !self.renderer.buffer_approximate()
+            && self.rendered_key.is_some()
+    }
+
+    fn current_frame(&self) -> u64 {
+        self.movie.as_ref().map_or(0, |m| {
+            m.frame_at_precise(self.clock.time_precise())
+                .min(m.frame_count().saturating_sub(1))
+        })
+    }
+
+    /// Advance a multi-frame command: Some(op) while it continues.
+    fn poll_op(&mut self, op: Op) -> Option<Op> {
+        match op {
+            Op::Wait {
+                req,
+                started,
+                until,
+                frame,
+                deadline,
+                reloads,
+            } => {
+                let done = match until {
+                    None => Instant::now() >= deadline,
+                    Some(Until::Ready) => self.is_ready(),
+                    Some(Until::Reloaded) => self.reloads > reloads,
+                    Some(Until::Frame) => {
+                        let n = frame.unwrap_or(0);
+                        let looped = self.clock.loops() > 0;
+                        looped || self.current_frame() >= n
+                    }
+                    Some(Until::End) => {
+                        !self.clock.playing()
+                            && !self.catchup_paused
+                            && self.clock.time() >= self.duration() - 1e-3
+                    }
+                };
+                if done {
+                    let reply =
+                        json!({ "t": self.clock.time_precise(), "frame": self.current_frame() });
+                    self.respond(&req, started, Ok(reply));
+                    None
+                } else if until.is_some() && Instant::now() >= deadline {
+                    let e = format!("timed out after {:.1} s", started.elapsed().as_secs_f32());
+                    self.respond(&req, started, Err(e));
+                    None
+                } else {
+                    Some(Op::Wait {
+                        req,
+                        started,
+                        until,
+                        frame,
+                        deadline,
+                        reloads,
+                    })
+                }
+            }
+            Op::Scrub {
+                req,
+                started,
+                from,
+                to,
+                duration,
+            } => {
+                let k = if duration <= 0.0 {
+                    1.0
+                } else {
+                    (started.elapsed().as_secs_f64() / duration).min(1.0)
+                };
+                self.seek_precise(from + (to - from) * k);
+                if k < 1.0 {
+                    return Some(Op::Scrub {
+                        req,
+                        started,
+                        from,
+                        to,
+                        duration,
+                    });
+                }
+                // Released: the same path as letting go of the timeline.
+                if let Some(true) = self.scrub_resume.take() {
+                    self.resume_playback();
+                }
+                self.scrub_resume = None;
+                self.scrub_release = Some(Instant::now());
+                self.rendered_key = None;
+                let reply = json!({ "t": self.clock.time_precise() });
+                self.respond(&req, started, Ok(reply));
+                None
+            }
+            Op::Screenshot { req, started, path } => {
+                // The frame on screen, once one is drawn; a one-off readback.
+                if self.rendered_key.is_none() || self.movie.is_none() {
+                    if started.elapsed() > Duration::from_secs(30) {
+                        self.respond(&req, started, Err("no frame drawn in 30 s".into()));
+                        return None;
+                    }
+                    return Some(Op::Screenshot { req, started, path });
+                }
+                let result = match self.renderer.read_output() {
+                    Some(frame) => crate::save_png(&path, &frame)
+                        .map(|()| {
+                            json!({
+                                "path": path,
+                                "w": frame.num_cols(),
+                                "h": frame.num_rows(),
+                                "t": self.clock.time_precise(),
+                                "frame": self.current_frame(),
+                            })
+                        })
+                        .map_err(|e| format!("{e:#}")),
+                    None => Err("nothing rendered yet".into()),
+                };
+                self.respond(&req, started, result);
+                None
+            }
+        }
+    }
+
+    fn counters(&self) -> [u64; COUNTERS.len()] {
+        let r = &self.renderer;
+        [
+            self.frames_rendered,
+            self.perf.skipped,
+            u64::from(self.perf.stalled),
+            u64::from(self.perf.stalled_sound),
+            r.blocking_texture_loads as u64,
+            r.blocking_footage_loads as u64,
+            r.blocking_audio_reads as u64,
+            r.blocking_catchups as u64,
+            r.footage_misses as u64,
+            self.clock.underruns(),
+            self.scrub_preview_frames,
+            self.scrub_exact_frames,
+        ]
+    }
+
+    /// The `stats` reply and the report's final stats.
+    fn stats(&self) -> Value {
+        let mut s = serde_json::Map::new();
+        for ((name, v), b) in COUNTERS.iter().zip(self.counters()).zip(self.base) {
+            s.insert((*name).into(), v.saturating_sub(b).into());
+        }
+        let (ready, total) = self.renderer.progress();
+        let (loaded, textures) = self.renderer.texture_progress();
+        let extra = json!({
+            "renderer": self.renderer.gl_info,
+            "film": self.path,
+            "t": self.clock.time_precise(),
+            "frame": self.current_frame(),
+            "playing": playback_state(self.clock.playing(), self.catchup_paused),
+            "ready": self.is_ready(),
+            "compile": { "ready": ready, "total": total },
+            "textures": { "loaded": loaded, "total": textures },
+            "render_scale": self.effective_scale(),
+            "scale_mode": match self.scale_mode {
+                ScaleMode::Auto => "auto".to_string(),
+                ScaleMode::Fixed(s) => s.to_string(),
+            },
+            "scale_history": self.scale_history,
+            "gpu_ms": control::percentiles(self.gpu_samples.iter().copied()),
+            "frame_ms": control::percentiles(self.frame_samples.iter().copied()),
+            "time_to_exact_ms": control::percentiles(self.time_to_exact_ms.iter().copied()),
+            "sound_buffered_s": self.buffered,
+            "audio": self.clock.has_audio(),
+            "reloads": self.reloads.saturating_sub(1),
+            "compile_failures": self.compile_failures,
+            "gpu_lost": self.gpu_lost,
+        });
+        if let Value::Object(e) = extra {
+            s.extend(e);
+        }
+        Value::Object(s)
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        self.finish_control();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Write the report once (on quit, or when the window closes).
+    fn finish_control(&mut self) {
+        let stats = self.stats();
+        if let Some(c) = self.control.take() {
+            if let Some(op) = &self.op {
+                let req = match op {
+                    Op::Wait { req, .. } | Op::Scrub { req, .. } | Op::Screenshot { req, .. } => {
+                        req
+                    }
+                };
+                eprintln!("control: quit while `{}` was running", req.command.name());
+            }
+            if c.failed() {
+                self.control_failed.store(true, Ordering::Relaxed);
+            }
+            if let Err(e) = c.write_report(stats) {
+                eprintln!("{e:#}");
+                self.control_failed.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 impl eframe::App for Player {
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.finish_control();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // A long gap since the last frame is how a driver reset shows up (the GPU
@@ -1741,6 +2310,7 @@ impl eframe::App for Player {
             self.reload_at = None;
             self.reload();
         }
+        self.run_control(&ctx);
         self.handle_keys(&ctx);
         self.advance_clock();
         self.perf_frame += 1;
@@ -1928,6 +2498,8 @@ impl eframe::App for Player {
             sound: self.soundtrack.stats(),
         });
         self.check_gpu(gap);
+        // Commands waiting for this frame's render (a screenshot, `wait ready`).
+        self.run_control(&ctx);
         let (ready, total) = self.renderer.progress();
         let (loaded, textures) = self.renderer.texture_progress();
         if self.clock.playing()
@@ -1936,6 +2508,7 @@ impl eframe::App for Player {
             || self.renderer.catchup_progress().is_some()
             || self.filling
             || (self.renderer.buffer_approximate() && self.scrub_resume.is_none())
+            || self.op.is_some()
         {
             ctx.request_repaint();
         } else {

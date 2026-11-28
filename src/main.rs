@@ -6,6 +6,7 @@ mod audio;
 mod bundle;
 #[cfg(feature = "webm")]
 mod conform;
+mod control;
 mod export;
 mod fonts;
 mod footage;
@@ -80,6 +81,16 @@ enum Cmd {
         /// Render scale: "auto" (adapts to the GPU) or a fixed fraction like 1.0 or 0.5.
         #[arg(long, default_value = "auto")]
         scale: String,
+        /// Control channel (docs/control.md): "stdio" (JSON lines on stdin/stdout)
+        /// or "tcp:127.0.0.1:7777".
+        #[arg(long)]
+        control: Option<String>,
+        /// Run a file of control commands (JSON lines), then quit.
+        #[arg(long)]
+        script: Option<PathBuf>,
+        /// Write stats and per-command timings as JSON when the player quits.
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
     /// Render stills to PNG.
     Still {
@@ -358,6 +369,9 @@ fn real_main() -> Result<()> {
             movie: m,
             at: None,
             scale: "auto".into(),
+            control: None,
+            script: None,
+            report: None,
         },
         (None, None) => {
             use clap::CommandFactory;
@@ -367,7 +381,14 @@ fn real_main() -> Result<()> {
         }
     };
     match cmd {
-        Cmd::Play { movie, at, scale } => {
+        Cmd::Play {
+            movie,
+            at,
+            scale,
+            control,
+            script,
+            report,
+        } => {
             let movie = project::film(&movie)?;
             let m = load_movie(&movie)?;
             let start = match at {
@@ -386,7 +407,15 @@ fn real_main() -> Result<()> {
                     Some(v)
                 }
             };
-            app::run(movie, start, scale)
+            let control = app::ControlOptions {
+                transport: control
+                    .as_deref()
+                    .map(control::Transport::parse)
+                    .transpose()?,
+                script,
+                report,
+            };
+            app::run(movie, start, scale, control)
         }
         Cmd::Still {
             movie,
