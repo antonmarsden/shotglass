@@ -14,7 +14,10 @@ impl Renderer {
         info: &FrameInfo,
         blocking: bool,
     ) -> Option<glow::Texture> {
-        if self.motion_blur && movie.motion_blur.is_some() {
+        if self.motion_blur
+            && movie.subframes.is_some()
+            && movie.blur_offsets(film_frame(movie, info.t)).len() > 1
+        {
             let r = self.render_blurred(movie, w, h, info, blocking);
             self.audit("render");
             return r;

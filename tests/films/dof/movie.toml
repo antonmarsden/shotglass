@@ -8,7 +8,8 @@
 # moves when the engine does.
 title = "dof"
 fps = 24
-motion_blur = { shutter = 180, samples = 8 }
+subframes = 8
+shutter = 180
 
 [[shot]]
 id = "pull"
@@ -20,4 +21,4 @@ id = "lens-only"
 scene = "scenes/lens.glsl"
 duration = 1.0
 time_offset = 0.5
-motion_blur = { shutter = 0 }    # closed shutter: 8 samples at one time, lens only
+shutter = 0    # closed shutter: 8 samples at one time, lens only

@@ -1,12 +1,14 @@
 # Motion blur
 
-A film can ask for motion blur on every frame (needs `shotglass = "0.1.13"`):
+A film can render every frame as the average of several sub-frames (needs
+`shotglass = "0.1.13"`); with a shutter, that is motion blur:
 
 ```toml
-motion_blur = { shutter = 180, samples = 8 }
+subframes = 8     # renders averaged per frame
+shutter = 180     # spread over half a frame: motion blur
 ```
 
-Each frame is then the **average of the whole frame rendered at `samples` times**
+Each frame is then the **average of the whole frame rendered `subframes` times**
 inside a shutter interval: scenes, layers, comps, transitions and keyframed values
 all move during the shutter, so everything that moves blurs, with no change to any
 shader. It is the engine's temporal supersampling; blur written inside a shader
@@ -14,26 +16,42 @@ shader. It is the engine's temporal supersampling; blur written inside a shader
 
 | field | meaning |
 |---|---|
-| `shutter` | shutter angle in degrees, 0 to 360. 180 = the shutter is open for half a frame (the classic film look); 360 = the whole frame; 0 = no motion blur, but the samples are still drawn (for [sub-frame](#sub-frames) effects such as depth of field). |
-| `samples` | renders averaged per frame, 1 to 64. `samples = 1` is no blur. Cost is `samples` × a frame. 8 is usually smooth; fast motion over a wide shutter may want 16–32. |
+| `subframes` | renders averaged per frame, 1 to 64 (default 1: none). Cost is `subframes` × a frame. 8 is usually smooth; fast motion over a wide shutter may want 16–32. |
+| `shutter` | how far back in time the sub-frames spread, as a shutter angle in degrees, 0 to 360 (default 0). 180 = open for half a frame (the classic film look); 360 = the whole frame; 0 = all at the frame's own time: no motion blur, for [sub-frame](#sub-frames) effects such as depth of field. A shutter needs `subframes` of 2 or more. |
+
+The two are separate settings, as in offline renderers: `subframes` is how many
+renders, `shutter` is whether they move in time.
 
 ## Per shot
 
-A shot can override the film's shutter (the film's `motion_blur` sets `samples`):
+A shot can override either:
 
 ```toml
 [[shot]]
 id = "fight"
 scene = "scenes/fight.glsl"
 duration = 4
-motion_blur = { shutter = 45 }   # crisp, staccato; 0 = no motion blur
+shutter = 45        # crisp, staccato; 0 = no motion blur
+
+[[shot]]
+id = "title"
+scene = "scenes/title.glsl"
+duration = 3
+subframes = 1       # nothing moves: one render per frame
+
+[[shot]]
+id = "macro"
+scene = "scenes/macro.glsl"
+duration = 2
+subframes = 32      # a shallow-focus close-up wants more lens samples
 ```
 
-The shot's shutter applies to the whole frame while it is on screen, layers
+A film can also leave `subframes` at 1 and give it only to the shots that need it.
+Over a transition the count is the larger of the two shots'. The shot's shutter applies to the whole frame while it is on screen, layers
 included. Over a transition the shutter goes from the outgoing shot's to the incoming
 shot's as the transition progresses, so the streak length never jumps; at a hard cut
-the new shot's shutter starts on its first frame. A comp's shots can't set it: a comp
-is blurred with whatever shows it.
+the new shot's shutter starts on its first frame. A comp's shots can't set either: a
+comp is sampled with whatever shows it.
 
 ## What is sampled
 
@@ -69,7 +87,7 @@ shadows or antialiasing can use the same samples instead of looping in the shade
 `iSubframe` (0 … `iSubframeCount` − 1), `iSubframeCount`, and `iSubframeJitter`, four
 values in [0, 1), spread evenly over the samples and the same every run (`.xy` for a lens
 position, `.zw` free). With `shutter = 0` the samples are all at the frame's time: depth of field with a
-moving camera and no motion blur. Without blur (`samples = 1`, the player) they are
+moving camera and no motion blur. With one sub-frame (`subframes = 1`, the player) they are
 0, 1 and 0.5, so a lens is a pinhole;
 feedback buffers always see that. Library code that should also work on older engines:
 
@@ -85,7 +103,7 @@ feedback buffers always see that. Library code that should also work on older en
 
 `shotglass still`, `strip` and `export` (WebM, ffmpeg and PNG) render the blur.
 **The player shows the film without blur**: it renders once per film frame and never
-waits, and `samples` × the work wouldn't fit. Use `shotglass still` or `strip` to look
+waits, and `subframes` × the work wouldn't fit. Use `shotglass still` or `strip` to look
 at blurred frames. `shotglass quality` measures the unblurred picture for now.
 
 See [the design note](design/motion-blur.md) for why it works this way.

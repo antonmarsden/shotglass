@@ -3120,40 +3120,44 @@ fn buffers_need_contract_0_1_9() {
 }
 
 #[test]
-fn motion_blur_is_parsed_and_validated() {
-    let blur = |b: &str| fixture(&format!("fps = 10\nmotion_blur = {b}\n{M}"), Path::new("."));
-    assert_eq!(fixture(M, Path::new(".")).unwrap().motion_blur, None);
+fn subframes_and_shutter_are_parsed_and_validated() {
+    let film = |b: &str| fixture(&format!("fps = 10\n{b}\n{M}"), Path::new("."));
+    assert_eq!(fixture(M, Path::new(".")).unwrap().subframes, None);
     assert_eq!(
-        blur("{ shutter = 180, samples = 4 }").unwrap().motion_blur,
-        Some(MotionBlur {
-            shutter: 180.0,
-            samples: 4
+        film("subframes = 4\nshutter = 180").unwrap().subframes,
+        Some(Subframes {
+            count: 4,
+            shutter: 180.0
         })
     );
-    // One sample is no blur: the old path.
-    assert_eq!(
-        blur("{ shutter = 180, samples = 1 }").unwrap().motion_blur,
-        None
-    );
-    // A closed shutter (#174): sub-frames all at the frame's time, for the lens only.
-    let m = blur("{ shutter = 0, samples = 4 }").unwrap();
+    // One sub-frame everywhere is the old path.
+    assert_eq!(film("subframes = 1").unwrap().subframes, None);
+    // No shutter: 0, all sub-frames at the frame's time (lens only, #174).
+    let m = film("subframes = 4").unwrap();
+    assert_eq!(m.subframes.unwrap().shutter, 0.0);
     assert_eq!(m.blur_offsets(10), vec![0.0; 4]);
+    assert_eq!(
+        film("subframes = 4\nshutter = 0").unwrap().blur_offsets(10),
+        vec![0.0; 4]
+    );
     for bad in [
-        "{ shutter = -1, samples = 4 }",
-        "{ shutter = 361, samples = 4 }",
-        "{ shutter = 180, samples = 0 }",
-        "{ shutter = 180, samples = 65 }",
-        "{ shutter = 180 }",
-        "{ shutter = 180, samples = 4, angle = 1 }",
+        "subframes = 4\nshutter = -1",
+        "subframes = 4\nshutter = 361",
+        "subframes = 0",
+        "subframes = 65",
+        "subframes = 4\nmotion_blur = { shutter = 180, samples = 4 }",
     ] {
-        assert!(blur(bad).is_err(), "{bad}");
+        assert!(film(bad).is_err(), "{bad}");
     }
+    // A shutter needs sub-frames to spread over.
+    let e = err(film("shutter = 180"));
+    assert!(e.contains("subframes"), "{e}");
 }
 
 #[test]
 fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
     let m = fixture(
-        &format!("fps = 10\nmotion_blur = {{ shutter = 180, samples = 4 }}\n{M}"),
+        &format!("fps = 10\nsubframes = 4\nshutter = 180\n{M}"),
         Path::new("."),
     )
     .unwrap();
@@ -3172,13 +3176,14 @@ fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
     // Shot b starts at 4 with a transition: motion is continuous over its start.
     close(&m.blur_times(40), &[3.9625, 3.975, 3.9875, 4.0]);
     let mut plain = m.clone();
-    plain.motion_blur = None;
+    plain.subframes = None;
     assert_eq!(plain.blur_times(20), vec![2.0]);
     // A loop film's first frame reaches back over the seam.
     let mut l = fixture(
         r#"fps = 10
         loop = true
-        motion_blur = { shutter = 360, samples = 2 }
+        subframes = 2
+        shutter = 360
         [[shot]]
         id = "a"
         scene = "a.glsl"
@@ -3189,46 +3194,54 @@ fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
     .unwrap();
     close(&l.blur_times(0), &[0.95, 0.0]);
     close(&l.blur_times(10), &[0.95, 0.0]);
-    l.motion_blur = None;
+    l.subframes = None;
     close(&l.blur_times(3), &[0.3]);
 }
 
 #[test]
-fn motion_blur_needs_its_contract_and_is_film_level() {
+fn subframes_need_their_contract_and_are_film_level() {
     let m = fixture(
-        &format!("shotglass = \"0.1.12\"\nmotion_blur = {{ shutter = 180, samples = 4 }}\n{M}"),
+        &format!("shotglass = \"0.1.12\"\nsubframes = 4\nshutter = 180\n{M}"),
         Path::new("."),
     )
     .unwrap();
     let w = m.contract_warning().unwrap();
-    assert!(w.contains("motion_blur") && w.contains("0.1.13"), "{w}");
+    assert!(w.contains("subframes") && w.contains("0.1.13"), "{w}");
     let ok = fixture(
-        &format!("shotglass = \"0.1.13\"\nmotion_blur = {{ shutter = 180, samples = 4 }}\n{M}"),
+        &format!("shotglass = \"0.1.13\"\nsubframes = 4\nshutter = 180\n{M}"),
         Path::new("."),
     )
     .unwrap();
     assert!(ok.contract_warning().is_none());
-    // A comp file can't set it: comps are sampled with the film.
-    let dir = std::env::temp_dir().join(format!("sg-blur-comp-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("c.toml"),
-        "motion_blur = { shutter = 180, samples = 4 }\n[[shot]]\nid=\"c\"\nscene=\"a.glsl\"\nduration=1\n",
-    )
-    .unwrap();
-    let e = fixture(
-        "[comps]\nc = \"c.toml\"\n[[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=1\n",
-        &dir,
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let e = format!("{:#}", e.unwrap_err());
-    assert!(e.contains("motion_blur"), "{e}");
+    // A comp file can't set them, top level or on a shot: comps are sampled with the film.
+    for (i, body) in [
+        "subframes = 4\n[[shot]]\nid=\"c\"\nscene=\"a.glsl\"\nduration=1\n",
+        "[[shot]]\nid=\"c\"\nscene=\"a.glsl\"\nduration=1\nshutter = 90\n",
+        "[[shot]]\nid=\"c\"\nscene=\"a.glsl\"\nduration=1\nsubframes = 4\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = std::env::temp_dir().join(format!("sg-blur-comp-{}-{i}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.toml"), body).unwrap();
+        let e = fixture(
+            "[comps]\nc = \"c.toml\"\n[[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=1\n",
+            &dir,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(
+            e.contains("subframes") || e.contains("shutter"),
+            "{body}: {e}"
+        );
+    }
 }
 
 #[test]
 fn blur_offsets_are_relative_and_clamped() {
     let m = fixture(
-        &format!("fps = 10\nmotion_blur = {{ shutter = 360, samples = 4 }}\n{M}"),
+        &format!("fps = 10\nsubframes = 4\nshutter = 360\n{M}"),
         Path::new("."),
     )
     .unwrap();
@@ -3244,29 +3257,27 @@ fn blur_offsets_are_relative_and_clamped() {
     assert!(o.iter().all(|&x| x == 0.0), "{o:?}");
 }
 
+/// a: 0..5, b: 4..9 with a 1 s transition in, c: 8..11 after a hard cut; `head` is the
+/// film's sub-frame fields, `shots` each shot's extra lines.
+fn override_film(head: &str, shots: [&str; 3]) -> Result<Movie> {
+    let mut t = format!("fps = 10\n{head}\n");
+    for (id, (extra, tr)) in ["a", "b", "c"].iter().zip(shots.iter().zip([
+        "",
+        "transition = { type = \"fx/crossfade.glsl\", duration = 1 }\n",
+        "",
+    ])) {
+        let d = if *id == "c" { 3 } else { 5 };
+        t += &format!(
+            "[[shot]]\nid = \"{id}\"\nscene = \"{id}.glsl\"\nduration = {d}\n{tr}{extra}\n"
+        );
+    }
+    fixture(&t, Path::new("."))
+}
+
 #[test]
 fn shots_override_the_shutter() {
-    // a: 0..5, b: 4..9 with a 1 s transition in, c: 8..11 after a hard cut.
-    let film = |shots: [&str; 3]| {
-        let mut t = String::from("fps = 10\nmotion_blur = { shutter = 180, samples = 4 }\n");
-        for (id, (extra, tr)) in ["a", "b", "c"].iter().zip(shots.iter().zip([
-            "",
-            "transition = { type = \"fx/crossfade.glsl\", duration = 1 }\n",
-            "",
-        ])) {
-            let d = if *id == "c" { 3 } else { 5 };
-            t += &format!(
-                "[[shot]]\nid = \"{id}\"\nscene = \"{id}.glsl\"\nduration = {d}\n{tr}{extra}\n"
-            );
-        }
-        fixture(&t, Path::new("."))
-    };
-    let m = film([
-        "motion_blur = { shutter = 0 }",
-        "motion_blur = { shutter = 360 }",
-        "",
-    ])
-    .unwrap();
+    let head = "subframes = 4\nshutter = 180";
+    let m = override_film(head, ["shutter = 0", "shutter = 360", ""]).unwrap();
     assert_eq!(m.shots[0].shutter, Some(0.0));
     assert_eq!(m.shots[2].shutter, None);
     // Closed shutter (#174): all samples at the frame's time (no motion, lens only).
@@ -3282,19 +3293,46 @@ fn shots_override_the_shutter() {
     let o = m.blur_offsets(95);
     assert!((o[0] + 0.0375).abs() < 1e-6, "{o:?}");
     for bad in [
-        "motion_blur = { shutter = -1 }",
-        "motion_blur = { shutter = 361 }",
-        "motion_blur = { shutter = 90, samples = 4 }",
+        "shutter = -1",
+        "shutter = 361",
+        "subframes = 0",
+        "subframes = 65",
+        "motion_blur = { shutter = 90 }",
     ] {
-        assert!(film([bad, "", ""]).is_err(), "{bad}");
+        assert!(override_film(head, [bad, "", ""]).is_err(), "{bad}");
     }
-    // A shot override needs the film's motion_blur.
-    let e = fixture(
-        "[[shot]]\nid = \"a\"\nscene = \"a.glsl\"\nduration = 1\nmotion_blur = { shutter = 90 }\n",
-        Path::new("."),
-    )
-    .unwrap_err();
-    assert!(format!("{e:#}").contains("film's motion_blur"), "{e:#}");
+    // A shot's shutter needs sub-frames somewhere.
+    let e = err(override_film("", ["shutter = 90", "", ""]));
+    assert!(e.contains("shot \"a\"") && e.contains("subframes"), "{e}");
+}
+
+#[test]
+fn shots_override_the_subframe_count() {
+    // The film renders one sub-frame; shot b asks for 8 with a shutter, shot c for 2.
+    let m = override_film("", ["", "subframes = 8\nshutter = 180", "subframes = 2"]).unwrap();
+    assert_eq!(
+        m.subframes,
+        Some(Subframes {
+            count: 1,
+            shutter: 0.0
+        })
+    );
+    // Shot a: one sub-frame (the renderer takes the old path for it).
+    assert_eq!(m.blur_offsets(20), vec![0.0]);
+    // The a → b transition: the larger count, the shutter interpolated (0 → 180).
+    let o = m.blur_offsets(45);
+    assert_eq!(o.len(), 8);
+    assert!((o[0] + 0.875 * 0.025).abs() < 1e-6, "{o:?}");
+    // Shot b on its own: 8 over half a frame.
+    let o = m.blur_offsets(60);
+    assert_eq!(o.len(), 8);
+    assert!((o[0] + 0.875 * 0.05).abs() < 1e-6, "{o:?}");
+    // Shot c: 2 sub-frames, the film's shutter (0): both at the frame's time.
+    assert_eq!(m.blur_offsets(95), vec![0.0; 2]);
+    // A film of 8 with a cheap shot of 1.
+    let m = override_film("subframes = 8\nshutter = 180", ["subframes = 1", "", ""]).unwrap();
+    assert_eq!(m.blur_offsets(20), vec![0.0]);
+    assert_eq!(m.blur_offsets(95).len(), 8);
 }
 
 #[test]

@@ -90,7 +90,7 @@ The detailed user documentation lives in [`docs/`](docs/):
 - [Channels: textures, footage and text](docs/channels.md): What a shot can bind to `iChannel0..7`: images, image sequences and AV1 WebM video (footage), laid-out text, glyph runs, and SRT or WebVTT subtitles, plus getting fonts.
 - [Layers and blends](docs/layers.md): Layers over spans of the film, their opacity and scale, blend modes and reading other layers.
 - [Feedback buffers](docs/buffers.md): State kept from frame to frame (trails, echo, simulations), history, resets, and how seeking stays exact.
-- [Motion blur](docs/motion-blur.md): `motion_blur = { shutter, samples }`: each exported frame the average of the whole frame over a shutter, so footage, layers and comps blur with no shader changes.
+- [Motion blur](docs/motion-blur.md): `subframes` and `shutter` (film or shot): each exported frame the average of several renders of the whole frame, over a shutter for motion blur or at one time for lens effects, so footage, layers and comps blur with no shader changes.
 - [Sound](docs/sound.md): Music, per-shot sound and the mix pass, all synthesised on the GPU in GLSL.
 - [Loop films](docs/loop-films.md): Films that play forever (`loop = true`), Shadertoy-style, with a seamless picture and sound.
 - [The player](docs/player.md): The interactive player, avoiding frame drops, and how long films stay fast.

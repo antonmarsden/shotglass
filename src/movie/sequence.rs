@@ -234,22 +234,19 @@ pub(super) fn build_sequence(
             tail,
             gain: s.sound_gain.unwrap_or(1.0),
         });
-        let shutter = match s.motion_blur {
-            None => None,
-            Some(_) if sc.comp.is_some() => bail!(
-                "{}: motion_blur is the film's; a comp's shots are blurred with the shot or layer \
-                 that shows the comp",
+        if sc.comp.is_some() && (s.subframes.is_some() || s.shutter.is_some()) {
+            bail!(
+                "{}: subframes and shutter are the film's; a comp's shots are sampled with \
+                 the shot or layer that shows the comp",
                 ctx()
-            ),
-            Some(b) if !(0.0..=360.0).contains(&b.shutter) => bail!(
-                "{}: motion_blur shutter = {} must be 0 (sharp) to 360 degrees",
-                ctx(),
-                b.shutter
-            ),
-            Some(b) => Some(b.shutter),
-        };
+            );
+        }
+        let what = format!("{}: ", ctx());
+        let shutter = s.shutter.map(|a| check_shutter(&what, a)).transpose()?;
+        let subframes = s.subframes.map(|n| check_subframes(&what, n)).transpose()?;
         shots.push(Shot {
             shutter,
+            subframes,
             channels,
             sound,
             id: s.id,

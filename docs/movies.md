@@ -40,7 +40,8 @@ fps = 30                      # or 29.97, or "30000/1001"; frame stepping, iFram
 # glsl = "430"                # opt in to a later GLSL; see "Portable shaders" (default 330)
 # loop = true                 # play forever, Shadertoy-style; see "Loop films"
 # loop = "warm"               # ... and feedback buffers carry their state over the seam (0.1.10)
-# motion_blur = { shutter = 180, samples = 8 }   # still/strip/export average 8 sub-frame renders; see docs/motion-blur.md (0.1.13)
+# subframes = 8                # still/strip/export average 8 sub-frame renders; see docs/motion-blur.md (0.1.13)
+# shutter = 180                 # spread them over half a frame: motion blur (0 = none, default)
 
 [sound]
 music = "music.glsl"          # optional
@@ -57,7 +58,8 @@ uniforms.uOrbit  = [0.0, 0.0]                                  # vec2 (up to vec
 uniforms.uDist   = { keys = [[0, 0.95], [6, 0.22]], ease = "smoother" }
 uniforms.uLight  = { keys = [[0, 1], [6.4, 1], [8.2, 0, "in"]] }   # per-key ease
 sound = "sfx/candle.glsl"     # this shot's sound
-# motion_blur = { shutter = 45 }   # override the film's motion_blur shutter for this shot (0 = no motion blur; the samples still render)
+# shutter = 45                  # this shot's shutter (0 = no motion blur; the sub-frames still render)
+# subframes = 1                 # this shot's sub-frame count
 
 [[shot]]
 id = "moon"

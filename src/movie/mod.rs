@@ -105,9 +105,12 @@ struct MovieFile {
     /// `"warm"` (#138): also a seamless loop for feedback buffers.
     #[serde(rename = "loop")]
     looping: Option<toml::Value>,
-    /// Motion blur (#170): `{ shutter = <degrees>, samples = <n> }`, each frame the mean
-    /// of the whole frame rendered at `samples` times inside the shutter.
-    motion_blur: Option<MotionBlurFile>,
+    /// Sub-frames (#170, #174): each frame the mean of the whole frame rendered this many
+    /// times (1..=`MAX_SUBFRAMES`, default 1), spread over `shutter`.
+    subframes: Option<u32>,
+    /// Shutter angle in degrees (0..=360, default 0): how far back in time the sub-frames
+    /// spread. 0 = all at the frame's time (no motion blur).
+    shutter: Option<f32>,
     sound: Option<SoundFile>,
     #[serde(rename = "shot", default)]
     shots: Vec<ShotFile>,
@@ -137,45 +140,36 @@ struct MovieFile {
     comps: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MotionBlurFile {
-    /// Shutter angle in degrees: 360 = the shutter is open for the whole frame.
-    shutter: f32,
-    samples: u32,
-}
+/// The most sub-frames a film or shot may ask for.
+pub const MAX_SUBFRAMES: u32 = 64;
 
-/// The most sub-frame samples `motion_blur` may ask for.
-pub const MAX_BLUR_SAMPLES: u32 = 64;
-
-/// `motion_blur` (#170), resolved: only present when it blurs (`samples` ≥ 2).
+/// The film's sub-frame settings (#170, #174), resolved: only present when some frame
+/// renders more than one sub-frame (the film's `subframes` or a shot's >= 2).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MotionBlur {
-    /// Degrees, in [0, 360] (0: no motion, sub-frames at the frame's time, #174).
+pub struct Subframes {
+    /// The film's count, 1..=`MAX_SUBFRAMES` (a shot may override it).
+    pub count: u32,
+    /// The film's shutter in degrees, 0..=360 (a shot may override it).
     pub shutter: f32,
-    /// 2..=`MAX_BLUR_SAMPLES`.
-    pub samples: u32,
 }
 
-fn motion_blur(f: Option<&MotionBlurFile>) -> Result<Option<MotionBlur>> {
-    let Some(f) = f else { return Ok(None) };
-    if !(f.shutter >= 0.0 && f.shutter <= 360.0) {
+/// `subframes = n` (`what` names the film or shot in the error).
+fn check_subframes(what: &str, n: u32) -> Result<u32> {
+    if n == 0 || n > MAX_SUBFRAMES {
+        bail!("{what}subframes = {n} must be 1 to {MAX_SUBFRAMES}");
+    }
+    Ok(n)
+}
+
+/// `shutter = degrees` (`what` names the film or shot in the error).
+fn check_shutter(what: &str, s: f32) -> Result<f32> {
+    if !(0.0..=360.0).contains(&s) {
         bail!(
-            "motion_blur: shutter = {} must be an angle in degrees from 0 to 360 \
-             (180 = open for half the frame; 0 = no motion, sub-frames for the lens only)",
-            f.shutter
+            "{what}shutter = {s} must be an angle in degrees from 0 to 360 \
+             (180 = open for half the frame; 0 = no motion blur)"
         );
     }
-    if f.samples == 0 || f.samples > MAX_BLUR_SAMPLES {
-        bail!(
-            "motion_blur: samples = {} must be 1 to {MAX_BLUR_SAMPLES}",
-            f.samples
-        );
-    }
-    Ok((f.samples > 1).then_some(MotionBlur {
-        shutter: f.shutter,
-        samples: f.samples,
-    }))
+    Ok(s)
 }
 
 /// A comp file (#74): a sequence of its own, picture only. Everything else (fps,
@@ -254,15 +248,10 @@ struct ShotFile {
     sound_gain: Option<f32>,
     /// Channel sources for iChannel0..: names from [textures], paths, `<lib/path>`, tables, "".
     channels: Option<Vec<toml::Value>>,
-    /// Motion blur (#170): `{ shutter = <degrees> }` overrides the film's shutter for
-    /// this shot (0 = no motion blur, the samples still render). Needs the film's `motion_blur`.
-    motion_blur: Option<ShotBlurFile>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ShotBlurFile {
-    shutter: f32,
+    /// Sub-frames (#174): this shot's count, overriding the film's `subframes`.
+    subframes: Option<u32>,
+    /// This shot's shutter in degrees, overriding the film's (0 = no motion blur).
+    shutter: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -1079,9 +1068,11 @@ pub struct Shot {
     pub sound: Option<ShotSound>,
     /// What iChannel0..N_CHANNELS-1 carry (None: black, `iChannelResolution` 0).
     pub channels: [Option<Channel>; N_CHANNELS],
-    /// `motion_blur = { shutter }` (#170): this shot's shutter in degrees, 0..=360,
-    /// overriding the film's (None: the film's).
+    /// `shutter` (#170): this shot's shutter in degrees, 0..=360, overriding the film's
+    /// (None: the film's).
     pub shutter: Option<f32>,
+    /// `subframes` (#174): this shot's sub-frame count, overriding the film's.
+    pub subframes: Option<u32>,
 }
 
 impl Shot {
@@ -1394,9 +1385,9 @@ pub struct Movie {
     /// state is the fold from the start of the period before, so frame 0 follows a
     /// whole period instead of a reset (`gfx::fold`). Always false without a loop.
     pub warm: bool,
-    /// `motion_blur` (#170); None = no blur (absent, or `samples = 1`). Always None in a
-    /// comp's own movie: blur is the film's, and comps are sampled with it.
-    pub motion_blur: Option<MotionBlur>,
+    /// `subframes`/`shutter` (#170, #174); None = one sub-frame everywhere (the old
+    /// path). Always None in a comp's own movie: comps are sampled with the film.
+    pub subframes: Option<Subframes>,
     /// Movie-level music/ambience (`mainSound`, movie time).
     pub music: Option<PathBuf>,
     /// Final mix pass (`mainMix`).
@@ -1611,8 +1602,8 @@ impl Movie {
             features.push("video channels (video = \"….webm\"), which need shotglass 0.1.12");
             need = semver::Version::new(0, 1, 12);
         }
-        if self.motion_blur.is_some() {
-            features.push("motion_blur, which needs shotglass 0.1.13");
+        if self.subframes.is_some() {
+            features.push("subframes (motion blur), which need shotglass 0.1.13");
             need = semver::Version::new(0, 1, 13);
         }
         if features.is_empty() {
@@ -2135,7 +2126,16 @@ impl Movie {
         let buffer_decls = buffer_decls(&f.buffers)?;
         // [comps] (#74): names first; shots, layers and comps refer to them by index.
         let film_loop = loop_mode("", f.looping.as_ref())?;
-        let motion_blur = motion_blur(f.motion_blur.as_ref())?;
+        let film_subframes = f
+            .subframes
+            .map(|n| check_subframes("", n))
+            .transpose()?
+            .unwrap_or(1);
+        let film_shutter = f
+            .shutter
+            .map(|s| check_shutter("", s))
+            .transpose()?
+            .unwrap_or(0.0);
         let decls = comp_decls(&f.comps)?;
         let comp_names: Vec<String> = decls.iter().map(|d| d.name.clone()).collect();
         let comp_rels: Vec<String> = decls.iter().map(|d| d.rel.clone()).collect();
@@ -2161,14 +2161,25 @@ impl Movie {
             f.channels.as_deref(),
             film_loop.0,
         )?;
-        if motion_blur.is_none()
-            && let Some(s) = shots.iter().find(|s| s.shutter.is_some())
-        {
-            bail!(
-                "shot \"{}\": motion_blur needs the film's motion_blur = {{ shutter, samples }} \
-                 (samples are the film's; a shot only overrides the shutter)",
-                s.id
-            );
+        // Some frame renders more than one sub-frame, or it's the old path.
+        let subframes = (film_subframes > 1
+            || shots.iter().any(|s| s.subframes.is_some_and(|n| n > 1)))
+        .then_some(Subframes {
+            count: film_subframes,
+            shutter: film_shutter,
+        });
+        if subframes.is_none() {
+            let shot_shutter = shots.iter().find(|s| s.shutter.is_some_and(|a| a > 0.0));
+            if film_shutter > 0.0 || shot_shutter.is_some() {
+                let what = match shot_shutter {
+                    Some(s) if film_shutter == 0.0 => format!("shot \"{}\": ", s.id),
+                    _ => String::new(),
+                };
+                bail!(
+                    "{what}shutter needs sub-frames to spread over: set subframes = <n> \
+                     (2 or more, e.g. 8) on the film or a shot"
+                );
+            }
         }
         if loop_frames.is_some() {
             let first = &shots[0];
@@ -2233,7 +2244,7 @@ impl Movie {
                     glsl,
                     loop_frames,
                     warm: d.warm,
-                    motion_blur: None,
+                    subframes: None,
                     music: None,
                     mix: None,
                     mix_lookback: 1.0,
@@ -2267,7 +2278,7 @@ impl Movie {
             glsl,
             loop_frames,
             warm: film_loop.1,
-            motion_blur,
+            subframes,
             volume: f.sound.as_ref().and_then(|s| s.volume).unwrap_or(1.0),
             music: f
                 .sound
@@ -2341,16 +2352,17 @@ impl Movie {
     /// frame reaches back over the seam. Without blur: `[0]`.
     pub fn blur_offsets(&self, n: u64) -> Vec<f64> {
         let n = self.wrap_frame(n);
-        let Some(b) = self.motion_blur else {
+        let Some(b) = self.subframes else {
             return vec![0.0];
         };
+        let count = self.subframes_at(self.frame_time(n), b);
         let t0 = self.frame_time_precise(n);
         let dt = self.fps_den as f64 / self.fps_num as f64;
         let open = self.shutter_at(self.frame_time(n), b) as f64 / 360.0 * dt;
         // A closed shutter keeps its sub-frames, all at the frame's time (#174): no
         // motion blur, but lens and other per-sample jitter still average.
-        if open == 0.0 {
-            return vec![0.0; b.samples as usize];
+        if open == 0.0 || count == 1 {
+            return vec![0.0; count as usize];
         }
         let i = self
             .shots
@@ -2364,15 +2376,25 @@ impl Movie {
             }
             _ => f64::INFINITY,
         };
-        (0..b.samples)
-            .map(|k| -((1.0 - (k as f64 + 1.0) / b.samples as f64) * open).min(back))
+        (0..count)
+            .map(|k| -((1.0 - (k as f64 + 1.0) / count as f64) * open).min(back))
             .collect()
+    }
+
+    /// The sub-frame count at `t` (#174): the shot's override or the film's; over a
+    /// transition the larger of the two shots', so neither side loses samples.
+    fn subframes_at(&self, t: f32, b: Subframes) -> u32 {
+        let of = |i: usize| self.shots[i].subframes.unwrap_or(b.count);
+        match self.at(t) {
+            At::Shot { shot, .. } => of(shot),
+            At::Transition { from, to, .. } => of(from).max(of(to)),
+        }
     }
 
     /// The shutter angle at `t` (#170): the shot's override or the film's; over a
     /// transition, from the outgoing shot's to the incoming shot's as progress goes 0 → 1,
     /// so the streak length never jumps.
-    fn shutter_at(&self, t: f32, b: MotionBlur) -> f32 {
+    fn shutter_at(&self, t: f32, b: Subframes) -> f32 {
         let of = |i: usize| self.shots[i].shutter.unwrap_or(b.shutter);
         match self.at(t) {
             At::Shot { shot, .. } => of(shot),
