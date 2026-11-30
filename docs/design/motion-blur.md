@@ -56,10 +56,16 @@ it: comps are sampled with the film. Engine contract 0.1.13.
 `Movie::blur_offsets(n)`, a pure function of (film, n), gives the offsets from the
 time rendered; `blur_times(n)` adds them to `frame_time(n)`:
 
-    t_k = frame_time(n) − (1 − (k + 1)/N) · shutter/360 · frame,   k = 0..N−1
+    t_k = frame_time(n) − (1 − (k + ½)/N) · shutter/360 · frame,   k = 0..N−1
 
-so the interval is `[frame_time(n) − shutter/360 · frame, frame_time(n)]`, the last
-sample at the frame's own time.
+so the interval is `[frame_time(n) − shutter/360 · frame, frame_time(n)]`, cut into N
+equal slices with a sample in the middle of each. At first the samples sat at each
+slice's end (the last at the frame's own time), which put the mean sample time half a
+slice (shutter/2N) after the interval's middle: the blur trailed the motion by that
+much more than the shutter does. Midpoints make the samples an unbiased box filter
+over the interval at any N; at low N the streak is still N discrete copies (a
+per-frame jitter would trade them for flicker, and the times must stay a function of
+(film, n)).
 
 The brief suggested a shutter **centred** on `frame_time(n)`. Trailing is chosen
 instead (input from the owner's planning session):
@@ -74,8 +80,9 @@ instead (input from the owner's planning session):
 - It matches a film camera: the streak ends at the object's current position.
 
 The cost: moving objects appear about half a shutter later than a centred shutter
-would show them. The last sample is exactly the sharp frame's time, so a blurred frame
-is "the sharp frame plus its trail". A `still` at a time between frames keeps that
+would show them. No sample is at the sharp frame's own time any more: the
+latest is half a slice before it, so a blurred frame is the trail leading up to the
+sharp frame rather than "the sharp frame plus its trail". A `still` at a time between frames keeps that
 time as the shutter's end (as an unblurred still keeps it for iTime); the clamp
 distances are still frame n's.
 

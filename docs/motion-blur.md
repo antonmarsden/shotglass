@@ -57,7 +57,8 @@ comp is sampled with whatever shows it.
 
 - **Times.** A *trailing* shutter, like a film camera's: the interval ends at the
   frame's own time `frame_time(n)` and reaches `shutter/360` of a frame back; the
-  samples are spread evenly over it, the last at the frame's time. Moving things look
+  interval is cut into `subframes` equal slices and each sample is taken in the
+  middle of one (so the samples' average time is the middle of the shutter). Moving things look
   as if they had a streak behind them that ends where they are. The times depend only
   on the film and the frame number, so the output stays deterministic.
 - **Cuts.** The shutter never reaches back over a hard cut (a shot without a
