@@ -14,7 +14,7 @@ shader. It is the engine's temporal supersampling; blur written inside a shader
 
 | field | meaning |
 |---|---|
-| `shutter` | shutter angle in degrees, above 0 and at most 360. 180 = the shutter is open for half a frame (the classic film look); 360 = the whole frame. |
+| `shutter` | shutter angle in degrees, 0 to 360. 180 = the shutter is open for half a frame (the classic film look); 360 = the whole frame; 0 = no motion blur, but the samples are still drawn (for [sub-frame](#sub-frames) effects such as depth of field). |
 | `samples` | renders averaged per frame, 1 to 64. `samples = 1` is no blur. Cost is `samples` × a frame. 8 is usually smooth; fast motion over a wide shutter may want 16–32. |
 
 ## Per shot
@@ -26,7 +26,7 @@ A shot can override the film's shutter (the film's `motion_blur` sets `samples`)
 id = "fight"
 scene = "scenes/fight.glsl"
 duration = 4
-motion_blur = { shutter = 45 }   # crisp, staccato; 0 = sharp
+motion_blur = { shutter = 45 }   # crisp, staccato; 0 = no motion blur
 ```
 
 The shot's shutter applies to the whole frame while it is on screen, layers
@@ -68,7 +68,9 @@ Each sample's shaders can tell which sample they are drawing, so depth of field,
 shadows or antialiasing can use the same samples instead of looping in the shader:
 `iSubframe` (0 … `iSubframeCount` − 1), `iSubframeCount`, and `iSubframeJitter`, four
 values in [0, 1), spread evenly over the samples and the same every run (`.xy` for a lens
-position, `.zw` free). Without blur they are 0, 1 and 0.5, so a lens is a pinhole;
+position, `.zw` free). With `shutter = 0` the samples are all at the frame's time: depth of field with a
+moving camera and no motion blur. Without blur (`samples = 1`, the player) they are
+0, 1 and 0.5, so a lens is a pinhole;
 feedback buffers always see that. Library code that should also work on older engines:
 
 ```glsl

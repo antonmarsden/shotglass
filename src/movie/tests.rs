@@ -3135,8 +3135,11 @@ fn motion_blur_is_parsed_and_validated() {
         blur("{ shutter = 180, samples = 1 }").unwrap().motion_blur,
         None
     );
+    // A closed shutter (#174): sub-frames all at the frame's time, for the lens only.
+    let m = blur("{ shutter = 0, samples = 4 }").unwrap();
+    assert_eq!(m.blur_offsets(10), vec![0.0; 4]);
     for bad in [
-        "{ shutter = 0, samples = 4 }",
+        "{ shutter = -1, samples = 4 }",
         "{ shutter = 361, samples = 4 }",
         "{ shutter = 180, samples = 0 }",
         "{ shutter = 180, samples = 65 }",
@@ -3266,8 +3269,8 @@ fn shots_override_the_shutter() {
     .unwrap();
     assert_eq!(m.shots[0].shutter, Some(0.0));
     assert_eq!(m.shots[2].shutter, None);
-    // Sharp shot: one sample, no offset.
-    assert_eq!(m.blur_offsets(20), vec![0.0]);
+    // Closed shutter (#174): all samples at the frame's time (no motion, lens only).
+    assert_eq!(m.blur_offsets(20), vec![0.0; 4]);
     // Shot b on its own: 360° = the whole frame.
     let o = m.blur_offsets(60);
     assert!((o[0] + 0.075).abs() < 1e-6, "{o:?}");

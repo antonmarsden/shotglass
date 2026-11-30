@@ -28,7 +28,7 @@ rendered. It's a separate effect (#75 lists frame blending for footage).
 ### The field
 
 `motion_blur = { shutter = <degrees>, samples = <n> }` in `movie.toml` at film level,
-and `motion_blur = { shutter = <degrees> }` on a `[[shot]]` (0..=360, 0 = sharp) to
+and `motion_blur = { shutter = <degrees> }` on a `[[shot]]` (0..=360, 0 = no motion blur) to
 override the shutter for that shot. Blur is normally on for a whole film (a camera's
 180° shutter); a per-shot shutter covers the stylistic exceptions (a narrow shutter for
 a crisp action scene, a wide one for a dreamy one).
@@ -40,11 +40,13 @@ length never jumps; `samples` stays the film's, so sample times stay a pure func
 (film, n). Rejected: blurring each shot separately and transitioning the blurred
 pictures (the transition's own motion wouldn't blur, and it needs a float target per
 shot), and taking the larger shutter during transitions (a jump at the start). A shot
-whose shutter is 0 renders once: exactly the unblurred frame. Comp shots can't set it.
+whose shutter is 0 still renders `samples` sub-frames, all at the frame's time (#174):
+no motion blur, but per-sample lens jitter still averages; a shader that ignores the
+jitter gets exactly the unblurred frame. Comp shots can't set it.
 Per-layer blur (a title or HUD that stays sharp over a blurred scene) would need its own
 accumulation per layer; it's left for later.
 
-Film level: `shutter` in (0, 360], `samples` 1..=64; `samples = 1`
+Film level: `shutter` in [0, 360] (0 since #174: sub-frames for the lens only), `samples` 1..=64; `samples = 1`
 resolves to no blur, so such a film takes exactly the old path. Comp files can't set
 it: comps are sampled with the film. Engine contract 0.1.13.
 
@@ -170,9 +172,14 @@ blur *and* DoF, not N × M):
   see `iSubframe = 0`, `iSubframeCount = 1`, jitter 0.5 (`advance_to` sets the neutral
   values around the step, also a `@picture` drawn for a buffer), so their state can't
   depend on output settings; `fold_key` doesn't involve them.
-- **One sample** (no blur, `samples = 1`, the player, a frame whose shutter is 0): `iSubframe = 0`, `iSubframeCount = 1`,
+- **One sample** (no blur, `samples = 1`, the player): `iSubframe = 0`, `iSubframeCount = 1`,
   jitter (0.5, 0.5, 0.5, 0.5), so a lens shader degrades to a pinhole. Sub-frame 0 of N
-  is also centred. Films that don't read them render exactly as before: the uniforms
+  is also centred.
+- **A closed shutter keeps the samples:** `shutter = 0` (film or shot) gives `samples`
+  sub-frames at the frame's own time, so depth of field works with a moving camera and
+  no motion blur, as in offline renderers where the sample count, the shutter interval
+  and the lens are separate settings. Before #174 a closed shutter meant one sample.
+  Films that don't read them render exactly as before: the uniforms
   are inactive and the passes are unchanged (same goldens).
 - **Reserved names:** `iSubframe`, `iSubframeCount`, `iSubframeJitter` and
   `SG_HAS_SUBFRAME` are the engine's; a film's `uniforms.*` entry of one of these names
@@ -184,8 +191,9 @@ blur *and* DoF, not N × M):
 ## Tests
 
 - Selftest "sub-frame uniforms…": a blurred frame is the mean of what each sub-frame
-  wrote (k, N, `subframe_jitter(k)`), identical run to run, neutral without blur; a
-  buffer sees one sample.
+  wrote (k, N, `subframe_jitter(k)`), and a layer's too; identical run to run; the same
+  with `shutter = 0`; neutral without blur; a buffer sees one sample. Golden
+  `tests/films/dof`: a thin lens with a moving camera, blurred and with a closed shutter.
 - Unit tests: parsing, validation, `samples = 1` → no blur, `blur_times` (trailing,
   hard cuts, transitions, loop seam).
 - Selftest "motion blur averages the whole frame over the shutter": a blurred frame
@@ -195,7 +203,7 @@ blur *and* DoF, not N × M):
   reads frame n's state in every sample; a still between frames is the mean over a
   shutter ending at its own time; in a loop film whose frame 0 reaches back over the
   seam, a comp's buffer state is frame 0's in every sample; a shot with `shutter = 0`
-  is exactly the unblurred frame while the film without the override blurs. Unit tests
+  (N samples at one time) is exactly the unblurred frame while the film without the override blurs. Unit tests
   pin the per-shot shutter, its interpolation over a transition and its validation. Mutation-checked (wrong weight, per-sample
   frame number, every sample at the frame time, no cut clamp, unwrapped comp offset,
   shutter ending at the frame time for a mid-frame still, the shot override ignored:

@@ -1292,7 +1292,8 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
             0.0,
         )?;
     }
-    // Per-shot shutter: shot a sharp (`shutter = 0`) is exactly the unblurred frame;
+    // Per-shot shutter: shot a at `shutter = 0` (all samples at the frame's time, #174)
+    // is exactly the unblurred frame;
     // the same film with the override removed blurs it.
     let sharp_film = BLUR_MOVIE.replace(
         "duration=0.5\n[[shot]]\nid=\"b\"",
@@ -1444,6 +1445,24 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
         0,
         0.0,
     )?;
+    // A closed shutter keeps the sub-frames (#174): the same values (the fixture doesn't
+    // depend on time), so lens effects work without motion blur.
+    let closed = dir.join("closed");
+    std::fs::create_dir_all(&closed)?;
+    for f in ["sub.glsl", "seen.glsl", "show.glsl"] {
+        std::fs::copy(dir.join(f), closed.join(f))?;
+    }
+    let cm = movie(
+        &closed,
+        &SUBFRAME_MOVIE.replace("shutter = 180", "shutter = 0"),
+    )?;
+    let mut cr = renderer(gl, &cm)?;
+    cr.set_readback(true);
+    cr.set_motion_blur(true);
+    cr.render(&cm, W, H, &FrameInfo::frame(&cm, n), true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let c = cr.read_output().ok_or_else(|| anyhow!("no output"))?;
+    expect_same("shutter = 0 vs a 180° shutter", &c, &blurred, 0, 0.0)?;
     let sharp = grab(false, n)?;
     let one = written(0, 1);
     check("without blur", px(&sharp), [one[0], one[1], neutral])?;

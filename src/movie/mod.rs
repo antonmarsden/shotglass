@@ -151,7 +151,7 @@ pub const MAX_BLUR_SAMPLES: u32 = 64;
 /// `motion_blur` (#170), resolved: only present when it blurs (`samples` ≥ 2).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionBlur {
-    /// Degrees, in (0, 360].
+    /// Degrees, in [0, 360] (0: no motion, sub-frames at the frame's time, #174).
     pub shutter: f32,
     /// 2..=`MAX_BLUR_SAMPLES`.
     pub samples: u32,
@@ -159,10 +159,10 @@ pub struct MotionBlur {
 
 fn motion_blur(f: Option<&MotionBlurFile>) -> Result<Option<MotionBlur>> {
     let Some(f) = f else { return Ok(None) };
-    if !(f.shutter > 0.0 && f.shutter <= 360.0) {
+    if !(f.shutter >= 0.0 && f.shutter <= 360.0) {
         bail!(
-            "motion_blur: shutter = {} must be an angle in degrees above 0 and at most 360 \
-             (180 = open for half the frame)",
+            "motion_blur: shutter = {} must be an angle in degrees from 0 to 360 \
+             (180 = open for half the frame; 0 = no motion, sub-frames for the lens only)",
             f.shutter
         );
     }
@@ -255,7 +255,7 @@ struct ShotFile {
     /// Channel sources for iChannel0..: names from [textures], paths, `<lib/path>`, tables, "".
     channels: Option<Vec<toml::Value>>,
     /// Motion blur (#170): `{ shutter = <degrees> }` overrides the film's shutter for
-    /// this shot (0 = sharp). Needs the film's `motion_blur`.
+    /// this shot (0 = no motion blur, the samples still render). Needs the film's `motion_blur`.
     motion_blur: Option<ShotBlurFile>,
 }
 
@@ -2347,8 +2347,10 @@ impl Movie {
         let t0 = self.frame_time_precise(n);
         let dt = self.fps_den as f64 / self.fps_num as f64;
         let open = self.shutter_at(self.frame_time(n), b) as f64 / 360.0 * dt;
+        // A closed shutter keeps its sub-frames, all at the frame's time (#174): no
+        // motion blur, but lens and other per-sample jitter still average.
         if open == 0.0 {
-            return vec![0.0];
+            return vec![0.0; b.samples as usize];
         }
         let i = self
             .shots

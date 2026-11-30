@@ -1,6 +1,6 @@
 // A thin lens on the engine's sub-frames (#174): each sub-frame takes its aperture
 // position from iSubframeJitter.xy, so the frame's average is depth of field. With
-// one sample (or an engine without sub-frames) it is a pinhole.
+// one sample (the player, or an engine without sub-frames) it is a pinhole.
 // Everything is analytic (ray-sphere, ray-plane) with soft edges: no marching, no
 // big trig arguments, so llvmpipe and the Apple Software Renderer agree.
 
