@@ -2758,6 +2758,50 @@ fn is_pass_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// The scene header's uniforms (the engine contract, `gfx::SCENE_HEADER`; a gfx test
+/// keeps the two in step): a film's `uniforms.*` can't reuse these names.
+pub const HEADER_UNIFORMS: &[&str] = &[
+    "iResolution",
+    "iTime",
+    "iTimeDelta",
+    "iFrameRate",
+    "iFrame",
+    "iMouse",
+    "iDate",
+    "iSampleRate",
+    "iChannel0",
+    "iChannel1",
+    "iChannel2",
+    "iChannel3",
+    "iChannel4",
+    "iChannel5",
+    "iChannel6",
+    "iChannel7",
+    "iChannelResolution",
+    "iChannelTime",
+    "iChannelMeta",
+    "iMovieTime",
+    "iShotTime",
+    "iShotDuration",
+    "iShotProgress",
+    "iSubframe",
+    "iSubframeCount",
+    "iSubframeJitter",
+];
+
+/// Why `name` can't be a film's uniform: not a GLSL name, or one the engine declares.
+fn uniform_name_error(name: &str) -> Option<String> {
+    if !is_ident(name) {
+        Some(format!("\"{name}\" is not a valid GLSL name"))
+    } else if HEADER_UNIFORMS.contains(&name) {
+        Some(format!(
+            "uniform \"{name}\" is one the engine provides (reserved); pick another name"
+        ))
+    } else {
+        None
+    }
+}
+
 fn is_ident(s: &str) -> bool {
     let mut c = s.chars();
     matches!(c.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')

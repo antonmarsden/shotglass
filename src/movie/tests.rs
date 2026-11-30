@@ -3293,3 +3293,33 @@ fn shots_override_the_shutter() {
     .unwrap_err();
     assert!(format!("{e:#}").contains("film's motion_blur"), "{e:#}");
 }
+
+#[test]
+fn uniforms_cannot_reuse_engine_names() {
+    let shot = "[[shot]]\nid = \"s\"\nscene = \"a.glsl\"\nduration = 1\n";
+    for (extra, what) in [
+        ("uniforms.iSubframe = 1\n", "iSubframe"),
+        ("uniforms.iSubframeJitter = 0.5\n", "iSubframeJitter"),
+        ("uniforms.iTime = 1\n", "iTime"),
+        (
+            "[[layer]]\nid = \"l\"\nscene = \"a.glsl\"\nuniforms.iSubframeCount = 2\n",
+            "iSubframeCount",
+        ),
+        (
+            "[[buffer]]\nid = \"b\"\nscene = \"a.glsl\"\nuniforms.iSubframe = 1\n",
+            "iSubframe",
+        ),
+    ] {
+        let e = err(fixture(&format!("{shot}{extra}"), Path::new("/film")));
+        assert!(
+            e.contains(&format!("uniform \"{what}\"")) && e.contains("reserved"),
+            "{extra}: {e}"
+        );
+    }
+    // A name that only starts like one is fine.
+    fixture(
+        &format!("{shot}uniforms.iSubframeX = 1\n"),
+        Path::new("/film"),
+    )
+    .unwrap();
+}

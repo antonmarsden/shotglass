@@ -2456,3 +2456,37 @@ impl GpuTimer {
         fresh
     }
 }
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    /// `movie::HEADER_UNIFORMS` (films can't reuse them) names exactly the scene
+    /// header's uniforms.
+    #[test]
+    fn reserved_uniforms_match_the_scene_header() {
+        let declared: Vec<&str> = SCENE_HEADER
+            .lines()
+            .filter_map(|l| l.strip_prefix("uniform "))
+            .map(|l| {
+                let name = l.split_whitespace().nth(1).unwrap();
+                name.trim_end_matches(';').split('[').next().unwrap()
+            })
+            .collect();
+        assert_eq!(declared, crate::movie::HEADER_UNIFORMS);
+        assert!(SCENE_HEADER.contains(
+            "#define SG_HAS_SUBFRAME
+"
+        ));
+    }
+
+    /// Sub-frame 0 (and every frame without blur) is centred; the rest are in [0, 1).
+    #[test]
+    fn subframe_jitter_is_centred_and_in_range() {
+        assert_eq!(subframe_jitter(0), [0.5; 4]);
+        for k in 0..64 {
+            assert!(subframe_jitter(k).iter().all(|v| (0.0..1.0).contains(v)));
+        }
+        assert_ne!(subframe_jitter(1), subframe_jitter(2));
+    }
+}

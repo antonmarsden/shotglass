@@ -149,8 +149,8 @@ pub(super) fn build_sequence(
         }
         let mut uniforms = Vec::new();
         for (name, v) in &s.uniforms {
-            if !is_ident(name) {
-                bail!("{}: \"{name}\" is not a valid GLSL name", ctx());
+            if let Some(e) = uniform_name_error(name) {
+                bail!("{}: {e}", ctx());
             }
             let a = Anim::from_toml(v).with_context(|| format!("{}: uniform {name}", ctx()))?;
             uniforms.push((name.clone(), a));
@@ -412,8 +412,8 @@ pub(super) fn build_sequence(
         };
         let mut uniforms = Vec::new();
         for (name, v) in &l.uniforms {
-            if !is_ident(name) {
-                bail!("{what}: \"{name}\" is not a valid GLSL name");
+            if let Some(e) = uniform_name_error(name) {
+                bail!("{what}: {e}");
             }
             let a = Anim::from_toml(v).with_context(|| format!("{what}: uniform {name}"))?;
             uniforms.push((name.clone(), a));

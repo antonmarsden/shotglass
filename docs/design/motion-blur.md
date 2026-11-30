@@ -175,8 +175,9 @@ blur *and* DoF, not N × M):
   is also centred. Films that don't read them render exactly as before: the uniforms
   are inactive and the passes are unchanged (same goldens).
 - **Reserved names:** `iSubframe`, `iSubframeCount`, `iSubframeJitter` and
-  `SG_HAS_SUBFRAME` are the engine's; a film declaring its own uniform of one of these
-  names no longer compiles. Contract addition in shotglass 0.1.13 (with motion blur).
+  `SG_HAS_SUBFRAME` are the engine's; a film's `uniforms.*` entry of one of these names
+  (or any other scene-header name, `movie::HEADER_UNIFORMS`) is refused at load, and a
+  shader declaring one itself no longer compiles. Contract addition in shotglass 0.1.13 (with motion blur).
   Kit code that wants to run on older engines tests `#ifdef SG_HAS_SUBFRAME` and keeps
   its own sample loop otherwise.
 

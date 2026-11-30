@@ -120,8 +120,8 @@ These uniforms are available:
 | `CUE_<ID>_START`, `CUE_<ID>_SETTLED`, `CUE_<ID>_END`, `MOVIE_DURATION` | `#define`s from the edit (`SETTLED` = the incoming transition has finished) |
 
 These names are the engine's contract (it follows semver; additions such as the
-sub-frame uniforms in 0.1.13 are minor bumps), so a film can't declare a uniform of the
-same name.
+sub-frame uniforms in 0.1.13 are minor bumps), so a film's `uniforms.*` can't use these
+names: loading refuses them as reserved.
 
 `#include "file.glsl"` works relative to the including file, then relative to the movie folder.
 `#include <name/file.glsl>` takes `file.glsl` from the library the film calls `name`

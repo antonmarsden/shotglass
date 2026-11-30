@@ -1328,7 +1328,7 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
 
 /// Sub-frame uniforms (#174): 4 samples; the scene writes iSubframe, iSubframeCount
 /// and iSubframeJitter in thirds, a buffer stores what it saw and a layer shows it on
-/// the right.
+/// the right and writes (jitter.wz, count) bottom left.
 const SUBFRAME_MOVIE: &str = "fps = 30\nmotion_blur = { shutter = 180, samples = 4 }\n\
      [[shot]]\nid=\"a\"\nscene=\"sub.glsl\"\nduration=1\n\
      [[buffer]]\nid=\"seen\"\nscene=\"seen.glsl\"\nsize=[4, 4]\nformat=\"rgba32f\"\n\
@@ -1356,7 +1356,9 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
             (
                 "show.glsl",
                 &scene(
-                    "fragColor = uv.x > 2.0 / 3.0 ? vec4(texture(iChannel0, vec2(0.5)).rgb, 1.0) : vec4(0.0);",
+                    "fragColor = uv.x > 2.0 / 3.0 ? vec4(texture(iChannel0, vec2(0.5)).rgb, 1.0)
+    : uv.y < 0.5 && uv.x < 1.0 / 3.0 ? vec4(iSubframeJitter.wz, float(iSubframeCount) / 8.0, 1.0)
+    : vec4(0.0);",
                 ),
             ),
         ],
@@ -1371,9 +1373,13 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
         r.read_output().ok_or_else(|| anyhow!("no output"))
     };
     let (y, xs) = (
-        H as usize / 2,
+        H as usize / 4,
         [W as usize / 6, W as usize / 2, W as usize * 5 / 6],
     );
+    let layer_px = |f: &Frame| -> [f32; 3] {
+        let p = f[(W as usize / 6, H as usize * 7 / 8)];
+        [p[0] as f32, p[1] as f32, p[2] as f32]
+    };
     let px = |f: &Frame| -> [[u8; 3]; 3] {
         xs.map(|x| {
             let p = f[(x, y)];
@@ -1416,6 +1422,21 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
         px(&blurred),
         [mean[0].map(f32::round), mean[1].map(f32::round), neutral],
     )?;
+    // The layer sees each sample's values too (an encoding the shot below doesn't use).
+    let want = [mean[1][2], mean[1][1], q(samples as f32 / 8.0)].map(f32::round);
+    let got = layer_px(&blurred);
+    if got.iter().zip(&want).any(|(g, w)| (g - w).abs() > 1.0) {
+        bail!("layer in the blurred frame: got {got:?}, want {want:?}");
+    }
+    let sharp_layer = layer_px(&grab(false, n)?);
+    let neutral_layer = [q(0.5), q(0.5), q(1.0 / 8.0)];
+    if sharp_layer
+        .iter()
+        .zip(&neutral_layer)
+        .any(|(g, w)| (g - w).abs() > 1.0)
+    {
+        bail!("layer without blur: got {sharp_layer:?}, want neutral");
+    }
     expect_same(
         "sub-frame values run to run",
         &blurred,
