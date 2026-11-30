@@ -177,6 +177,32 @@ contact sheet (`shotglass strip`, 8 frames at 320x180) and the soundtrack
 
   The references are rendered with Mesa's llvmpipe, like CI, so bless on Linux
   or in Docker (see below). A real GPU can't bless them: see the next point.
+- **macOS checks every golden against the llvmpipe references**, and the Apple
+  Software Renderer's built-in `sin`/`cos` are about 5e-4 off. That's harmless
+  for colour, but a test film breaks wherever the error is magnified:
+  - a rotation in a zoomed camera, which lands on different surface points
+  - a large argument, such as `sin(iTime * 40.0)` late in a film, or angles
+    accumulated over many steps
+  - the classic hash `fract(sin(x) * 43758.5453)`, which turns the error into
+    completely different noise
+  - thresholds (`step`, `smoothstep` with a narrow edge) on a trigonometric value
+
+  So:
+  - **Run the macOS job on your branch** when you add a golden film, change one,
+    or change the renderer or the demo's shaders. It doesn't run on PRs. Start it from
+    "Run workflow" on the Actions tab, or
+    `gh workflow run ci.yml --ref <your-branch>`. Linux and Windows passing proves
+    nothing here: they share the llvmpipe maths the references were made with.
+  - **Avoid the problematic operations in test films** when that doesn't make the
+    test less useful. Use integer or bit hashes (PCG, `uint` maths) instead of
+    `sin` hashes. Use `sincosPrecise` (the demo's `common.glsl`) or a
+    precomputed rotation for cameras and zooms. Keep trig arguments small (wrap
+    phases with `mod` first), and use slower motion. A test film exists to pin an
+    engine feature, not a particular noise pattern, so these swaps usually cost
+    nothing.
+  - **Don't loosen tolerances to get macOS green** unless the difference is
+    understood and inherent to that renderer (like the mipmap blending in
+    `channels`). Say why in the test.
 - **On a real GPU** (anything but llvmpipe or the Apple Software Renderer) the golden
   tests don't use `tests/golden/`: a GPU draws too differently, and changes with each
   driver. They compare against a local baseline in
