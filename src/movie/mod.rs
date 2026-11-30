@@ -254,6 +254,15 @@ struct ShotFile {
     sound_gain: Option<f32>,
     /// Channel sources for iChannel0..: names from [textures], paths, `<lib/path>`, tables, "".
     channels: Option<Vec<toml::Value>>,
+    /// Motion blur (#170): `{ shutter = <degrees> }` overrides the film's shutter for
+    /// this shot (0 = sharp). Needs the film's `motion_blur`.
+    motion_blur: Option<ShotBlurFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShotBlurFile {
+    shutter: f32,
 }
 
 #[derive(Deserialize)]
@@ -1070,6 +1079,9 @@ pub struct Shot {
     pub sound: Option<ShotSound>,
     /// What iChannel0..N_CHANNELS-1 carry (None: black, `iChannelResolution` 0).
     pub channels: [Option<Channel>; N_CHANNELS],
+    /// `motion_blur = { shutter }` (#170): this shot's shutter in degrees, 0..=360,
+    /// overriding the film's (None: the film's).
+    pub shutter: Option<f32>,
 }
 
 impl Shot {
@@ -2149,6 +2161,15 @@ impl Movie {
             f.channels.as_deref(),
             film_loop.0,
         )?;
+        if motion_blur.is_none()
+            && let Some(s) = shots.iter().find(|s| s.shutter.is_some())
+        {
+            bail!(
+                "shot \"{}\": motion_blur needs the film's motion_blur = {{ shutter, samples }} \
+                 (samples are the film's; a shot only overrides the shutter)",
+                s.id
+            );
+        }
         if loop_frames.is_some() {
             let first = &shots[0];
             if first.sound.as_ref().is_some_and(|s| s.lead > 0.0) {
@@ -2325,7 +2346,10 @@ impl Movie {
         };
         let t0 = self.frame_time_precise(n);
         let dt = self.fps_den as f64 / self.fps_num as f64;
-        let open = b.shutter as f64 / 360.0 * dt;
+        let open = self.shutter_at(self.frame_time(n), b) as f64 / 360.0 * dt;
+        if open == 0.0 {
+            return vec![0.0];
+        }
         let i = self
             .shots
             .iter()
@@ -2341,6 +2365,19 @@ impl Movie {
         (0..b.samples)
             .map(|k| -((1.0 - (k as f64 + 1.0) / b.samples as f64) * open).min(back))
             .collect()
+    }
+
+    /// The shutter angle at `t` (#170): the shot's override or the film's; over a
+    /// transition, from the outgoing shot's to the incoming shot's as progress goes 0 → 1,
+    /// so the streak length never jumps.
+    fn shutter_at(&self, t: f32, b: MotionBlur) -> f32 {
+        let of = |i: usize| self.shots[i].shutter.unwrap_or(b.shutter);
+        match self.at(t) {
+            At::Shot { shot, .. } => of(shot),
+            At::Transition {
+                from, to, progress, ..
+            } => of(from) + (of(to) - of(from)) * progress.clamp(0.0, 1.0),
+        }
     }
 
     /// The times frame `n` is rendered at and averaged (`frame_time(n)` + each of

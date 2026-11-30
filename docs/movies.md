@@ -57,6 +57,7 @@ uniforms.uOrbit  = [0.0, 0.0]                                  # vec2 (up to vec
 uniforms.uDist   = { keys = [[0, 0.95], [6, 0.22]], ease = "smoother" }
 uniforms.uLight  = { keys = [[0, 1], [6.4, 1], [8.2, 0, "in"]] }   # per-key ease
 sound = "sfx/candle.glsl"     # this shot's sound
+# motion_blur = { shutter = 45 }   # override the film's motion_blur shutter for this shot (0 = sharp)
 
 [[shot]]
 id = "moon"

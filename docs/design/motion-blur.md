@@ -27,10 +27,24 @@ rendered. It's a separate effect (#75 lists frame blending for footage).
 
 ### The field
 
-`motion_blur = { shutter = <degrees>, samples = <n> }` in `movie.toml`, film level
-only (shot/layer level can come later if a film needs it; a per-item shutter would
-make one frame's samples differ per item, which the averaging below can't express
-without per-pass accumulation). `shutter` in (0, 360], `samples` 1..=64; `samples = 1`
+`motion_blur = { shutter = <degrees>, samples = <n> }` in `movie.toml` at film level,
+and `motion_blur = { shutter = <degrees> }` on a `[[shot]]` (0..=360, 0 = sharp) to
+override the shutter for that shot. Blur is normally on for a whole film (a camera's
+180° shutter); a per-shot shutter covers the stylistic exceptions (a narrow shutter for
+a crisp action scene, a wide one for a dreamy one).
+
+Per shot, the shutter applies to the whole frame while the shot is on screen (layers
+included): one frame has one set of sample times. Over a transition it interpolates
+from the outgoing shot's shutter to the incoming one's with the progress, so the streak
+length never jumps; `samples` stays the film's, so sample times stay a pure function of
+(film, n). Rejected: blurring each shot separately and transitioning the blurred
+pictures (the transition's own motion wouldn't blur, and it needs a float target per
+shot), and taking the larger shutter during transitions (a jump at the start). A shot
+whose shutter is 0 renders once: exactly the unblurred frame. Comp shots can't set it.
+Per-layer blur (a title or HUD that stays sharp over a blurred scene) would need its own
+accumulation per layer; it's left for later.
+
+Film level: `shutter` in (0, 360], `samples` 1..=64; `samples = 1`
 resolves to no blur, so such a film takes exactly the old path. Comp files can't set
 it: comps are sampled with the film. Engine contract 0.1.13.
 
@@ -140,9 +154,12 @@ covering N renders); `shotglass quality` measures the unblurred picture for now.
   sharp; blur off renders a blur film exactly as without the field; a counter buffer
   reads frame n's state in every sample; a still between frames is the mean over a
   shutter ending at its own time; in a loop film whose frame 0 reaches back over the
-  seam, a comp's buffer state is frame 0's in every sample. Mutation-checked (wrong weight, per-sample
+  seam, a comp's buffer state is frame 0's in every sample; a shot with `shutter = 0`
+  is exactly the unblurred frame while the film without the override blurs. Unit tests
+  pin the per-shot shutter, its interpolation over a transition and its validation. Mutation-checked (wrong weight, per-sample
   frame number, every sample at the frame time, no cut clamp, unwrapped comp offset,
-  shutter ending at the frame time for a mid-frame still: each fails).
+  shutter ending at the frame time for a mid-frame still, the shot override ignored:
+  each fails).
 - Golden `tests/films/motion-blur`: a spinning bar, a dissolve into sliding dots, a
-  hard cut, a ball layer. Films without blur take exactly the old path, so existing
+  hard cut into a shot with a 45° shutter, a ball layer. Films without blur take exactly the old path, so existing
   goldens don't move.

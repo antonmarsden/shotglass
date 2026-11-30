@@ -17,6 +17,24 @@ shader. It is the engine's temporal supersampling; blur written inside a shader
 | `shutter` | shutter angle in degrees, above 0 and at most 360. 180 = the shutter is open for half a frame (the classic film look); 360 = the whole frame. |
 | `samples` | renders averaged per frame, 1 to 64. `samples = 1` is no blur. Cost is `samples` × a frame. 8 is usually smooth; fast motion over a wide shutter may want 16–32. |
 
+## Per shot
+
+A shot can override the film's shutter (the film's `motion_blur` sets `samples`):
+
+```toml
+[[shot]]
+id = "fight"
+scene = "scenes/fight.glsl"
+duration = 4
+motion_blur = { shutter = 45 }   # crisp, staccato; 0 = sharp
+```
+
+The shot's shutter applies to the whole frame while it is on screen, layers
+included. Over a transition the shutter goes from the outgoing shot's to the incoming
+shot's as the transition progresses, so the streak length never jumps; at a hard cut
+the new shot's shutter starts on its first frame. A comp's shots can't set it: a comp
+is blurred with whatever shows it.
+
 ## What is sampled
 
 - **Times.** A *trailing* shutter, like a film camera's: the interval ends at the

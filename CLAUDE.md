@@ -278,7 +278,8 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   `render_at_inner` at `info.t` + each of `Movie::blur_offsets(n)` (trailing shutter ending at the
   time asked for, clamped at hard cuts; `blur_times` = film-frame times), summed in an RGBA32F `accum` target and resolved into `out`. Every sample
   plans frame n (iFrame, footage, buffer state; comps via `blur_offset`); buffers step once per frame
-  and read `@picture` sharp. The player never sets it. `samples = 1` is None: the old path.
+  and read `@picture` sharp. A shot's `motion_blur = { shutter }` overrides the film's shutter for the
+  whole frame (`Movie::shutter_at`, interpolated over a transition; 0 = one sample). The player never sets it. `samples = 1` is None: the old path.
   Selftest "motion blur …"; design in `docs/design/motion-blur.md`.
 - **Every GL object is created and deleted through `gfx::Tracked`** (glow handles are plain
   numbers: dropping one from a `Vec` leaks it silently). Selftest "GL objects: …" cycles a

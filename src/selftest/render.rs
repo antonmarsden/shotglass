@@ -1292,5 +1292,36 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
             0.0,
         )?;
     }
+    // Per-shot shutter: shot a sharp (`shutter = 0`) is exactly the unblurred frame;
+    // the same film with the override removed blurs it.
+    let sharp_film = BLUR_MOVIE.replace(
+        "duration=0.5\n[[shot]]\nid=\"b\"",
+        "duration=0.5\nmotion_blur = { shutter = 0 }\n[[shot]]\nid=\"b\"",
+    );
+    if sharp_film == BLUR_MOVIE {
+        bail!("the per-shot fixture didn't change the film");
+    }
+    let sd = dir.join("sharp");
+    std::fs::create_dir_all(&sd)?;
+    for f in ["bar.glsl", "flat.glsl", "hbar.glsl"] {
+        std::fs::copy(dir.join(f), sd.join(f))?;
+    }
+    let sm = movie(&sd, &sharp_film)?;
+    let mut sr = renderer(gl, &sm)?;
+    sr.set_readback(true);
+    let f = FrameInfo::frame(&sm, 10);
+    sr.set_motion_blur(true);
+    sr.render(&sm, W, H, &f, true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let blurred = sr.read_output().ok_or_else(|| anyhow!("no output"))?;
+    sr.set_motion_blur(false);
+    sr.render(&sm, W, H, &f, true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let sharp = sr.read_output().ok_or_else(|| anyhow!("no output"))?;
+    expect_same("a shot with shutter = 0", &blurred, &sharp, 0, 0.0)?;
+    let full = grab(&mut r, true, f, None)?;
+    if diff(&full, &sharp, 8).1 < 0.01 {
+        bail!("without the shot override, frame 10 should blur");
+    }
     Ok(String::new())
 }

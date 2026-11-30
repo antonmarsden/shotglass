@@ -3240,3 +3240,56 @@ fn blur_offsets_are_relative_and_clamped() {
     let o = m.blur_offsets(80);
     assert!(o.iter().all(|&x| x == 0.0), "{o:?}");
 }
+
+#[test]
+fn shots_override_the_shutter() {
+    // a: 0..5, b: 4..9 with a 1 s transition in, c: 8..11 after a hard cut.
+    let film = |shots: [&str; 3]| {
+        let mut t = String::from("fps = 10\nmotion_blur = { shutter = 180, samples = 4 }\n");
+        for (id, (extra, tr)) in ["a", "b", "c"].iter().zip(shots.iter().zip([
+            "",
+            "transition = { type = \"fx/crossfade.glsl\", duration = 1 }\n",
+            "",
+        ])) {
+            let d = if *id == "c" { 3 } else { 5 };
+            t += &format!(
+                "[[shot]]\nid = \"{id}\"\nscene = \"{id}.glsl\"\nduration = {d}\n{tr}{extra}\n"
+            );
+        }
+        fixture(&t, Path::new("."))
+    };
+    let m = film([
+        "motion_blur = { shutter = 0 }",
+        "motion_blur = { shutter = 360 }",
+        "",
+    ])
+    .unwrap();
+    assert_eq!(m.shots[0].shutter, Some(0.0));
+    assert_eq!(m.shots[2].shutter, None);
+    // Sharp shot: one sample, no offset.
+    assert_eq!(m.blur_offsets(20), vec![0.0]);
+    // Shot b on its own: 360° = the whole frame.
+    let o = m.blur_offsets(60);
+    assert!((o[0] + 0.075).abs() < 1e-6, "{o:?}");
+    // Halfway through the a → b transition (4.5 s): halfway between 0° and 360°.
+    let o = m.blur_offsets(45);
+    assert!((o[0] + 0.0375).abs() < 1e-6, "{o:?}");
+    assert_eq!(o.len(), 4);
+    // Shot c: the film's 180°.
+    let o = m.blur_offsets(95);
+    assert!((o[0] + 0.0375).abs() < 1e-6, "{o:?}");
+    for bad in [
+        "motion_blur = { shutter = -1 }",
+        "motion_blur = { shutter = 361 }",
+        "motion_blur = { shutter = 90, samples = 4 }",
+    ] {
+        assert!(film([bad, "", ""]).is_err(), "{bad}");
+    }
+    // A shot override needs the film's motion_blur.
+    let e = fixture(
+        "[[shot]]\nid = \"a\"\nscene = \"a.glsl\"\nduration = 1\nmotion_blur = { shutter = 90 }\n",
+        Path::new("."),
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("film's motion_blur"), "{e:#}");
+}

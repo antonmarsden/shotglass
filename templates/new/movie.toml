@@ -7,7 +7,8 @@ fps = 30                  # or 29.97, or "30000/1001"
 # glsl = "430"           # opt in to a later GLSL ("410" or "430"); fewer machines run it
 # loop = true             # play forever (shotglass = "0.1.2" in shotglass.toml); see docs/loop-films.md
 # loop = "warm"           # ... with feedback buffers carried over the seam (0.1.10; docs/buffers.md)
-# motion_blur = { shutter = 180, samples = 8 }  # export/still/strip blur (0.1.13; docs/motion-blur.md)
+# motion_blur = { shutter = 180, samples = 8 }  # export/still/strip blur (0.1.13; docs/motion-blur.md);
+#                                               # a [[shot]] can set motion_blur = { shutter = 45 }
 
 [sound]
 music = "music.glsl"      # vec2 mainSound(int samp, float time); time = movie time
