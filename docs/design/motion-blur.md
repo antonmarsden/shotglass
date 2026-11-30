@@ -121,14 +121,16 @@ Unchanged. Blur is a picture effect; the soundtrack is synthesised as before.
 
 ### Accumulation
 
-Each sample is drawn into the normal RGBA8 output, then added with weight 1/N
+Each sample is drawn into the normal RGBA8 output, then decoded from sRGB to linear
+light (exact IEC 61966-2-1 curve, `glsl/to_linear.glsl`) and added with weight 1/N
 (constant-alpha blending) into an RGBA32F target the size of the output, cleared at
-the first sample. A copy pass resolves the sum into the output, flipped for readback
-like any frame. RGBA32F rather than RGBA16F: half floats lose about a bit at N = 64,
+the first sample. A resolve pass (`glsl/from_linear.glsl`) encodes the linear mean back
+to sRGB into the output, flipped for readback like any frame. The output is opaque
+(alpha 1 throughout), so no alpha convention is needed (#179). RGBA32F rather than RGBA16F: half floats lose about a bit at N = 64,
 and the target is only one frame. Sums run in a fixed order on one stack, so frames
-stay deterministic (bit-identical run to run on one stack). The average is of the
-sRGB-encoded 8-bit values; averaging in linear light belongs with linear compositing
-(#75), and would change this pass, not the contract.
+stay deterministic (bit-identical run to run on one stack). Averaging in linear light
+(#179) corrects the mean of display-referred samples; it can't recover what a sample
+clipped. Scene-linear HDR working targets and tone mapping stay with #75.
 
 ### Transitions, layers and comps: the whole composite
 

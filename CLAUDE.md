@@ -283,7 +283,7 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
 - **Motion blur (#170) is headless only and never touches the fold.** With `set_motion_blur(true)`
   (`load_renderer`: still, strip, export) a film with `subframes` > 1 (film or shot) has frame n as the mean of
   `render_at_inner` at `info.t` + each of `Movie::blur_offsets(n)` (trailing shutter ending at the
-  time asked for, clamped at hard cuts; `blur_times` = film-frame times), summed in an RGBA32F `accum` target and resolved into `out`. Every sample
+  time asked for, clamped at hard cuts; `blur_times` = film-frame times), decoded to linear light and summed in an RGBA32F `accum` target, then encoded back to sRGB into `out` (#179: `glsl/to_linear.glsl`/`from_linear.glsl`, programs `Renderer::linear`). Every sample
   plans frame n (iFrame, footage, buffer state; comps via `blur_offset`); buffers step once per frame
   and read `@picture` sharp. A shot's `shutter` / `subframes` override the film's for the
   whole frame (`Movie::shutter_at`, interpolated over a transition; `subframes_at`, the larger over one; shutter 0 = all sub-frames at the frame's time, #174). The player never sets it. One sub-frame everywhere is None (`Movie::subframes`), and a one-sub-frame frame takes the old path.
