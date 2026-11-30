@@ -1,0 +1,22 @@
+# Golden-image film for sub-frame uniforms (tests/golden.rs, #174): lens depth of
+# field sharing the motion-blur samples. A ray-traced row of spheres over a grid
+# floor; the camera trucks sideways while the focus pulls from the near sphere to the
+# far one, so each of the 8 sub-frames is drawn at its own time *and* its own lens
+# position (iSubframeJitter.xy on the aperture). Then a hard cut to the same scene
+# with shutter 0: one sample, so a pinhole (everything sharp, no blur). Shaders are
+# film-local, so the golden only moves when the engine does.
+title = "dof"
+fps = 24
+motion_blur = { shutter = 180, samples = 8 }
+
+[[shot]]
+id = "pull"
+scene = "scenes/lens.glsl"
+duration = 2.0
+
+[[shot]]
+id = "pinhole"
+scene = "scenes/lens.glsl"
+duration = 0.5
+time_offset = 1.0
+motion_blur = { shutter = 0 }    # one sample: iSubframeCount = 1, jitter 0.5, a pinhole
