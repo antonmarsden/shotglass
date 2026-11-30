@@ -62,6 +62,23 @@ is blurred with whatever shows it.
 The samples are summed in a 32-bit float target and the average is written to the
 normal 8-bit output, once. The average is of the output's (sRGB-encoded) values.
 
+## Sub-frames
+
+Each sample's shaders can tell which sample they are drawing, so depth of field, soft
+shadows or antialiasing can use the same samples instead of looping in the shader:
+`iSubframe` (0 … `iSubframeCount` − 1), `iSubframeCount`, and `iSubframeJitter`, four
+values in [0, 1), spread evenly over the samples and the same every run (`.xy` for a lens
+position, `.zw` free). Without blur they are 0, 1 and 0.5, so a lens is a pinhole;
+feedback buffers always see that. Library code that should also work on older engines:
+
+```glsl
+#ifdef SG_HAS_SUBFRAME
+  vec2 lens = iSubframeJitter.xy;   // the engine's samples
+#else
+  /* its own loop over lens samples */
+#endif
+```
+
 ## Where it applies
 
 `shotglass still`, `strip` and `export` (WebM, ffmpeg and PNG) render the blur.

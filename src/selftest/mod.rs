@@ -59,6 +59,10 @@ const CHECKS: &[Check] = &[
         run: motion_blur,
     },
     Check {
+        name: "sub-frame uniforms: the mean of the sub-frames, neutral without blur",
+        run: subframe_uniforms,
+    },
+    Check {
         name: "transitions start on the old shot and end on the new one",
         run: transition_endpoints,
     },

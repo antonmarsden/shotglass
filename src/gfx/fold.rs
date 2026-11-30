@@ -792,7 +792,11 @@ impl Renderer {
         // A warm loop's frame n is virtual frame p + n (#138).
         let v = virt(super::seq_movie(film, q), n);
         self.folds[q].playhead = v;
-        self.advance_buffers(film, q, v, out, blocking)
+        // Buffers step once per frame, never per sub-frame (#174): they see one sample.
+        let sub = std::mem::replace(&mut self.subframe, (0, 1));
+        let r = self.advance_buffers(film, q, v, out, blocking);
+        self.subframe = sub;
+        r
     }
 
     /// Bring every buffer to (virtual) frame `n` (#134) before the frame is planned. False

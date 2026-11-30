@@ -144,8 +144,47 @@ the GPU work would only fight the auto scale. A reduced-sample preview in the pl
 possible later (it would go through the same `render`, with the auto scale's budget
 covering N renders); `shotglass quality` measures the unblurred picture for now.
 
+### Sub-frame uniforms (#174)
+
+The scene header tells a shader which sub-frame it is drawing, so lens depth of field,
+soft shadows and antialiasing jitter can share the motion-blur samples (N renders for
+blur *and* DoF, not N × M):
+
+- `int iSubframe` (0 … N − 1), `int iSubframeCount` (N), `vec4 iSubframeJitter`
+  (each component in [0, 1)), and `#define SG_HAS_SUBFRAME`.
+- **Jitter:** sample k gets the 4-D Kronecker (R4) sequence started at 0.5:
+  component i is `fract(0.5 + k / φ₄^(i+1))`, φ₄ ≈ 1.1673 the root of x⁵ = x + 1
+  (`gfx::subframe_jitter`). Low-discrepancy in every projection, a function of k only:
+  the same values every frame and every run (deterministic per film, frame and
+  sub-frame; the same pattern each frame, so no frame-to-frame flicker), and unrelated
+  to the sample's time offset (`blur_offsets` is an even ramp over the shutter;
+  the jitter isn't a function of it), so lens and time don't line up into patterns.
+  All four components are the shader's: by convention `.xy` for the lens and `.zw` free
+  (soft shadows, AA). The engine uses none of them.
+- **Everything else follows the sample's time** as above: keyframes, cue-driven values,
+  `iTime`, transition progress, so focus or aperture pulls during the shutter just work.
+- **Which passes:** everything built on the scene header: shot scenes, layers and comp
+  shots, layers and channels (a comp is drawn per sample, so it sees the sample it is
+  drawn for). Transitions and blend passes (the transition header) don't get them: they
+  mix pictures already drawn for the sample. **Buffers** step once per frame and always
+  see `iSubframe = 0`, `iSubframeCount = 1`, jitter 0.5 (`advance_to` sets the neutral
+  values around the step, also a `@picture` drawn for a buffer), so their state can't
+  depend on output settings; `fold_key` doesn't involve them.
+- **One sample** (no blur, `samples = 1`, the player, a frame whose shutter is 0): `iSubframe = 0`, `iSubframeCount = 1`,
+  jitter (0.5, 0.5, 0.5, 0.5), so a lens shader degrades to a pinhole. Sub-frame 0 of N
+  is also centred. Films that don't read them render exactly as before: the uniforms
+  are inactive and the passes are unchanged (same goldens).
+- **Reserved names:** `iSubframe`, `iSubframeCount`, `iSubframeJitter` and
+  `SG_HAS_SUBFRAME` are the engine's; a film declaring its own uniform of one of these
+  names no longer compiles. Contract addition in shotglass 0.1.13 (with motion blur).
+  Kit code that wants to run on older engines tests `#ifdef SG_HAS_SUBFRAME` and keeps
+  its own sample loop otherwise.
+
 ## Tests
 
+- Selftest "sub-frame uniforms…": a blurred frame is the mean of what each sub-frame
+  wrote (k, N, `subframe_jitter(k)`), identical run to run, neutral without blur; a
+  buffer sees one sample.
 - Unit tests: parsing, validation, `samples = 1` → no blur, `blur_times` (trailing,
   hard cuts, transitions, loop seam).
 - Selftest "motion blur averages the whole frame over the shutter": a blurred frame

@@ -90,6 +90,21 @@ const OVER_MATTE: &str = include_str!("../glsl/over_matte.glsl");
 
 const VERTEX: &str = "out vec2 sg_uv;\nvoid main(){\n  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n  sg_uv = p;\n  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n}\n";
 
+/// `iSubframeJitter` (#174) for sub-frame k: a 4-D Kronecker (R4) sequence started at
+/// 0.5, so k = 0 (and every frame without blur) is centred. It depends only on k: the
+/// same pattern every frame (no flicker), independent of the sample's time offset.
+pub(crate) fn subframe_jitter(k: i32) -> [f32; 4] {
+    // The plastic-number generalisation for 4 dimensions: the root of x^5 = x + 1.
+    const PHI4: f64 = 1.167_303_978_261_418_7;
+    let mut j = [0.5f32; 4];
+    let mut a = 1.0;
+    for v in &mut j {
+        a /= PHI4;
+        *v = (0.5 + k as f64 * a).fract() as f32;
+    }
+    j
+}
+
 const SCENE_HEADER: &str = "\
 uniform vec3 iResolution;
 uniform float iTime;
@@ -114,6 +129,10 @@ uniform float iMovieTime;
 uniform float iShotTime;
 uniform float iShotDuration;
 uniform float iShotProgress;
+uniform int iSubframe;
+uniform int iSubframeCount;
+uniform vec4 iSubframeJitter;
+#define SG_HAS_SUBFRAME
 out vec4 shotglass_out;
 ";
 
@@ -589,6 +608,9 @@ pub struct Renderer {
     /// The sub-sample's time minus the frame's (#170): comps derive their comp frame
     /// (footage, buffers) from the frame's time, as the film does.
     blur_offset: f32,
+    /// The sub-frame being drawn (#174): (`iSubframe`, `iSubframeCount`); (0, 1) outside
+    /// motion blur and while buffers step.
+    subframe: (i32, i32),
     generation: u64,
     timer: Option<GpuTimer>,
     /// Portability warnings from assembling the current movie's shaders.
@@ -930,6 +952,7 @@ impl Renderer {
                 motion_blur: false,
                 accum: None,
                 blur_offset: 0.0,
+                subframe: (0, 1),
                 generation: 0,
                 timer,
                 textures: HashMap::new(),
