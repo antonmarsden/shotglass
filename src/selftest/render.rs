@@ -1353,9 +1353,34 @@ duration=1
     wr.render(&bm, W, H, &FrameInfo::frame(&bm, 3), true)
         .ok_or_else(|| anyhow!("nothing rendered"))?;
     let f = wr.read_output().ok_or_else(|| anyhow!("no output"))?;
-    let p = f[(W as usize / 2, H as usize / 2)];
-    if p[..3].iter().any(|&c| c.abs_diff(188) > 1) || p[3] != 255 {
-        bail!("black/white sub-frames resolved to {p:?}, want about (188, 188, 188, 255)");
+    let check_bw = |what: &str, f: &Frame| -> Result<()> {
+        let p = f[(W as usize / 2, H as usize / 2)];
+        if p[..3].iter().any(|&c| c.abs_diff(188) > 1) || p[3] != 255 {
+            bail!(
+                "{what}: black/white sub-frames resolved to {p:?}, want about (188, 188, 188, 255)"
+            );
+        }
+        Ok(())
+    };
+    check_bw("a fresh renderer", &f)?;
+    // An edit (garbage collection of programs) keeps the linear passes, and removing
+    // the sub-frames and adding them back compiles them again.
+    let mut plain = bm.clone();
+    plain.subframes = None;
+    for (what, film) in [
+        ("an edit", &bm),
+        ("sub-frames removed", &plain),
+        ("sub-frames back", &bm),
+    ] {
+        wr.set_movie(film).map_err(|e| anyhow!("{what}: {e:?}"))?;
+        wr.render(film, W, H, &FrameInfo::frame(film, 3), true)
+            .ok_or_else(|| anyhow!("{what}: nothing rendered"))?;
+        let f = wr.read_output().ok_or_else(|| anyhow!("no output"))?;
+        if film.subframes.is_some() {
+            check_bw(what, &f)?;
+        } else if f[(W as usize / 2, H as usize / 2)][0] != 0 {
+            bail!("{what}: want sub-frame 0 (black) alone");
+        }
     }
     Ok(String::new())
 }
