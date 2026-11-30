@@ -1,0 +1,2 @@
+# Engine contract: motion_blur needs shotglass 0.1.13.
+shotglass = "0.1.13"

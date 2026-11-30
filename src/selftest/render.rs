@@ -1099,3 +1099,229 @@ duration=2
         first.counts.iter().sum::<i64>() - base.counts.iter().sum::<i64>()
     ))
 }
+
+/// Motion blur (#170): a moving bar and a moving layer, iFrame in blue, a hard cut at
+/// 0.5 s; a counter buffer shown by a layer in a second film.
+const BLUR_MOVIE: &str = "fps = 30\nmotion_blur = { shutter = 270, samples = 5 }\n\
+     [[shot]]\nid=\"a\"\nscene=\"bar.glsl\"\nduration=0.5\n\
+     [[shot]]\nid=\"b\"\nscene=\"flat.glsl\"\nduration=0.5\n\
+     [[layer]]\nid=\"h\"\nscene=\"hbar.glsl\"\n";
+
+const BLUR_BUFFER_MOVIE: &str = "fps = 30\nmotion_blur = { shutter = 360, samples = 4 }\n\
+     [[shot]]\nid=\"a\"\nscene=\"flat.glsl\"\nduration=1\n\
+     [[buffer]]\nid=\"cnt\"\nscene=\"cnt.glsl\"\ninit=\"zero.glsl\"\nsize=[8, 8]\n\
+     format=\"rgba32f\"\nchannels=[\"@prev\"]\n\
+     [[layer]]\nid=\"show\"\nscene=\"show.glsl\"\nchannels=[\"@cnt\"]\n";
+
+/// Motion blur (#170): a blurred frame is the mean of the whole frame (scene, layer)
+/// drawn at each of `blur_times(n)` with frame n's iFrame; the frame after a hard cut
+/// is sharp; buffers step once per frame and every sample reads frame n's state; with
+/// blur off (the player) a blur film renders exactly as without the field.
+pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
+    write(
+        dir,
+        &[
+            (
+                "bar.glsl",
+                &scene(
+                    "float x = fract(iTime * 1.7);\n  float on = step(abs(uv.x - x), 0.08);\n  fragColor = vec4(on, 0.2 + 0.6 * uv.y, fract(float(iFrame) * 0.13), 1.0);",
+                ),
+            ),
+            (
+                "flat.glsl",
+                &scene("fragColor = vec4(0.3, uv.x, 0.6, 1.0);"),
+            ),
+            (
+                "hbar.glsl",
+                &scene(
+                    "float y = fract(iTime * 1.3);\n  float a = 0.5 * step(abs(uv.y - y), 0.1);\n  fragColor = vec4(a, a * 0.5, 0.0, a);",
+                ),
+            ),
+            (
+                "cnt.glsl",
+                &scene(
+                    "fragColor = texelFetch(iChannel0, ivec2(fragCoord), 0) + vec4(1.0 / 64.0);",
+                ),
+            ),
+            ("zero.glsl", &scene("fragColor = vec4(0.0);")),
+            (
+                "show.glsl",
+                &scene("fragColor = vec4(texture(iChannel0, uv).rgb, 1.0);"),
+            ),
+        ],
+    )?;
+    let m = movie(dir, BLUR_MOVIE)?;
+    let mut r = renderer(gl, &m)?;
+    r.set_readback(true);
+    let grab = |r: &mut Renderer, blur: bool, info: FrameInfo, at: Option<At>| -> Result<Frame> {
+        r.set_motion_blur(blur);
+        match at {
+            Some(at) => r.render_at(&m, W, H, &info, at, true),
+            None => r.render(&m, W, H, &info, true),
+        }
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+        r.read_output().ok_or_else(|| anyhow!("no output"))
+    };
+    // Film frames, and a still between frames 7 and 8 (its shutter ends at its own time).
+    let dt = 1.0 / 30.0;
+    for (n, frame) in [
+        (3u64, FrameInfo::frame(&m, 3)),
+        (10, FrameInfo::frame(&m, 10)),
+        (7, FrameInfo::at(&m, m.frame_time(7) + 0.4 * dt)),
+    ] {
+        let times: Vec<f32> = m
+            .blur_offsets(n)
+            .iter()
+            .map(|o| m.wrap_precise(frame.t as f64 + o))
+            .collect();
+        let blurred = grab(&mut r, true, frame, None)?;
+        let sharp = grab(&mut r, false, frame, None)?;
+        let mut sum = vec![0u32; blurred.data().len() * 4];
+        for &t in &times {
+            let f = grab(&mut r, false, FrameInfo { t, ..frame }, Some(m.at(t)))?;
+            for (s, p) in sum.chunks_mut(4).zip(f.data()) {
+                for c in 0..4 {
+                    s[c] += p[c] as u32;
+                }
+            }
+        }
+        let k = times.len() as f32;
+        let mut mean = blurred.clone();
+        for (p, s) in mean.data_mut().iter_mut().zip(sum.chunks(4)) {
+            for c in 0..4 {
+                p[c] = (s[c] as f32 / k).round() as u8;
+            }
+        }
+        expect_same(
+            &format!("frame {n}: blurred vs the mean of its samples"),
+            &blurred,
+            &mean,
+            1,
+            0.0,
+        )?;
+        if diff(&blurred, &sharp, 8).1 < 0.01 {
+            bail!("frame {n}: the blurred frame is (nearly) the sharp one");
+        }
+    }
+    // The first frame after the hard cut (frame 15 at 0.5 s) doesn't reach back into
+    // shot a: it is the sharp frame.
+    let cut = FrameInfo::frame(&m, 15);
+    let blurred = grab(&mut r, true, cut, None)?;
+    let sharp = grab(&mut r, false, cut, None)?;
+    expect_same("the frame after a hard cut", &blurred, &sharp, 0, 0.0)?;
+    // Blur off: the field changes nothing.
+    let mut plain = m.clone();
+    plain.motion_blur = None;
+    let mut p = renderer(gl, &plain)?;
+    p.set_readback(true);
+    p.set_motion_blur(true);
+    let f = FrameInfo::frame(&m, 10);
+    p.render(&plain, W, H, &f, true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let want = p.read_output().ok_or_else(|| anyhow!("no output"))?;
+    let got = grab(&mut r, false, f, None)?;
+    expect_same("blur off vs no motion_blur", &got, &want, 0, 0.0)?;
+
+    // Buffers: one step per film frame, every sample reads frame n's state.
+    let sub = dir.join("buf");
+    std::fs::create_dir_all(&sub)?;
+    for f in ["flat.glsl", "cnt.glsl", "zero.glsl", "show.glsl"] {
+        std::fs::copy(dir.join(f), sub.join(f))?;
+    }
+    let bm = movie(&sub, BLUR_BUFFER_MOVIE)?;
+    let mut br = renderer(gl, &bm)?;
+    br.set_readback(true);
+    let mut shot = |blur: bool, n: u64| -> Result<Frame> {
+        br.set_motion_blur(blur);
+        br.render(&bm, W, H, &FrameInfo::frame(&bm, n), true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+        br.read_output().ok_or_else(|| anyhow!("no output"))
+    };
+    for n in [5u64, 6, 12] {
+        let blurred = shot(true, n)?;
+        let sharp = shot(false, n)?;
+        expect_same(
+            &format!("buffer state in blurred frame {n}"),
+            &blurred,
+            &sharp,
+            0,
+            0.0,
+        )?;
+    }
+    // A loop film's frame 0 reaches back over the seam; a comp in it (with a counter
+    // buffer over comp-local frames) still shows frame 0's comp frame in every sample.
+    let lp = dir.join("loop");
+    std::fs::create_dir_all(&lp)?;
+    for f in ["cnt.glsl", "zero.glsl", "show.glsl"] {
+        std::fs::copy(dir.join(f), lp.join(f))?;
+    }
+    write(
+        &lp,
+        &[(
+            "c.toml",
+            "[[shot]]\nid=\"c\"\nscene=\"zero.glsl\"\nduration=1\n\
+             [[layer]]\nid=\"l\"\nscene=\"show.glsl\"\nchannels=[\"@cnt\"]\n\
+             [[buffer]]\nid=\"cnt\"\nscene=\"cnt.glsl\"\ninit=\"zero.glsl\"\nsize=[8, 8]\n\
+             format=\"rgba32f\"\nchannels=[\"@prev\"]\n",
+        )],
+    )?;
+    let lm = movie(
+        &lp,
+        "fps = 30\nloop = true\nmotion_blur = { shutter = 360, samples = 4 }\n\
+         [comps]\nc = \"c.toml\"\n[[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=1\n",
+    )?;
+    if lm.blur_times(0)[0] < 0.5 {
+        bail!("the loop fixture's frame 0 should reach back over the seam");
+    }
+    let mut lr = renderer(gl, &lm)?;
+    lr.set_readback(true);
+    for n in [0u64, 1, 9] {
+        let mut get = |blur: bool| -> Result<Frame> {
+            lr.set_motion_blur(blur);
+            lr.render(&lm, W, H, &FrameInfo::frame(&lm, n), true)
+                .ok_or_else(|| anyhow!("nothing rendered"))?;
+            lr.read_output().ok_or_else(|| anyhow!("no output"))
+        };
+        let blurred = get(true)?;
+        let sharp = get(false)?;
+        expect_same(
+            &format!("loop film frame {n}: a comp's buffer state under blur"),
+            &blurred,
+            &sharp,
+            0,
+            0.0,
+        )?;
+    }
+    // Per-shot shutter: shot a sharp (`shutter = 0`) is exactly the unblurred frame;
+    // the same film with the override removed blurs it.
+    let sharp_film = BLUR_MOVIE.replace(
+        "duration=0.5\n[[shot]]\nid=\"b\"",
+        "duration=0.5\nmotion_blur = { shutter = 0 }\n[[shot]]\nid=\"b\"",
+    );
+    if sharp_film == BLUR_MOVIE {
+        bail!("the per-shot fixture didn't change the film");
+    }
+    let sd = dir.join("sharp");
+    std::fs::create_dir_all(&sd)?;
+    for f in ["bar.glsl", "flat.glsl", "hbar.glsl"] {
+        std::fs::copy(dir.join(f), sd.join(f))?;
+    }
+    let sm = movie(&sd, &sharp_film)?;
+    let mut sr = renderer(gl, &sm)?;
+    sr.set_readback(true);
+    let f = FrameInfo::frame(&sm, 10);
+    sr.set_motion_blur(true);
+    sr.render(&sm, W, H, &f, true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let blurred = sr.read_output().ok_or_else(|| anyhow!("no output"))?;
+    sr.set_motion_blur(false);
+    sr.render(&sm, W, H, &f, true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let sharp = sr.read_output().ok_or_else(|| anyhow!("no output"))?;
+    expect_same("a shot with shutter = 0", &blurred, &sharp, 0, 0.0)?;
+    let full = grab(&mut r, true, f, None)?;
+    if diff(&full, &sharp, 8).1 < 0.01 {
+        bail!("without the shot override, frame 10 should blur");
+    }
+    Ok(String::new())
+}

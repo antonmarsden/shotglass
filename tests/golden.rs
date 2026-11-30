@@ -341,6 +341,22 @@ fn layers_film() {
     );
 }
 
+/// Motion blur (#170): tests/films/motion-blur, every frame the mean of the whole
+/// frame over a 270° trailing shutter: a spinning bar, a dissolve into sliding dots,
+/// a hard cut (its first frame sharp) and a ball layer flying over everything.
+#[test]
+fn motion_blur_film() {
+    if skip() {
+        return;
+    }
+    golden_frames(
+        "motion-blur",
+        &root().join("tests").join("films").join("motion-blur"),
+        &["--count", COUNT],
+        &[],
+    );
+}
+
 /// Layers phase 2 (#72): tests/films/blends, a bloom from a bright pass read back with
 /// `@glow` and screen-blended, a multiply-blended texture with fades, and a
 /// picture-in-picture of the picture track (`@picture`).

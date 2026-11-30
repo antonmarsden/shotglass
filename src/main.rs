@@ -919,6 +919,8 @@ fn parse_times(s: &str, m: &Movie) -> Result<Vec<f32>> {
 
 fn load_renderer(gl: std::sync::Arc<eframe::glow::Context>, m: &Movie) -> Result<Renderer> {
     let mut r = Renderer::new(gl)?;
+    // still, strip and export render a film's motion blur (#170).
+    r.set_motion_blur(true);
     if let Err(errors) = r.load_all(m) {
         let mut s = String::new();
         for e in errors {

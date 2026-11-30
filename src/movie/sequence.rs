@@ -234,7 +234,22 @@ pub(super) fn build_sequence(
             tail,
             gain: s.sound_gain.unwrap_or(1.0),
         });
+        let shutter = match s.motion_blur {
+            None => None,
+            Some(_) if sc.comp.is_some() => bail!(
+                "{}: motion_blur is the film's; a comp's shots are blurred with the shot or layer \
+                 that shows the comp",
+                ctx()
+            ),
+            Some(b) if !(0.0..=360.0).contains(&b.shutter) => bail!(
+                "{}: motion_blur shutter = {} must be 0 (sharp) to 360 degrees",
+                ctx(),
+                b.shutter
+            ),
+            Some(b) => Some(b.shutter),
+        };
         shots.push(Shot {
+            shutter,
             channels,
             sound,
             id: s.id,

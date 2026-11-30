@@ -581,6 +581,14 @@ pub struct Renderer {
     /// current output was drawn that way.
     flip_output: bool,
     out_flipped: bool,
+    /// Average a `motion_blur` film's frames over its shutter (#170, `set_motion_blur`);
+    /// headless renders turn it on, the player leaves it off.
+    motion_blur: bool,
+    /// The float target sub-frame samples accumulate in (#170); freed when unused.
+    accum: Option<Target>,
+    /// The sub-sample's time minus the frame's (#170): comps derive their comp frame
+    /// (footage, buffers) from the frame's time, as the film does.
+    blur_offset: f32,
     generation: u64,
     timer: Option<GpuTimer>,
     /// Portability warnings from assembling the current movie's shaders.
@@ -745,6 +753,7 @@ fn ms_since(t: std::time::Instant) -> f32 {
 }
 
 /// Inputs for one frame.
+#[derive(Clone, Copy, Debug)]
 pub struct FrameInfo {
     pub t: f32,
     pub dt: f32,
@@ -918,6 +927,9 @@ impl Renderer {
                 hidden: Default::default(),
                 flip_output: false,
                 out_flipped: false,
+                motion_blur: false,
+                accum: None,
+                blur_offset: 0.0,
                 generation: 0,
                 timer,
                 textures: HashMap::new(),
@@ -965,6 +977,13 @@ impl Renderer {
     /// row flip. Pixel-identical either way; the player leaves this off.
     pub fn set_readback(&mut self, on: bool) {
         self.flip_output = on;
+    }
+
+    /// Render a film's `motion_blur` (#170): each frame the mean of the whole frame at
+    /// `Movie::blur_offsets`. Headless renders (still, strip, export) turn it on; off
+    /// (the default, and the player), every film renders as if it had no blur.
+    pub fn set_motion_blur(&mut self, on: bool) {
+        self.motion_blur = on;
     }
 
     /// Force audio blocks to be drawn in flushed bands, or not (tests).
@@ -2024,7 +2043,7 @@ impl Drop for Renderer {
                 self.gl.free_framebuffer(fbo);
                 self.gl.free_texture(tex);
             }
-            let mut all: Vec<Option<Target>> = vec![self.out.take()];
+            let mut all: Vec<Option<Target>> = vec![self.out.take(), self.accum.take()];
             for s in std::mem::take(&mut self.seqs) {
                 all.extend(seq_targets(s).into_iter().map(Some));
             }
@@ -2079,6 +2098,10 @@ enum Which {
     Ring(usize, usize, usize),
     /// The composite a buffer step reads as `@input` (#138, `after`).
     Input,
+    /// The output (#170: the source of an accumulate pass).
+    Out,
+    /// The float target motion blur samples add up in (#170).
+    Accum,
 }
 
 /// One sequence's scratch targets (#74: the film's, and each comp's).

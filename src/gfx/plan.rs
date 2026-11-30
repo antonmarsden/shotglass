@@ -240,11 +240,17 @@ impl Renderer {
         // Comp time is f32 arithmetic (`time_offset + local × time_scale`): within 0.001
         // frame of a frame boundary it is that frame, so a comp shown at speed 1 steps
         // exactly one comp frame per film frame.
-        let f = t as f64 * m.fps_num as f64 / m.fps_den as f64;
+        // Motion blur (#170): every sample shows the frame's comp frame.
+        let tf = if self.blur_offset != 0.0 {
+            comp.local(tc - self.blur_offset)
+        } else {
+            t
+        };
+        let f = tf as f64 * m.fps_num as f64 / m.fps_den as f64;
         let frame = if (f - f.round()).abs() < 1e-3 {
             f.round() as i64
         } else {
-            m.frame_at(t)
+            m.frame_at(tf)
         }
         .clamp(0, i32::MAX as i64) as u64;
         let frame = m.wrap_frame(frame).min(i32::MAX as u64) as i32;
