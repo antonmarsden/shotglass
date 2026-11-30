@@ -1,11 +1,11 @@
 # Golden-image film for motion blur (tests/golden.rs, #170): every frame is the mean
-# of the whole frame at 6 times over a 270° trailing shutter. A fast spinning bar
+# of the whole frame at 12 times over a 270° trailing shutter. A fast spinning bar
 # (the scene), a dissolve into fast-moving dots, a hard cut to a sharp first frame,
 # and a ball layer flying across the whole film. Shaders are film-local, so the
 # golden only moves when the engine does.
 title = "motion-blur"
 fps = 24
-motion_blur = { shutter = 270, samples = 6 }
+motion_blur = { shutter = 270, samples = 12 }
 
 [[shot]]
 id = "spin"
