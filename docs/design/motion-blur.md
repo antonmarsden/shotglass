@@ -155,15 +155,25 @@ blur *and* DoF, not N × M):
 
 - `int iSubframe` (0 … N − 1), `int iSubframeCount` (N), `vec4 iSubframeJitter`
   (each component in [0, 1)), and `#define SG_HAS_SUBFRAME`.
-- **Jitter:** sample k gets the 4-D Kronecker (R4) sequence started at 0.5:
-  component i is `fract(0.5 + k / φ₄^(i+1))`, φ₄ ≈ 1.1673 the root of x⁵ = x + 1
-  (`gfx::subframe_jitter`). Low-discrepancy in every projection, a function of k only:
-  the same values every frame and every run (deterministic per film, frame and
-  sub-frame; the same pattern each frame, so no frame-to-frame flicker), and unrelated
-  to the sample's time offset (`blur_offsets` is an even ramp over the shutter;
-  the jitter isn't a function of it), so lens and time don't line up into patterns.
-  All four components are the shader's: by convention `.xy` for the lens and `.zw` free
-  (soft shadows, AA). The engine uses none of them.
+- **Jitter:** a function of (k, N) only (`gfx::subframe_jitter`): the same values every
+  frame and every run, so no frame-to-frame flicker.
+  - `.xy` is a stratified 2-D set for the frame's N sub-frames: the Hammersley set,
+    point i = ((i + ½)/N, radical inverse of i in base 2 + ½/N). Each of N columns gets
+    exactly one point, and each of N rows does too when N is a power of two. A lens
+    or area light sampled with them has no gaps or clumps, so edges converge faster
+    than with a sequence that doesn't know N. (The first version used a 4-D Kronecker
+    sequence for all four; at 64 sub-frames the Hammersley set leaves about 40% less
+    grain on the `dof` film's defocused edges.)
+  - Sub-frame k takes point `(k · p) mod N`, with p coprime to N and near N/φ, so the
+    lens position isn't a ramp in k. Sample times are an even ramp in k
+    (`blur_offsets`), and a ramp in both would sweep the lens across the aperture as
+    the shutter runs, so moving and defocused edges would line up into patterns.
+  - `.zw` is a 2-D Kronecker (R2) sequence in k, started at 0.5, for anything else per
+    sample (soft shadows, AA).
+  - With one sub-frame all four are 0.5. All four belong to the shader; the engine uses
+    none of them.
+  - Shaders should still decorrelate per pixel when using it for a lens (see the user
+    page): the set is the same for every pixel of a frame.
 - **Everything else follows the sample's time** as above: keyframes, cue-driven values,
   `iTime`, transition progress, so focus or aperture pulls during the shutter just work.
 - **Which passes:** everything built on the scene header: shot scenes, layers and comp

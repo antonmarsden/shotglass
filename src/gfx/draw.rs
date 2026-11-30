@@ -613,7 +613,7 @@ impl Renderer {
                 gl.uniform_1_i32(Some(l), sn);
             }
             if let Some(l) = p.loc("iSubframeJitter") {
-                let j = subframe_jitter(sk);
+                let j = subframe_jitter(sk, sn);
                 gl.uniform_4_f32(Some(l), j[0], j[1], j[2], j[3]);
             }
             if let Some(l) = p.loc("iMouse") {

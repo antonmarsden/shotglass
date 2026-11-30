@@ -1336,7 +1336,7 @@ const SUBFRAME_MOVIE: &str = "fps = 30\nsubframes = 4\nshutter = 180\n\
      [[layer]]\nid=\"show\"\nscene=\"show.glsl\"\nchannels=[\"@seen\"]\n";
 
 /// Sub-frame uniforms (#174): a blurred frame is the mean of what each sub-frame k of
-/// N wrote (k, N and `subframe_jitter(k)`), the same run to run; without blur the
+/// N wrote (k, N and `subframe_jitter(k, N)`), the same run to run; without blur the
 /// values are neutral (0, 1, 0.5); buffers always see one sample.
 pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
     write(
@@ -1390,7 +1390,7 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
     let q = |v: f32| (v * 255.0).round();
     // Per sub-frame: [left, middle] as written; right is the buffer's (one sample).
     let written = |k: i32, n: i32| -> [[f32; 3]; 2] {
-        let j = crate::gfx::subframe_jitter(k);
+        let j = crate::gfx::subframe_jitter(k, n);
         [
             [q(k as f32 / 8.0), q(n as f32 / 8.0), q(j[0])],
             [q(j[1]), q(j[2]), q(j[3])],
@@ -1499,6 +1499,6 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
     }
     Ok(format!(
         "jitter of sub-frame 1: {:?}",
-        crate::gfx::subframe_jitter(1)
+        crate::gfx::subframe_jitter(1, 4)
     ))
 }
