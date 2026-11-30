@@ -164,6 +164,13 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
 - **Don't trust built-in `sin`/`cos` where an error is magnified** (the Apple Software
   Renderer's are ~5e-4 off): the demo's `rot()` uses `sincosPrecise` (common.glsl), or
   its zoomed close-up camera lands on different floor/wall points than on llvmpipe.
+  macOS compares every golden against the llvmpipe references, so a new or changed
+  golden film avoids magnified trig where that costs the test nothing: no
+  `fract(sin(x) * 43758.5453)` hashes (use integer/PCG hashes), no large trig
+  arguments (wrap phases), and `sincosPrecise` or precomputed rotations for cameras.
+  Run the macOS job on the branch before asking for review (`gh workflow run
+  ci.yml --ref <branch>`; it doesn't run on PRs). See "Golden images" in
+  CONTRIBUTING.md.
 - **Texture uploads set and restore GL unpack state** (`UNPACK_ALIGNMENT` 1 for the band, then 4;
   row length/skips 0) and unbind `PIXEL_UNPACK_BUFFER` first: the sound path binds it, and a
   client-memory upload with it bound reads a buffer offset. The scene pass unbinds its
@@ -307,7 +314,8 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   struct, validate it in `Movie::parse`, add a unit test, and update `docs/movies.md` (or the topic page under `docs/`) and
   `templates/new/movie.toml`.
 - **A new demo/template look, or a film-level feature worth guarding visually:** add a
-  case to `tests/golden.rs` and bless its reference.
+  case to `tests/golden.rs` and bless its reference. Keep its shaders free of
+  magnified trig (see the `sin`/`cos` invariant) and run the macOS CI job on the branch.
 - **`shotglass test` behaviour:** the selftest "shotglass test" check pins the whole report
   of a fixture file; extend the fixture and its expected text. Metric tests (`*.test.toml`) have
   their own check ("metric tests") pinned the same way.
