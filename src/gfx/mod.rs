@@ -2496,10 +2496,7 @@ mod header_tests {
             })
             .collect();
         assert_eq!(declared, crate::movie::HEADER_UNIFORMS);
-        assert!(SCENE_HEADER.contains(
-            "#define SG_HAS_SUBFRAME
-"
-        ));
+        assert!(SCENE_HEADER.contains("#define SG_HAS_SUBFRAME\n"));
     }
 
     /// Sub-frame 0 (and every frame without blur) is centred; the rest are in [0, 1).

@@ -1357,9 +1357,7 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
             (
                 "show.glsl",
                 &scene(
-                    "fragColor = uv.x > 2.0 / 3.0 ? vec4(texture(iChannel0, vec2(0.5)).rgb, 1.0)
-    : uv.y < 0.5 && uv.x < 1.0 / 3.0 ? vec4(iSubframeJitter.wz, float(iSubframeCount) / 8.0, 1.0)
-    : vec4(0.0);",
+                    "fragColor = uv.x > 2.0 / 3.0 ? vec4(texture(iChannel0, vec2(0.5)).rgb, 1.0)\n    : uv.y < 0.5 && uv.x < 1.0 / 3.0 ? vec4(iSubframeJitter.wz, float(iSubframeCount) / 8.0, 1.0)\n    : vec4(0.0);",
                 ),
             ),
         ],
