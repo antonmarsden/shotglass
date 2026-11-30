@@ -55,6 +55,10 @@ struct Check {
 
 const CHECKS: &[Check] = &[
     Check {
+        name: "motion blur averages the whole frame over the shutter",
+        run: motion_blur,
+    },
+    Check {
         name: "transitions start on the old shot and end on the new one",
         run: transition_endpoints,
     },

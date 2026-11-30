@@ -273,6 +273,13 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   the player sets `set_scrub_preview`; lookback states are never checkpointed or stepped
   on (cursor dropped). The background fill (`fill_checkpoints`) never blocks and never
   moves the playhead eviction keeps near.
+- **Motion blur (#170) is headless only and never touches the fold.** With `set_motion_blur(true)`
+  (`load_renderer`: still, strip, export) a `motion_blur` film's frame n is the mean of
+  `render_at_inner` at each of `Movie::blur_times(n)` (trailing shutter ending at `frame_time(n)`,
+  clamped at hard cuts), summed in an RGBA32F `accum` target and resolved into `out`. Every sample
+  plans frame n (iFrame, footage, buffer state; comps via `blur_offset`); buffers step once per frame
+  and read `@picture` sharp. The player never sets it. `samples = 1` is None: the old path.
+  Selftest "motion blur …"; design in `docs/design/motion-blur.md`.
 - **Every GL object is created and deleted through `gfx::Tracked`** (glow handles are plain
   numbers: dropping one from a `Vec` leaks it silently). Selftest "GL objects: …" cycles a
   renderer through edits and resizes: after each step it holds as many framebuffers as a fresh

@@ -14,7 +14,109 @@ impl Renderer {
         info: &FrameInfo,
         blocking: bool,
     ) -> Option<glow::Texture> {
+        if self.motion_blur && movie.motion_blur.is_some() {
+            let r = self.render_blurred(movie, w, h, info, blocking);
+            self.audit("render");
+            return r;
+        }
+        if let Some(a) = self.accum.take() {
+            unsafe {
+                self.gl.free_framebuffer(a.fbo);
+                self.gl.free_texture(a.tex);
+            }
+        }
         self.render_at(movie, w, h, info, movie.at(info.t), blocking)
+    }
+
+    /// Motion blur (#170): film frame n (the one on screen at `info.t`) as the mean of
+    /// the whole frame drawn at each of `Movie::blur_times(n)`, summed with weight
+    /// 1/samples in an RGBA32F target, then resolved into the output. Every sample
+    /// renders frame n: iFrame, buffer state and footage frames are frame n's (comps:
+    /// the comp frame at the frame's own time); iTime, the timeline, layers, comps and
+    /// transitions follow the sample's time.
+    fn render_blurred(
+        &mut self,
+        movie: &Movie,
+        w: i32,
+        h: i32,
+        info: &FrameInfo,
+        blocking: bool,
+    ) -> Option<glow::Texture> {
+        let (w, h) = (w.max(1), h.max(1));
+        let n = film_frame(movie, info.t);
+        let times = movie.blur_times(n);
+        let t0 = movie.frame_time(movie.wrap_frame(n));
+        let weight = 1.0 / times.len() as f32;
+        let flip = self.flip_output;
+        let mut done = Some(());
+        for (k, &t) in times.iter().enumerate() {
+            let sub = FrameInfo { t, ..*info };
+            self.blur_offset = t - t0;
+            // Samples are drawn upright and the resolve flips once, as a frame would.
+            self.flip_output = false;
+            let r = self.render_at_inner(movie, w, h, &sub, movie.at(t), n, blocking);
+            self.flip_output = flip;
+            if r.is_none() {
+                done = None;
+                break;
+            }
+            let fresh = !self.accum.as_ref().is_some_and(|a| a.alloc == (w, h));
+            if fresh {
+                if let Some(a) = self.accum.take() {
+                    unsafe {
+                        self.gl.free_framebuffer(a.fbo);
+                        self.gl.free_texture(a.tex);
+                    }
+                }
+                self.accum = Some(super::fold::new_target(
+                    &self.gl,
+                    (w, h),
+                    crate::movie::BufferFormat::Rgba32f,
+                ));
+            }
+            let Some(copy) = self.copy else {
+                done = None;
+                break;
+            };
+            unsafe {
+                if k == 0 {
+                    let a = self.accum.as_ref().unwrap();
+                    self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(a.fbo));
+                    self.gl.viewport(0, 0, w, h);
+                    self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                    self.gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+                self.gl.enable(glow::BLEND);
+                self.gl.blend_equation(glow::FUNC_ADD);
+                self.gl.blend_color(0.0, 0.0, 0.0, weight);
+                self.gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE);
+            }
+            self.composite_into(
+                copy,
+                Which::Out,
+                Which::Out,
+                0.0,
+                (w, h),
+                Some(Which::Accum),
+                None,
+            );
+            unsafe {
+                self.gl.disable(glow::BLEND);
+                self.gl.blend_func(glow::ONE, glow::ZERO);
+                self.gl.blend_color(0.0, 0.0, 0.0, 0.0);
+            }
+        }
+        self.blur_offset = 0.0;
+        done?;
+        let copy = self.copy?;
+        // The resolve: the mean into the RGBA8 output (flipped for readback if asked).
+        self.composite_into(copy, Which::Accum, Which::Accum, 0.0, (w, h), None, None);
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.use_program(None);
+            self.gl.bind_vertex_array(None);
+        }
+        self.out.as_ref().map(|t| t.tex)
     }
 
     /// Like `render`, but for an explicit timeline position (tests use this to
@@ -28,11 +130,13 @@ impl Renderer {
         at: At,
         blocking: bool,
     ) -> Option<glow::Texture> {
-        let r = self.render_at_inner(movie, w, h, info, at, blocking);
+        let n = film_frame(movie, info.t);
+        let r = self.render_at_inner(movie, w, h, info, at, n, blocking);
         self.audit("render_at");
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_at_inner(
         &mut self,
         movie: &Movie,
@@ -40,6 +144,7 @@ impl Renderer {
         h: i32,
         info: &FrameInfo,
         at: At,
+        n: u64,
         blocking: bool,
     ) -> Option<glow::Texture> {
         let copy = self.copy?;
@@ -55,7 +160,6 @@ impl Renderer {
         // frame shows only when all of it is, so playback never shows what `still`
         // wouldn't. Films without comps plan exactly the old frame.
         let mut insts: Vec<(InstKey, SeqPlan)> = vec![];
-        let n = film_frame(movie, info.t);
         self.comp_req.clear();
         // Buffers (#134) step to frame n first (catching up if needed): a frame shows
         // only once every active buffer holds its state at n.
@@ -389,6 +493,8 @@ impl Renderer {
         match w {
             Which::Inst(i) => self.inst[i].as_ref().unwrap(),
             Which::Ring(q, b, s) => self.folds[q].ring_target(b, s),
+            Which::Out => self.out.as_ref().unwrap(),
+            Which::Accum => self.accum.as_ref().unwrap(),
             _ => {
                 let s = &self.seqs[self.cur];
                 match w {
@@ -400,7 +506,9 @@ impl Renderer {
                     Which::Picture => s.picture.as_ref().unwrap(),
                     Which::Held(j) => s.held[j].as_ref().unwrap(),
                     Which::Input => s.input.as_ref().unwrap(),
-                    Which::Inst(_) | Which::Ring(..) => unreachable!(),
+                    Which::Inst(_) | Which::Ring(..) | Which::Out | Which::Accum => {
+                        unreachable!()
+                    }
                 }
             }
         }
@@ -410,6 +518,8 @@ impl Renderer {
         match w {
             Which::Inst(i) => self.inst[i].as_mut().unwrap(),
             Which::Ring(q, b, s) => self.folds[q].ring_target_mut(b, s),
+            Which::Out => self.out.as_mut().unwrap(),
+            Which::Accum => self.accum.as_mut().unwrap(),
             _ => {
                 let s = &mut self.seqs[self.cur];
                 match w {
@@ -421,7 +531,9 @@ impl Renderer {
                     Which::Picture => s.picture.as_mut().unwrap(),
                     Which::Held(j) => s.held[j].as_mut().unwrap(),
                     Which::Input => s.input.as_mut().unwrap(),
-                    Which::Inst(_) | Which::Ring(..) => unreachable!(),
+                    Which::Inst(_) | Which::Ring(..) | Which::Out | Which::Accum => {
+                        unreachable!()
+                    }
                 }
             }
         }

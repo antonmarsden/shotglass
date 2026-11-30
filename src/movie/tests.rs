@@ -3118,3 +3118,74 @@ fn buffers_need_contract_0_1_9() {
     assert!(film("0.1.8").contract_warning().unwrap().contains("0.1.9"));
     assert_eq!(film("0.1.9").contract_warning(), None);
 }
+
+#[test]
+fn motion_blur_is_parsed_and_validated() {
+    let blur = |b: &str| fixture(&format!("fps = 10\nmotion_blur = {b}\n{M}"), Path::new("."));
+    assert_eq!(fixture(M, Path::new(".")).unwrap().motion_blur, None);
+    assert_eq!(
+        blur("{ shutter = 180, samples = 4 }").unwrap().motion_blur,
+        Some(MotionBlur {
+            shutter: 180.0,
+            samples: 4
+        })
+    );
+    // One sample is no blur: the old path.
+    assert_eq!(
+        blur("{ shutter = 180, samples = 1 }").unwrap().motion_blur,
+        None
+    );
+    for bad in [
+        "{ shutter = 0, samples = 4 }",
+        "{ shutter = 361, samples = 4 }",
+        "{ shutter = 180, samples = 0 }",
+        "{ shutter = 180, samples = 65 }",
+        "{ shutter = 180 }",
+        "{ shutter = 180, samples = 4, angle = 1 }",
+    ] {
+        assert!(blur(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
+    let m = fixture(
+        &format!("fps = 10\nmotion_blur = {{ shutter = 180, samples = 4 }}\n{M}"),
+        Path::new("."),
+    )
+    .unwrap();
+    let close = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-5, "{a:?} vs {b:?}");
+        }
+    };
+    // Half a frame (0.05 s) ending at the frame's own time.
+    close(&m.blur_times(20), &[1.9625, 1.975, 1.9875, 2.0]);
+    // Frame 0: never before the start.
+    close(&m.blur_times(0), &[0.0; 4]);
+    // Shot c starts at 8 with a hard cut: frame 80 doesn't reach into shot b.
+    close(&m.blur_times(80), &[8.0; 4]);
+    // Shot b starts at 4 with a transition: motion is continuous over its start.
+    close(&m.blur_times(40), &[3.9625, 3.975, 3.9875, 4.0]);
+    let mut plain = m.clone();
+    plain.motion_blur = None;
+    assert_eq!(plain.blur_times(20), vec![2.0]);
+    // A loop film's first frame reaches back over the seam.
+    let mut l = fixture(
+        r#"fps = 10
+        loop = true
+        motion_blur = { shutter = 360, samples = 2 }
+        [[shot]]
+        id = "a"
+        scene = "a.glsl"
+        duration = 1
+        "#,
+        Path::new("."),
+    )
+    .unwrap();
+    close(&l.blur_times(0), &[0.95, 0.0]);
+    close(&l.blur_times(10), &[0.95, 0.0]);
+    l.motion_blur = None;
+    close(&l.blur_times(3), &[0.3]);
+}

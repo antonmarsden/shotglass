@@ -275,7 +275,7 @@ fn detect_budget(
 }
 
 /// A float (or RGBA8) colour target for buffer state, at exactly `w` × `h`.
-fn new_target(gl: &glow::Context, (w, h): (i32, i32), format: BufferFormat) -> Target {
+pub(super) fn new_target(gl: &glow::Context, (w, h): (i32, i32), format: BufferFormat) -> Target {
     let (internal, ty) = match format {
         BufferFormat::Rgba16f => (glow::RGBA16F, glow::HALF_FLOAT),
         BufferFormat::Rgba32f => (glow::RGBA32F, glow::FLOAT),

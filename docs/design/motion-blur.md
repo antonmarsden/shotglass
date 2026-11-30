@@ -1,0 +1,142 @@
+# Motion blur (#170)
+
+Status: engine part implemented (film-level `motion_blur`, headless renders). User
+docs: [docs/motion-blur.md](../motion-blur.md).
+
+## The split
+
+Motion blur is a PARITY gap (shotglass-hq PARITY.md). Two options:
+
+- **Kit:** analytic blur inside shaders (velocity-aware SDF smearing, per-object time
+  jitter and averaging). No engine change, but per-shader work, and it can't blur what
+  the shader doesn't draw: footage, layers, comps, transitions, values the engine
+  computes per frame (keyframes, spans, opacity).
+- **Engine:** temporal supersampling. Each output frame is the average of the whole
+  frame rendered at several sub-frame times inside a shutter interval. Any film blurs
+  with no shader change; costs N× a frame.
+
+**Decision: both, split by what they can see.** The engine does temporal
+supersampling of the whole frame (this note). Shader-level blur (cheap, analytic,
+per object) stays kit work and composes with it.
+
+Rejected alternative: **averaging the last N rendered frames** (frame blending). On fast
+motion it shows strobing copies, not streaks, since the in-between times are never
+rendered. It's a separate effect (#75 lists frame blending for footage).
+
+## Answers to the open questions
+
+### The field
+
+`motion_blur = { shutter = <degrees>, samples = <n> }` in `movie.toml`, film level
+only (shot/layer level can come later if a film needs it; a per-item shutter would
+make one frame's samples differ per item, which the averaging below can't express
+without per-pass accumulation). `shutter` in (0, 360], `samples` 1..=64; `samples = 1`
+resolves to no blur, so such a film takes exactly the old path. Comp files can't set
+it: comps are sampled with the film. Engine contract 0.1.13.
+
+### Sample times: a trailing shutter
+
+`Movie::blur_times(n)`, a pure function of (film, n):
+
+    t_k = frame_time(n) − (1 − (k + 1)/N) · shutter/360 · frame,   k = 0..N−1
+
+so the interval is `[frame_time(n) − shutter/360 · frame, frame_time(n)]`, the last
+sample at the frame's own time.
+
+The brief suggested a shutter **centred** on `frame_time(n)`. Trailing is chosen
+instead (input from the owner's planning session):
+
+- Feedback buffer state exists only up to frame n. A centred shutter reaches into
+  (n, n+1], where the fold hasn't stepped; stepping ahead would break the fold's
+  causality (sliced catch-up, checkpoints, the cursor only ever moving to n). Any later
+  interpolation of buffer state between n−1 and n (below) needs states on both sides
+  of each sample, which only a trailing shutter has.
+- Mixing a centred scene with trailing buffers would put blurred scene and buffer
+  elements out of step.
+- It matches a film camera: the streak ends at the object's current position.
+
+The cost: moving objects appear about half a shutter later than a centred shutter
+would show them. The last sample is exactly the sharp frame's time, so a blurred frame
+is "the sharp frame plus its trail".
+
+Edges: the interval never reaches back over a hard cut into the shot on screen (a
+shot with no `transition_in`), or before 0: those samples are clamped to the shot's
+start, so the first frame after a cut is sharp, never a mix of two shots that are
+never on screen together. Over a transition the motion is continuous, so it isn't
+clamped. Loop films wrap the time as usual (in f64): frame 0 reaches back over the
+seam into the end of the period, since a loop is designed to be seamless.
+
+### Footage: hold frame n's source frame
+
+Every sample shows `source_frame(n)`, not the source frame of its own time. Footage
+already carries its camera's motion blur; sub-sampling it would only blend
+neighbouring source frames (frame blending, a separate #75 item), and it would multiply
+the frames each output frame must have decoded and uploaded ("exact frame or stall"
+then holds for N frames). Implementation: the renderer passes frame n, not
+`film_frame(t_k)`, into the plan; comps compute their comp frame from the frame's own
+time (`blur_offset`), so footage in comps holds too.
+
+### Feedback buffers: step once per frame, read at n
+
+Buffers step once per film frame, never per sample: extra steps would change the
+canonical fold (a trail would decay N× faster), and blurred and unblurred renders must
+fold to the same state. Every sample of frame n reads the state at n. Consequences:
+
+- Buffers reading `@picture` see the **sharp** picture at `frame_time(n)`: blur is a
+  final-output effect. `fold_key` ignores `motion_blur`, so a blur edit never
+  invalidates checkpoints, fold steps never cost N×, and fold state never depends on
+  an output setting.
+- Content that moves *because of* buffer state (particle sims, reaction-diffusion) stays
+  sharp while the scene around it blurs.
+
+Follow-up, not in this change: sample k could read `mix(state[n−1], state[n], s_k)`
+(s_k the sample's position in the shutter). Buffers with `history >= 1` already keep
+frame n−1, so it needs no extra steps. It's right for smooth fields but ghosts on
+discontinuous state (a particle that jumps shows twice); real streaks need velocity
+written by the buffer shader, which is kit work.
+
+### Sound
+
+Unchanged. Blur is a picture effect; the soundtrack is synthesised as before.
+
+### Accumulation
+
+Each sample is drawn into the normal RGBA8 output, then added with weight 1/N
+(constant-alpha blending) into an RGBA32F target the size of the output, cleared at
+the first sample. A copy pass resolves the sum into the output, flipped for readback
+like any frame. RGBA32F rather than RGBA16F: half floats lose about a bit at N = 64,
+and the target is only one frame. Sums run in a fixed order on one stack, so frames
+stay deterministic (bit-identical run to run on one stack). The average is of the
+sRGB-encoded 8-bit values; averaging in linear light belongs with linear compositing
+(#75), and would change this pass, not the contract.
+
+### Transitions, layers and comps: the whole composite
+
+The whole frame is rendered per sample (scene, layers, comps, mattes, transitions), then
+averaged. Per-pass blur would need its own accumulation per pass and would get
+interactions wrong (a layer whose `@input` is a blurred picture is not the same as a
+blurred composite). Transition progress and layer opacity follow each sample's time, so
+fades and dissolves are sampled too.
+
+### Where it runs
+
+`Renderer::set_motion_blur(true)` turns it on; `load_renderer` (used by `still`,
+`strip` and `export`, both the ffmpeg/PNG and the built-in WebM paths) sets it. The
+player leaves it off: playback renders once per film frame and never blocks, and N×
+the GPU work would only fight the auto scale. A reduced-sample preview in the player is
+possible later (it would go through the same `render`, with the auto scale's budget
+covering N renders); `shotglass quality` measures the unblurred picture for now.
+
+## Tests
+
+- Unit tests: parsing, validation, `samples = 1` → no blur, `blur_times` (trailing,
+  hard cuts, transitions, loop seam).
+- Selftest "motion blur averages the whole frame over the shutter": a blurred frame
+  equals the mean of the frames rendered at `blur_times(n)` with frame n's iFrame
+  (within 1/255), and differs from the sharp frame; the first frame after a cut is
+  sharp; blur off renders a blur film exactly as without the field; a counter buffer
+  reads frame n's state in every sample. Mutation-checked (wrong weight, per-sample
+  frame number, every sample at the frame time, no cut clamp: each fails).
+- Golden `tests/films/motion-blur`: a spinning bar, a dissolve into sliding dots, a
+  hard cut, a ball layer. Films without blur take exactly the old path, so existing
+  goldens don't move.

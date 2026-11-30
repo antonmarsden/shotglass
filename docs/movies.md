@@ -40,6 +40,7 @@ fps = 30                      # or 29.97, or "30000/1001"; frame stepping, iFram
 # glsl = "430"                # opt in to a later GLSL; see "Portable shaders" (default 330)
 # loop = true                 # play forever, Shadertoy-style; see "Loop films"
 # loop = "warm"               # ... and feedback buffers carry their state over the seam (0.1.10)
+# motion_blur = { shutter = 180, samples = 8 }   # still/strip/export average 8 sub-frame renders; see docs/motion-blur.md (0.1.13)
 
 [sound]
 music = "music.glsl"          # optional
