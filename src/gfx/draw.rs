@@ -29,7 +29,7 @@ impl Renderer {
     }
 
     /// Motion blur (#170): film frame n (the one on screen at `info.t`) as the mean of
-    /// the whole frame drawn at each of `Movie::blur_times(n)`, summed with weight
+    /// the whole frame drawn at `info.t` + each of `Movie::blur_offsets(n)`, summed with weight
     /// 1/samples in an RGBA32F target, then resolved into the output. Every sample
     /// renders frame n: iFrame, buffer state and footage frames are frame n's (comps:
     /// the comp frame at the frame's own time); iTime, the timeline, layers, comps and
@@ -44,14 +44,18 @@ impl Renderer {
     ) -> Option<glow::Texture> {
         let (w, h) = (w.max(1), h.max(1));
         let n = film_frame(movie, info.t);
-        let times = movie.blur_times(n);
-        let t0 = movie.frame_time(movie.wrap_frame(n));
-        let weight = 1.0 / times.len() as f32;
+        // The shutter ends at the time asked for (`frame_time(n)` for a film frame; a
+        // still between frames keeps its own time, as without blur).
+        let offsets = movie.blur_offsets(n);
+        let weight = 1.0 / offsets.len() as f32;
         let flip = self.flip_output;
         let mut done = Some(());
-        for (k, &t) in times.iter().enumerate() {
+        for (k, &o) in offsets.iter().enumerate() {
+            let t = movie.wrap_precise(info.t as f64 + o);
             let sub = FrameInfo { t, ..*info };
-            self.blur_offset = t - t0;
+            // Wrapped, as comp times are derived from the (wrapped) sample time: a comp
+            // then finds the comp frame of the frame's own time, over a loop's seam too.
+            self.blur_offset = t - info.t;
             // Samples are drawn upright and the resolve flips once, as a frame would.
             self.flip_output = false;
             let r = self.render_at_inner(movie, w, h, &sub, movie.at(t), n, blocking);

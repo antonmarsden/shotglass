@@ -980,7 +980,7 @@ impl Renderer {
     }
 
     /// Render a film's `motion_blur` (#170): each frame the mean of the whole frame at
-    /// `Movie::blur_times`. Headless renders (still, strip, export) turn it on; off
+    /// `Movie::blur_offsets`. Headless renders (still, strip, export) turn it on; off
     /// (the default, and the player), every film renders as if it had no blur.
     pub fn set_motion_blur(&mut self, on: bool) {
         self.motion_blur = on;

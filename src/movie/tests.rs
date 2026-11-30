@@ -3189,3 +3189,54 @@ fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
     l.motion_blur = None;
     close(&l.blur_times(3), &[0.3]);
 }
+
+#[test]
+fn motion_blur_needs_its_contract_and_is_film_level() {
+    let m = fixture(
+        &format!("shotglass = \"0.1.12\"\nmotion_blur = {{ shutter = 180, samples = 4 }}\n{M}"),
+        Path::new("."),
+    )
+    .unwrap();
+    let w = m.contract_warning().unwrap();
+    assert!(w.contains("motion_blur") && w.contains("0.1.13"), "{w}");
+    let ok = fixture(
+        &format!("shotglass = \"0.1.13\"\nmotion_blur = {{ shutter = 180, samples = 4 }}\n{M}"),
+        Path::new("."),
+    )
+    .unwrap();
+    assert!(ok.contract_warning().is_none());
+    // A comp file can't set it: comps are sampled with the film.
+    let dir = std::env::temp_dir().join(format!("sg-blur-comp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("c.toml"),
+        "motion_blur = { shutter = 180, samples = 4 }\n[[shot]]\nid=\"c\"\nscene=\"a.glsl\"\nduration=1\n",
+    )
+    .unwrap();
+    let e = fixture(
+        "[comps]\nc = \"c.toml\"\n[[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=1\n",
+        &dir,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = format!("{:#}", e.unwrap_err());
+    assert!(e.contains("motion_blur"), "{e}");
+}
+
+#[test]
+fn blur_offsets_are_relative_and_clamped() {
+    let m = fixture(
+        &format!("fps = 10\nmotion_blur = {{ shutter = 360, samples = 4 }}\n{M}"),
+        Path::new("."),
+    )
+    .unwrap();
+    let o = m.blur_offsets(20);
+    for (a, b) in o.iter().zip([-0.075, -0.05, -0.025, 0.0]) {
+        assert!((a - b).abs() < 1e-9, "{o:?}");
+    }
+    // One frame after the hard cut at 8 s: reaches back exactly to the cut, no further.
+    let o = m.blur_offsets(81);
+    assert!(o.iter().all(|x| (-0.1 - 1e-6..=0.0).contains(x)), "{o:?}");
+    assert!((o[0] + 0.075).abs() < 1e-6, "{o:?}");
+    let o = m.blur_offsets(80);
+    assert!(o.iter().all(|&x| x == 0.0), "{o:?}");
+}

@@ -1162,9 +1162,18 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("nothing rendered"))?;
         r.read_output().ok_or_else(|| anyhow!("no output"))
     };
-    for n in [3u64, 10] {
-        let times = m.blur_times(n);
-        let frame = FrameInfo::frame(&m, n);
+    // Film frames, and a still between frames 7 and 8 (its shutter ends at its own time).
+    let dt = 1.0 / 30.0;
+    for (n, frame) in [
+        (3u64, FrameInfo::frame(&m, 3)),
+        (10, FrameInfo::frame(&m, 10)),
+        (7, FrameInfo::at(&m, m.frame_time(7) + 0.4 * dt)),
+    ] {
+        let times: Vec<f32> = m
+            .blur_offsets(n)
+            .iter()
+            .map(|o| m.wrap_precise(frame.t as f64 + o))
+            .collect();
         let blurred = grab(&mut r, true, frame, None)?;
         let sharp = grab(&mut r, false, frame, None)?;
         let mut sum = vec![0u32; blurred.data().len() * 4];
@@ -1233,6 +1242,50 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
         let sharp = shot(false, n)?;
         expect_same(
             &format!("buffer state in blurred frame {n}"),
+            &blurred,
+            &sharp,
+            0,
+            0.0,
+        )?;
+    }
+    // A loop film's frame 0 reaches back over the seam; a comp in it (with a counter
+    // buffer over comp-local frames) still shows frame 0's comp frame in every sample.
+    let lp = dir.join("loop");
+    std::fs::create_dir_all(&lp)?;
+    for f in ["cnt.glsl", "zero.glsl", "show.glsl"] {
+        std::fs::copy(dir.join(f), lp.join(f))?;
+    }
+    write(
+        &lp,
+        &[(
+            "c.toml",
+            "[[shot]]\nid=\"c\"\nscene=\"zero.glsl\"\nduration=1\n\
+             [[layer]]\nid=\"l\"\nscene=\"show.glsl\"\nchannels=[\"@cnt\"]\n\
+             [[buffer]]\nid=\"cnt\"\nscene=\"cnt.glsl\"\ninit=\"zero.glsl\"\nsize=[8, 8]\n\
+             format=\"rgba32f\"\nchannels=[\"@prev\"]\n",
+        )],
+    )?;
+    let lm = movie(
+        &lp,
+        "fps = 30\nloop = true\nmotion_blur = { shutter = 360, samples = 4 }\n\
+         [comps]\nc = \"c.toml\"\n[[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=1\n",
+    )?;
+    if lm.blur_times(0)[0] < 0.5 {
+        bail!("the loop fixture's frame 0 should reach back over the seam");
+    }
+    let mut lr = renderer(gl, &lm)?;
+    lr.set_readback(true);
+    for n in [0u64, 1, 9] {
+        let mut get = |blur: bool| -> Result<Frame> {
+            lr.set_motion_blur(blur);
+            lr.render(&lm, W, H, &FrameInfo::frame(&lm, n), true)
+                .ok_or_else(|| anyhow!("nothing rendered"))?;
+            lr.read_output().ok_or_else(|| anyhow!("no output"))
+        };
+        let blurred = get(true)?;
+        let sharp = get(false)?;
+        expect_same(
+            &format!("loop film frame {n}: a comp's buffer state under blur"),
             &blurred,
             &sharp,
             0,

@@ -2311,40 +2311,54 @@ impl Movie {
         Ok(movie)
     }
 
-    /// Motion blur (#170): the times frame `n` is rendered at and averaged, a pure
-    /// function of (film, n). A trailing shutter, as a film camera's: `samples` times
-    /// evenly spread over the shutter/360 of a frame that ends at `frame_time(n)`,
-    /// sample k at `frame_time(n) − (1 − (k + 1)/samples) × shutter/360 × frame` (the
-    /// last is the frame's own time). Never before a hard cut into the shot on screen
-    /// (a shot without `transition_in`) or the film's start; a loop film's first frame
-    /// reaches back over the seam. Without blur: just `frame_time(n)`.
-    pub fn blur_times(&self, n: u64) -> Vec<f32> {
+    /// Motion blur (#170): the shutter of frame `n` as offsets (seconds, ≤ 0) from the
+    /// time it is rendered at, a pure function of (film, n). A trailing shutter, as a
+    /// film camera's: `samples` offsets evenly spread over the shutter/360 of a frame
+    /// that ends at the frame, offset k = `−(1 − (k + 1)/samples) × shutter/360 × frame`
+    /// (the last is 0). It never reaches back over a hard cut into the shot on screen (a
+    /// shot without `transition_in`) or before the film's start; a loop film's first
+    /// frame reaches back over the seam. Without blur: `[0]`.
+    pub fn blur_offsets(&self, n: u64) -> Vec<f64> {
         let n = self.wrap_frame(n);
-        let t0 = self.frame_time(n);
         let Some(b) = self.motion_blur else {
-            return vec![t0];
+            return vec![0.0];
         };
+        let t0 = self.frame_time_precise(n);
         let dt = self.fps_den as f64 / self.fps_num as f64;
         let open = b.shutter as f64 / 360.0 * dt;
-        let i = self.shots.iter().rposition(|s| t0 >= s.start).unwrap_or(0);
+        let i = self
+            .shots
+            .iter()
+            .rposition(|s| self.frame_time(n) >= s.start)
+            .unwrap_or(0);
         let looping = self.loop_frames.is_some();
-        let lo = match self.shots.get(i) {
-            Some(s) if s.transition_in.is_none() && (i > 0 || !looping) => s.start as f64,
-            _ => f64::NEG_INFINITY,
+        let back = match self.shots.get(i) {
+            Some(s) if s.transition_in.is_none() && (i > 0 || !looping) => {
+                (t0 - s.start as f64).max(0.0)
+            }
+            _ => f64::INFINITY,
         };
         (0..b.samples)
-            .map(|k| {
-                let off = (1.0 - (k as f64 + 1.0) / b.samples as f64) * open;
-                let t = (self.frame_time_precise(n) - off).max(lo);
-                if k + 1 == b.samples {
-                    return t0;
-                }
-                match self.loop_period() {
-                    Some(p) => wrap_time(t, p) as f32,
-                    None => t as f32,
-                }
-            })
+            .map(|k| -((1.0 - (k as f64 + 1.0) / b.samples as f64) * open).min(back))
             .collect()
+    }
+
+    /// The times frame `n` is rendered at and averaged (`frame_time(n)` + each of
+    /// `blur_offsets(n)`, wrapped in a loop film).
+    pub fn blur_times(&self, n: u64) -> Vec<f32> {
+        let t0 = self.frame_time_precise(self.wrap_frame(n));
+        self.blur_offsets(n)
+            .into_iter()
+            .map(|o| self.wrap_precise(t0 + o))
+            .collect()
+    }
+
+    /// `t` within one period for a loop film, wrapped in f64; unchanged otherwise.
+    pub fn wrap_precise(&self, t: f64) -> f32 {
+        match self.loop_period() {
+            Some(p) => wrap_time(t, p) as f32,
+            None => t as f32,
+        }
     }
 
     /// Time of frame `n`: exactly `n * den / num`, rounded once to f32.

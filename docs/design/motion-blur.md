@@ -36,7 +36,8 @@ it: comps are sampled with the film. Engine contract 0.1.13.
 
 ### Sample times: a trailing shutter
 
-`Movie::blur_times(n)`, a pure function of (film, n):
+`Movie::blur_offsets(n)`, a pure function of (film, n), gives the offsets from the
+time rendered; `blur_times(n)` adds them to `frame_time(n)`:
 
     t_k = frame_time(n) − (1 − (k + 1)/N) · shutter/360 · frame,   k = 0..N−1
 
@@ -57,7 +58,9 @@ instead (input from the owner's planning session):
 
 The cost: moving objects appear about half a shutter later than a centred shutter
 would show them. The last sample is exactly the sharp frame's time, so a blurred frame
-is "the sharp frame plus its trail".
+is "the sharp frame plus its trail". A `still` at a time between frames keeps that
+time as the shutter's end (as an unblurred still keeps it for iTime); the clamp
+distances are still frame n's.
 
 Edges: the interval never reaches back over a hard cut into the shot on screen (a
 shot with no `transition_in`), or before 0: those samples are clamped to the shot's
@@ -135,8 +138,11 @@ covering N renders); `shotglass quality` measures the unblurred picture for now.
   equals the mean of the frames rendered at `blur_times(n)` with frame n's iFrame
   (within 1/255), and differs from the sharp frame; the first frame after a cut is
   sharp; blur off renders a blur film exactly as without the field; a counter buffer
-  reads frame n's state in every sample. Mutation-checked (wrong weight, per-sample
-  frame number, every sample at the frame time, no cut clamp: each fails).
+  reads frame n's state in every sample; a still between frames is the mean over a
+  shutter ending at its own time; in a loop film whose frame 0 reaches back over the
+  seam, a comp's buffer state is frame 0's in every sample. Mutation-checked (wrong weight, per-sample
+  frame number, every sample at the frame time, no cut clamp, unwrapped comp offset,
+  shutter ending at the frame time for a mid-frame still: each fails).
 - Golden `tests/films/motion-blur`: a spinning bar, a dissolve into sliding dots, a
   hard cut, a ball layer. Films without blur take exactly the old path, so existing
   goldens don't move.
