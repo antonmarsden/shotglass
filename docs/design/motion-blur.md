@@ -172,6 +172,11 @@ blur *and* DoF, not N × M):
     sample (soft shadows, AA).
   - With one sub-frame all four are 0.5. All four belong to the shader; the engine uses
     none of them.
+  - **Only the properties are contract:** values in [0, 1), deterministic per (k, N),
+    stratified `.xy`, 0.5 with one sub-frame. The exact values (Hammersley, R2) are not,
+    so a better sequence (e.g. Owen-scrambled Sobol) is a minor change, with re-blessed
+    goldens for films that read it. Per-pixel scrambling, the bigger remaining gain,
+    belongs in the kit and needs only `iSubframe` and `iSubframeCount`.
   - Shaders should still decorrelate per pixel when using it for a lens (see the user
     page): the set is the same for every pixel of a frame.
 - **Everything else follows the sample's time** as above: keyframes, cue-driven values,

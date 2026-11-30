@@ -117,7 +117,7 @@ These uniforms are available:
 | `iChannel0..7`, `iChannelResolution[8]` | images, text and image sequences from the shot's `channels` (see [Textures](channels.md#textures)); an unbound channel reads black and its resolution is 0. Shadertoy code uses 0–3; 4–7 are shotglass's |
 | `iChannelTime[8]` | an image sequence's source time of the frame shown, in seconds (see [Footage](channels.md#footage)); 0 for other channels |
 | `iChannelMeta[8]` | a text channel's metrics in texels: (em, first baseline from the top, line pitch, padding); 0 for images (see [Text](channels.md#text)) |
-| `iSubframe`, `iSubframeCount`, `iSubframeJitter` | with [motion blur](motion-blur.md#sub-frames), the sub-frame being drawn (0 … count − 1), the count, and four values in [0, 1) for it (`.xy` a stratified 2-D set over the frame's sub-frames, for a lens; `.zw` free); 0, 1 and 0.5 without blur and in buffers. `SG_HAS_SUBFRAME` is defined where the engine has them |
+| `iSubframe`, `iSubframeCount`, `iSubframeJitter` | with [motion blur](motion-blur.md#sub-frames), the sub-frame being drawn (0 … count − 1), the count, and four values in [0, 1) for it (`.xy` a stratified 2-D set over the frame's sub-frames, for a lens; `.zw` free; the properties are contract, the exact values aren't); 0, 1 and 0.5 without blur and in buffers. `SG_HAS_SUBFRAME` is defined where the engine has them |
 | your `uniforms.*` | declared automatically from `movie.toml` |
 | `CUE_<ID>_START`, `CUE_<ID>_SETTLED`, `CUE_<ID>_END`, `MOVIE_DURATION` | `#define`s from the edit (`SETTLED` = the incoming transition has finished) |
 

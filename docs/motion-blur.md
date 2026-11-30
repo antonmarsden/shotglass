@@ -86,7 +86,12 @@ Each sample's shaders can tell which sample they are drawing, so depth of field,
 shadows or antialiasing can use the same samples instead of looping in the shader:
 `iSubframe` (0 … `iSubframeCount` − 1), `iSubframeCount`, and `iSubframeJitter`, four
 values in [0, 1), the same every run. `.xy` is a stratified 2-D set over the frame's
-sub-frames, for a lens position or a point on an area light; `.zw` is free. With `shutter = 0` the samples are all at the frame's time: depth of field with a
+sub-frames, for a lens position or a point on an area light; `.zw` is free. The
+contract is these properties (values in [0, 1), the same for a given sub-frame and
+count, well spread, 0.5 with one sub-frame), not the exact values: a later engine may
+use a better sequence, which changes pictures that read the jitter but is not a
+breaking change. Code that needs a particular sequence can compute its own from
+`iSubframe` and `iSubframeCount`. With `shutter = 0` the samples are all at the frame's time: depth of field with a
 moving camera and no motion blur. With one sub-frame (`subframes = 1`, the player) they are
 0, 1 and 0.5, so a lens is a pinhole;
 feedback buffers always see that. Library code that should also work on older engines:
