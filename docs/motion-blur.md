@@ -93,11 +93,28 @@ feedback buffers always see that. Library code that should also work on older en
 
 ```glsl
 #ifdef SG_HAS_SUBFRAME
-  vec2 lens = iSubframeJitter.xy;   // the engine's samples
+  vec2 j = iSubframeJitter.xy;      // the engine's samples
+  if (iSubframeCount > 1)
+    j = fract(j + pixelHash(uvec2(fragCoord)));   // decorrelate per pixel (below)
+  vec2 lens = concentricDisc(j) * aperture;       // round aperture; 0.5 → centre
 #else
   /* its own loop over lens samples */
 #endif
 ```
+
+**Decorrelate per pixel.** The jitter is the same for every pixel of a sub-frame, so
+used as it is, the frame is N pinhole renders averaged: out-of-focus edges show as N
+overlaid copies. Shifting it by a per-pixel hash and wrapping into [0, 1) (a
+Cranley–Patterson rotation) keeps each pixel's set evenly spread but different from
+its neighbours', so the copies become grain. The grain falls only as 1/√N: at 16
+sub-frames a strongly defocused edge still looks speckled, 32 is acceptable and 64
+looks like a lens. Depth of field needs far more samples than motion blur, where the
+copies line up into a streak. (A structured pattern such as interleaved gradient noise
+trades the speckle for visible hatching at these counts; plain per-pixel random offsets
+look more natural.) Skip the shift with one sub-frame so a
+pinhole stays a pinhole, use an integer hash (not `fract(sin(…))`, which differs
+between GPUs), and map to a disc (e.g. Shirley–Chiu's concentric map) for round bokeh.
+`tests/films/dof/scenes/lens.glsl` has both functions.
 
 ## Where it applies
 

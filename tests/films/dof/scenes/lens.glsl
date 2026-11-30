@@ -4,7 +4,7 @@
 // Everything is analytic (ray-sphere, ray-plane) with soft edges: no marching, no
 // big trig arguments, so llvmpipe and the Apple Software Renderer agree.
 
-const float APERTURE = 0.08;  // half the aperture's width, scene units
+const float APERTURE = 0.08;  // lens radius, scene units
 
 // Spheres: centre.xyz, radius.
 const vec4 S0 = vec4(-0.9, 0.35, 2.2, 0.35);
@@ -58,6 +58,36 @@ vec3 shade(vec3 ro, vec3 rd) {
   return mix(col, sky, clamp((t - 6.0) / 14.0, 0.0, 1.0));
 }
 
+// Two values in [0, 1) per pixel from integer maths (PCG-style; no sin hash, so every
+// renderer agrees).
+vec2 pixelHash(uvec2 q) {
+  uint v = q.x * 1973u + q.y * 9277u + 26699u;
+  v = v * 747796405u + 2891336453u;
+  uint w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+  w = (w >> 22u) ^ w;
+  uint w2 = w * 747796405u + 2891336453u;
+  w2 = ((w2 >> ((w2 >> 28u) + 4u)) ^ w2) * 277803737u;
+  w2 = (w2 >> 22u) ^ w2;
+  return vec2(float(w >> 8u), float(w2 >> 8u)) / 16777216.0;
+}
+
+// [0, 1)^2 → the unit disc, area-preserving and low-distortion (Shirley–Chiu): evenly
+// spread points stay evenly spread, so bokeh is round and smooth. (0.5, 0.5) → centre.
+vec2 concentricDisc(vec2 u) {
+  vec2 a = u * 2.0 - 1.0;
+  if (a.x == 0.0 && a.y == 0.0) return vec2(0.0);
+  const float QUARTER_PI = 0.78539816;
+  float r, phi;
+  if (abs(a.x) > abs(a.y)) {
+    r = a.x;
+    phi = QUARTER_PI * (a.y / a.x);
+  } else {
+    r = a.y;
+    phi = 2.0 * QUARTER_PI - QUARTER_PI * (a.x / a.y);
+  }
+  return r * vec2(cos(phi), sin(phi));
+}
+
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
   vec2 p = (fragCoord - 0.5 * iResolution.xy) / iResolution.y;
   // Camera trucks sideways (motion blur across the shutter) and looks slightly down.
@@ -71,8 +101,15 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
   float focus = mix(2.6, 8.0, smoothstep(0.2, 1.8, iTime));
   vec2 lens = vec2(0.0);
 #ifdef SG_HAS_SUBFRAME
-  // Jitter in [0, 1)^2 → a point on a square aperture; 0.5 is its centre.
-  lens = (iSubframeJitter.xy * 2.0 - 1.0) * APERTURE;
+  if (iSubframeCount > 1) {
+    // Every pixel would otherwise look through the same N lens points, and out-of-focus
+    // edges would show as N overlaid copies. Shift this pixel's points by a per-pixel
+    // hash (a Cranley-Patterson rotation): each pixel still gets an evenly spread set,
+    // but neighbours get different ones, so the copies become fine grain.
+    vec2 j = fract(iSubframeJitter.xy + pixelHash(uvec2(fragCoord)));
+    lens = concentricDisc(j) * APERTURE;
+  }
+  // One sample (jitter 0.5): the lens centre, a pinhole.
 #endif
   vec3 focal = ro + rd * (focus / dot(rd, fw));
   vec3 o = ro + rt * lens.x + up * lens.y;

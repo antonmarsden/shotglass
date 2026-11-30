@@ -1,14 +1,14 @@
 # Golden-image film for sub-frame uniforms (tests/golden.rs, #174): lens depth of
 # field from the engine's samples. A ray-traced row of spheres over a grid floor; the
 # camera trucks sideways while the focus pulls from the near sphere to the far one.
-# Each of the 8 sub-frames takes its aperture position from iSubframeJitter.xy.
+# Each of the 64 sub-frames takes its aperture position from iSubframeJitter.xy.
 # Shot 1: a 180° shutter, so motion blur and depth of field together. Shot 2 (a hard
 # cut, the same camera move): shutter 0, so the samples are all at the frame's time:
 # depth of field with no motion blur. Shaders are film-local, so the golden only
 # moves when the engine does.
 title = "dof"
 fps = 24
-subframes = 8
+subframes = 64
 shutter = 180
 
 [[shot]]
@@ -21,4 +21,4 @@ id = "lens-only"
 scene = "scenes/lens.glsl"
 duration = 1.0
 time_offset = 0.5
-shutter = 0    # closed shutter: 8 samples at one time, lens only
+shutter = 0    # closed shutter: 64 sub-frames at one time, lens only
