@@ -5,7 +5,8 @@
 # golden only moves when the engine does.
 title = "motion-blur"
 fps = 24
-motion_blur = { shutter = 270, samples = 12 }
+subframes = 12
+shutter = 270
 
 [[shot]]
 id = "spin"
@@ -22,7 +23,7 @@ transition = { type = "fx/mix.glsl", duration = 0.5 }
 id = "cut"
 scene = "scenes/spin.glsl"
 duration = 1.0
-motion_blur = { shutter = 45 }    # a crisp, narrow shutter for this shot only
+shutter = 45    # a crisp, narrow shutter for this shot only
 
 [[layer]]
 id = "ball"

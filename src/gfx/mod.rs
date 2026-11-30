@@ -90,6 +90,43 @@ const OVER_MATTE: &str = include_str!("../glsl/over_matte.glsl");
 
 const VERTEX: &str = "out vec2 sg_uv;\nvoid main(){\n  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n  sg_uv = p;\n  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n}\n";
 
+/// `iSubframeJitter` (#174) for sub-frame `k` of `n`, a function of (k, n) only: the
+/// same every frame and every run. One sub-frame: (0.5, 0.5, 0.5, 0.5).
+///
+/// `.xy`: the frame's N points form a stratified 2-D (Hammersley) set, so a lens or
+/// area light sampled with them has no gaps or clumps: point i is ((i + ½)/n,
+/// radical inverse of i in base 2, shifted by ½/n). Sub-frame k takes point
+/// `(k · p) mod n`, p coprime to n near n/φ, so lens position and sample time (an
+/// even ramp in k) don't line up. `.zw`: a 2-D Kronecker (R2) sequence in k from 0.5,
+/// for anything else per sample.
+pub(crate) fn subframe_jitter(k: i32, n: i32) -> [f32; 4] {
+    if n <= 1 {
+        return [0.5; 4];
+    }
+    let (k, n) = (k.rem_euclid(n) as u32, n as u32);
+    let i = (k as u64 * hammersley_stride(n) as u64 % n as u64) as u32;
+    let x = (i as f64 + 0.5) / n as f64;
+    let y = (i.reverse_bits() as f64 / 4_294_967_296.0 + 0.5 / n as f64).fract();
+    // R2: the plastic number, the root of x^3 = x + 1.
+    const PHI2: f64 = 1.324_717_957_244_746;
+    let z = (0.5 + k as f64 / PHI2).fract();
+    let w = (0.5 + k as f64 / (PHI2 * PHI2)).fract();
+    [x as f32, y as f32, z as f32, w as f32]
+}
+
+/// The stride that shuffles which Hammersley point a sub-frame gets: coprime to `n`
+/// (so every point is used once), the nearest such to n/φ (well spread in time).
+fn hammersley_stride(n: u32) -> u32 {
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let target = (n as f64 / std::f64::consts::GOLDEN_RATIO).round().max(1.0) as u32;
+    (0..n)
+        .flat_map(|d| [target + d, target.saturating_sub(d)])
+        .find(|&p| p >= 1 && p < n.max(2) && gcd(p, n) == 1)
+        .unwrap_or(1)
+}
+
 const SCENE_HEADER: &str = "\
 uniform vec3 iResolution;
 uniform float iTime;
@@ -114,6 +151,10 @@ uniform float iMovieTime;
 uniform float iShotTime;
 uniform float iShotDuration;
 uniform float iShotProgress;
+uniform int iSubframe;
+uniform int iSubframeCount;
+uniform vec4 iSubframeJitter;
+#define SG_HAS_SUBFRAME
 out vec4 shotglass_out;
 ";
 
@@ -589,6 +630,9 @@ pub struct Renderer {
     /// The sub-sample's time minus the frame's (#170): comps derive their comp frame
     /// (footage, buffers) from the frame's time, as the film does.
     blur_offset: f32,
+    /// The sub-frame being drawn (#174): (`iSubframe`, `iSubframeCount`); (0, 1) outside
+    /// motion blur and while buffers step.
+    subframe: (i32, i32),
     generation: u64,
     timer: Option<GpuTimer>,
     /// Portability warnings from assembling the current movie's shaders.
@@ -930,6 +974,7 @@ impl Renderer {
                 motion_blur: false,
                 accum: None,
                 blur_offset: 0.0,
+                subframe: (0, 1),
                 generation: 0,
                 timer,
                 textures: HashMap::new(),
@@ -2431,5 +2476,66 @@ impl GpuTimer {
             self.free.push(q);
         }
         fresh
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    /// `movie::HEADER_UNIFORMS` (films can't reuse them) names exactly the scene
+    /// header's uniforms.
+    #[test]
+    fn reserved_uniforms_match_the_scene_header() {
+        let declared: Vec<&str> = SCENE_HEADER
+            .lines()
+            .filter_map(|l| l.strip_prefix("uniform "))
+            .map(|l| {
+                let name = l.split_whitespace().nth(1).unwrap();
+                name.trim_end_matches(';').split('[').next().unwrap()
+            })
+            .collect();
+        assert_eq!(declared, crate::movie::HEADER_UNIFORMS);
+        assert!(SCENE_HEADER.contains("#define SG_HAS_SUBFRAME\n"));
+    }
+
+    /// Sub-frame 0 (and every frame without blur) is centred; the rest are in [0, 1).
+    #[test]
+    fn subframe_jitter_is_centred_and_in_range() {
+        assert_eq!(subframe_jitter(0, 1), [0.5; 4]);
+        assert_eq!(subframe_jitter(3, 0), [0.5; 4]);
+        for n in 2..=64 {
+            for k in 0..n {
+                let j = subframe_jitter(k, n);
+                assert!(j.iter().all(|v| (0.0..1.0).contains(v)), "{k}/{n}: {j:?}");
+            }
+        }
+        assert_eq!(subframe_jitter(5, 8), subframe_jitter(5, 8));
+    }
+
+    /// `.xy` is stratified: for any n, the x values and the y values each put exactly
+    /// one point in each of n equal bins; and x isn't just a ramp in k (time).
+    #[test]
+    fn subframe_jitter_xy_is_stratified_and_shuffled() {
+        for n in 2..=64usize {
+            let mut bx = vec![0; n];
+            let mut by = vec![0; n];
+            for k in 0..n as i32 {
+                let j = subframe_jitter(k, n as i32);
+                bx[(j[0] * n as f32) as usize] += 1;
+                by[(j[1] * n as f32) as usize] += 1;
+            }
+            assert!(bx.iter().all(|&c| c == 1), "x bins for {n}: {bx:?}");
+            if n.is_power_of_two() {
+                assert!(by.iter().all(|&c| c == 1), "y bins for {n}: {by:?}");
+            }
+            if n >= 5 {
+                let ramp = (0..n as i32).all(|k| {
+                    let x = subframe_jitter(k, n as i32)[0];
+                    (x - (k as f32 + 0.5) / n as f32).abs() < 1e-6
+                });
+                assert!(!ramp, "x follows k for {n}");
+            }
+        }
     }
 }

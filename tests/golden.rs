@@ -357,6 +357,22 @@ fn motion_blur_film() {
     );
 }
 
+/// Sub-frame uniforms (#174): tests/films/dof, a thin lens on the motion-blur samples
+/// (`iSubframeJitter.xy` on the aperture) while the camera trucks and the focus pulls
+/// near to far; then the same move with `shutter = 0`: depth of field, no motion blur.
+#[test]
+fn dof_film() {
+    if skip() {
+        return;
+    }
+    golden_frames(
+        "dof",
+        &root().join("tests").join("films").join("dof"),
+        &["--count", COUNT],
+        &[],
+    );
+}
+
 /// Layers phase 2 (#72): tests/films/blends, a bloom from a bright pass read back with
 /// `@glow` and screen-blended, a multiply-blended texture with fades, and a
 /// picture-in-picture of the picture track (`@picture`).

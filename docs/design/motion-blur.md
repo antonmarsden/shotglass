@@ -1,6 +1,6 @@
 # Motion blur (#170)
 
-Status: engine part implemented (film-level `motion_blur`, headless renders). User
+Status: engine part implemented (film/shot `subframes` and `shutter`, headless renders). User
 docs: [docs/motion-blur.md](../motion-blur.md).
 
 ## The split
@@ -27,8 +27,9 @@ rendered. It's a separate effect (#75 lists frame blending for footage).
 
 ### The field
 
-`motion_blur = { shutter = <degrees>, samples = <n> }` in `movie.toml` at film level,
-and `motion_blur = { shutter = <degrees> }` on a `[[shot]]` (0..=360, 0 = sharp) to
+`subframes = <n>` and `shutter = <degrees>` in `movie.toml` at film level, and either
+on a `[[shot]]` (shutter 0..=360, 0 = no motion blur; #174 split the original
+`motion_blur = { shutter, samples }` into these two so lens-only sampling reads right) to
 override the shutter for that shot. Blur is normally on for a whole film (a camera's
 180° shutter); a per-shot shutter covers the stylistic exceptions (a narrow shutter for
 a crisp action scene, a wide one for a dreamy one).
@@ -36,15 +37,17 @@ a crisp action scene, a wide one for a dreamy one).
 Per shot, the shutter applies to the whole frame while the shot is on screen (layers
 included): one frame has one set of sample times. Over a transition it interpolates
 from the outgoing shot's shutter to the incoming one's with the progress, so the streak
-length never jumps; `samples` stays the film's, so sample times stay a pure function of
+length never jumps; a shot's `subframes` overrides the film's (over a transition, the larger of the two), so sample times stay a pure function of
 (film, n). Rejected: blurring each shot separately and transitioning the blurred
 pictures (the transition's own motion wouldn't blur, and it needs a float target per
 shot), and taking the larger shutter during transitions (a jump at the start). A shot
-whose shutter is 0 renders once: exactly the unblurred frame. Comp shots can't set it.
+whose shutter is 0 still renders its sub-frames, all at the frame's time (#174):
+no motion blur, but per-sample lens jitter still averages; a shader that ignores the
+jitter gets exactly the unblurred frame. Comp shots can't set it.
 Per-layer blur (a title or HUD that stays sharp over a blurred scene) would need its own
 accumulation per layer; it's left for later.
 
-Film level: `shutter` in (0, 360], `samples` 1..=64; `samples = 1`
+Film level: `shutter` in [0, 360] (0 since #174: sub-frames for the lens only), `subframes` 1..=64 (default 1), shutter default 0; one sub-frame everywhere
 resolves to no blur, so such a film takes exactly the old path. Comp files can't set
 it: comps are sampled with the film. Engine contract 0.1.13.
 
@@ -100,7 +103,7 @@ canonical fold (a trail would decay N× faster), and blurred and unblurred rende
 fold to the same state. Every sample of frame n reads the state at n. Consequences:
 
 - Buffers reading `@picture` see the **sharp** picture at `frame_time(n)`: blur is a
-  final-output effect. `fold_key` ignores `motion_blur`, so a blur edit never
+  final-output effect. `fold_key` ignores `subframes` and `shutter`, so a blur edit never
   invalidates checkpoints, fold steps never cost N×, and fold state never depends on
   an output setting.
 - Content that moves *because of* buffer state (particle sims, reaction-diffusion) stays
@@ -144,9 +147,70 @@ the GPU work would only fight the auto scale. A reduced-sample preview in the pl
 possible later (it would go through the same `render`, with the auto scale's budget
 covering N renders); `shotglass quality` measures the unblurred picture for now.
 
+### Sub-frame uniforms (#174)
+
+The scene header tells a shader which sub-frame it is drawing, so lens depth of field,
+soft shadows and antialiasing jitter can share the motion-blur samples (N renders for
+blur *and* DoF, not N × M):
+
+- `int iSubframe` (0 … N − 1), `int iSubframeCount` (N), `vec4 iSubframeJitter`
+  (each component in [0, 1)), and `#define SG_HAS_SUBFRAME`.
+- **Jitter:** a function of (k, N) only (`gfx::subframe_jitter`): the same values every
+  frame and every run, so no frame-to-frame flicker.
+  - `.xy` is a stratified 2-D set for the frame's N sub-frames: the Hammersley set,
+    point i = ((i + ½)/N, radical inverse of i in base 2 + ½/N). Each of N columns gets
+    exactly one point, and each of N rows does too when N is a power of two. A lens
+    or area light sampled with them has no gaps or clumps, so edges converge faster
+    than with a sequence that doesn't know N. (The first version used a 4-D Kronecker
+    sequence for all four; at 64 sub-frames the Hammersley set leaves about 40% less
+    grain on the `dof` film's defocused edges.)
+  - Sub-frame k takes point `(k · p) mod N`, with p coprime to N and near N/φ, so the
+    lens position isn't a ramp in k. Sample times are an even ramp in k
+    (`blur_offsets`), and a ramp in both would sweep the lens across the aperture as
+    the shutter runs, so moving and defocused edges would line up into patterns.
+  - `.zw` is a 2-D Kronecker (R2) sequence in k, started at 0.5, for anything else per
+    sample (soft shadows, AA).
+  - With one sub-frame all four are 0.5. All four belong to the shader; the engine uses
+    none of them.
+  - **Only the properties are contract:** values in [0, 1), deterministic per (k, N),
+    stratified `.xy`, 0.5 with one sub-frame. The exact values (Hammersley, R2) are not,
+    so a better sequence (e.g. Owen-scrambled Sobol) is a minor change, with re-blessed
+    goldens for films that read it. Per-pixel scrambling, the bigger remaining gain,
+    belongs in the kit and needs only `iSubframe` and `iSubframeCount`.
+  - Shaders should still decorrelate per pixel when using it for a lens (see the user
+    page): the set is the same for every pixel of a frame.
+- **Everything else follows the sample's time** as above: keyframes, cue-driven values,
+  `iTime`, transition progress, so focus or aperture pulls during the shutter just work.
+- **Which passes:** everything built on the scene header: shot scenes, layers and comp
+  shots, layers and channels (a comp is drawn per sample, so it sees the sample it is
+  drawn for). Transitions and blend passes (the transition header) don't get them: they
+  mix pictures already drawn for the sample. **Buffers** step once per frame and always
+  see `iSubframe = 0`, `iSubframeCount = 1`, jitter 0.5 (`advance_to` sets the neutral
+  values around the step, also a `@picture` drawn for a buffer), so their state can't
+  depend on output settings; `fold_key` doesn't involve them.
+- **One sample** (`subframes = 1`, the player): `iSubframe = 0`, `iSubframeCount = 1`,
+  jitter (0.5, 0.5, 0.5, 0.5), so a lens shader degrades to a pinhole. Sub-frame 0 of N
+  is also centred.
+- **A closed shutter keeps the samples:** `shutter = 0` (film or shot) gives `subframes`
+  sub-frames at the frame's own time, so depth of field works with a moving camera and
+  no motion blur, as in offline renderers where the sample count, the shutter interval
+  and the lens are separate settings. Before #174 a closed shutter meant one sample.
+  Films that don't read them render exactly as before: the uniforms
+  are inactive and the passes are unchanged (same goldens).
+- **Reserved names:** `iSubframe`, `iSubframeCount`, `iSubframeJitter` and
+  `SG_HAS_SUBFRAME` are the engine's; a film's `uniforms.*` entry of one of these names
+  (or any other scene-header name, `movie::HEADER_UNIFORMS`) is refused at load, and a
+  shader declaring one itself no longer compiles. Contract addition in shotglass 0.1.13 (with motion blur).
+  Kit code that wants to run on older engines tests `#ifdef SG_HAS_SUBFRAME` and keeps
+  its own sample loop otherwise.
+
 ## Tests
 
-- Unit tests: parsing, validation, `samples = 1` → no blur, `blur_times` (trailing,
+- Selftest "sub-frame uniforms…": a blurred frame is the mean of what each sub-frame
+  wrote (k, N, `subframe_jitter(k)`), and a layer's too; identical run to run; the same
+  with `shutter = 0`; neutral without blur; a buffer sees one sample. Golden
+  `tests/films/dof`: a thin lens with a moving camera, blurred and with a closed shutter.
+- Unit tests: parsing, validation, `subframes = 1` → the old path, per-shot counts, `blur_times` (trailing,
   hard cuts, transitions, loop seam).
 - Selftest "motion blur averages the whole frame over the shutter": a blurred frame
   equals the mean of the frames rendered at `blur_times(n)` with frame n's iFrame
@@ -155,7 +219,7 @@ covering N renders); `shotglass quality` measures the unblurred picture for now.
   reads frame n's state in every sample; a still between frames is the mean over a
   shutter ending at its own time; in a loop film whose frame 0 reaches back over the
   seam, a comp's buffer state is frame 0's in every sample; a shot with `shutter = 0`
-  is exactly the unblurred frame while the film without the override blurs. Unit tests
+  (N samples at one time) is exactly the unblurred frame while the film without the override blurs. Unit tests
   pin the per-shot shutter, its interpolation over a transition and its validation. Mutation-checked (wrong weight, per-sample
   frame number, every sample at the frame time, no cut clamp, unwrapped comp offset,
   shutter ending at the frame time for a mid-frame still, the shot override ignored:

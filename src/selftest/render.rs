@@ -1102,12 +1102,12 @@ duration=2
 
 /// Motion blur (#170): a moving bar and a moving layer, iFrame in blue, a hard cut at
 /// 0.5 s; a counter buffer shown by a layer in a second film.
-const BLUR_MOVIE: &str = "fps = 30\nmotion_blur = { shutter = 270, samples = 5 }\n\
+const BLUR_MOVIE: &str = "fps = 30\nsubframes = 5\nshutter = 270\n\
      [[shot]]\nid=\"a\"\nscene=\"bar.glsl\"\nduration=0.5\n\
      [[shot]]\nid=\"b\"\nscene=\"flat.glsl\"\nduration=0.5\n\
      [[layer]]\nid=\"h\"\nscene=\"hbar.glsl\"\n";
 
-const BLUR_BUFFER_MOVIE: &str = "fps = 30\nmotion_blur = { shutter = 360, samples = 4 }\n\
+const BLUR_BUFFER_MOVIE: &str = "fps = 30\nsubframes = 4\nshutter = 360\n\
      [[shot]]\nid=\"a\"\nscene=\"flat.glsl\"\nduration=1\n\
      [[buffer]]\nid=\"cnt\"\nscene=\"cnt.glsl\"\ninit=\"zero.glsl\"\nsize=[8, 8]\n\
      format=\"rgba32f\"\nchannels=[\"@prev\"]\n\
@@ -1211,7 +1211,7 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
     expect_same("the frame after a hard cut", &blurred, &sharp, 0, 0.0)?;
     // Blur off: the field changes nothing.
     let mut plain = m.clone();
-    plain.motion_blur = None;
+    plain.subframes = None;
     let mut p = renderer(gl, &plain)?;
     p.set_readback(true);
     p.set_motion_blur(true);
@@ -1220,7 +1220,7 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("nothing rendered"))?;
     let want = p.read_output().ok_or_else(|| anyhow!("no output"))?;
     let got = grab(&mut r, false, f, None)?;
-    expect_same("blur off vs no motion_blur", &got, &want, 0, 0.0)?;
+    expect_same("blur off vs no subframes", &got, &want, 0, 0.0)?;
 
     // Buffers: one step per film frame, every sample reads frame n's state.
     let sub = dir.join("buf");
@@ -1267,7 +1267,7 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let lm = movie(
         &lp,
-        "fps = 30\nloop = true\nmotion_blur = { shutter = 360, samples = 4 }\n\
+        "fps = 30\nloop = true\nsubframes = 4\nshutter = 360\n\
          [comps]\nc = \"c.toml\"\n[[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=1\n",
     )?;
     if lm.blur_times(0)[0] < 0.5 {
@@ -1292,11 +1292,12 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
             0.0,
         )?;
     }
-    // Per-shot shutter: shot a sharp (`shutter = 0`) is exactly the unblurred frame;
+    // Per-shot shutter: shot a at `shutter = 0` (all samples at the frame's time, #174)
+    // is exactly the unblurred frame;
     // the same film with the override removed blurs it.
     let sharp_film = BLUR_MOVIE.replace(
         "duration=0.5\n[[shot]]\nid=\"b\"",
-        "duration=0.5\nmotion_blur = { shutter = 0 }\n[[shot]]\nid=\"b\"",
+        "duration=0.5\nshutter = 0\n[[shot]]\nid=\"b\"",
     );
     if sharp_film == BLUR_MOVIE {
         bail!("the per-shot fixture didn't change the film");
@@ -1324,4 +1325,178 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
         bail!("without the shot override, frame 10 should blur");
     }
     Ok(String::new())
+}
+
+/// Sub-frame uniforms (#174): 4 samples; the scene writes iSubframe, iSubframeCount
+/// and iSubframeJitter in thirds, a buffer stores what it saw and a layer shows it on
+/// the right and writes (jitter.wz, count) bottom left.
+const SUBFRAME_MOVIE: &str = "fps = 30\nsubframes = 4\nshutter = 180\n\
+     [[shot]]\nid=\"a\"\nscene=\"sub.glsl\"\nduration=1\n\
+     [[buffer]]\nid=\"seen\"\nscene=\"seen.glsl\"\nsize=[4, 4]\nformat=\"rgba32f\"\n\
+     [[layer]]\nid=\"show\"\nscene=\"show.glsl\"\nchannels=[\"@seen\"]\n";
+
+/// Sub-frame uniforms (#174): a blurred frame is the mean of what each sub-frame k of
+/// N wrote (k, N and `subframe_jitter(k, N)`), the same run to run; without blur the
+/// values are neutral (0, 1, 0.5); buffers always see one sample.
+pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
+    write(
+        dir,
+        &[
+            (
+                "sub.glsl",
+                &scene(
+                    "vec4 j = iSubframeJitter;\n  fragColor = uv.x < 1.0 / 3.0\n    ? vec4(float(iSubframe) / 8.0, float(iSubframeCount) / 8.0, j.x, 1.0)\n    : vec4(j.yzw, 1.0);",
+                ),
+            ),
+            (
+                "seen.glsl",
+                &scene(
+                    "fragColor = vec4(float(iSubframe) / 8.0, float(iSubframeCount) / 8.0, iSubframeJitter.x, 1.0);",
+                ),
+            ),
+            (
+                "show.glsl",
+                &scene(
+                    "fragColor = uv.x > 2.0 / 3.0 ? vec4(texture(iChannel0, vec2(0.5)).rgb, 1.0)\n    : uv.y < 0.5 && uv.x < 1.0 / 3.0 ? vec4(iSubframeJitter.wz, float(iSubframeCount) / 8.0, 1.0)\n    : vec4(0.0);",
+                ),
+            ),
+        ],
+    )?;
+    let m = movie(dir, SUBFRAME_MOVIE)?;
+    let grab = |blur: bool, n: u64| -> Result<Frame> {
+        let mut r = renderer(gl, &m)?;
+        r.set_readback(true);
+        r.set_motion_blur(blur);
+        r.render(&m, W, H, &FrameInfo::frame(&m, n), true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+        r.read_output().ok_or_else(|| anyhow!("no output"))
+    };
+    let (y, xs) = (
+        H as usize / 4,
+        [W as usize / 6, W as usize / 2, W as usize * 5 / 6],
+    );
+    let layer_px = |f: &Frame| -> [f32; 3] {
+        let p = f[(W as usize / 6, H as usize * 7 / 8)];
+        [p[0] as f32, p[1] as f32, p[2] as f32]
+    };
+    let px = |f: &Frame| -> [[u8; 3]; 3] {
+        xs.map(|x| {
+            let p = f[(x, y)];
+            [p[0], p[1], p[2]]
+        })
+    };
+    let q = |v: f32| (v * 255.0).round();
+    // Per sub-frame: [left, middle] as written; right is the buffer's (one sample).
+    let written = |k: i32, n: i32| -> [[f32; 3]; 2] {
+        let j = crate::gfx::subframe_jitter(k, n);
+        [
+            [q(k as f32 / 8.0), q(n as f32 / 8.0), q(j[0])],
+            [q(j[1]), q(j[2]), q(j[3])],
+        ]
+    };
+    let neutral = [q(0.0), q(1.0 / 8.0), q(0.5)];
+    let check = |what: &str, got: [[u8; 3]; 3], want: [[f32; 3]; 3]| -> Result<()> {
+        for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+            if (*g as f32 - w).abs() > 1.0 {
+                bail!("{what}: got {got:?}, want {want:?}");
+            }
+        }
+        Ok(())
+    };
+    let n = 9;
+    let samples = 4;
+    let mut mean = [[0f32; 3]; 2];
+    for k in 0..samples {
+        for (a, b) in mean
+            .iter_mut()
+            .flatten()
+            .zip(written(k, samples).iter().flatten())
+        {
+            *a += b / samples as f32;
+        }
+    }
+    let blurred = grab(true, n)?;
+    check(
+        "blurred frame vs the mean of its sub-frames",
+        px(&blurred),
+        [mean[0].map(f32::round), mean[1].map(f32::round), neutral],
+    )?;
+    // The layer sees each sample's values too (an encoding the shot below doesn't use).
+    let want = [mean[1][2], mean[1][1], q(samples as f32 / 8.0)].map(f32::round);
+    let got = layer_px(&blurred);
+    if got.iter().zip(&want).any(|(g, w)| (g - w).abs() > 1.0) {
+        bail!("layer in the blurred frame: got {got:?}, want {want:?}");
+    }
+    let sharp_layer = layer_px(&grab(false, n)?);
+    let neutral_layer = [q(0.5), q(0.5), q(1.0 / 8.0)];
+    if sharp_layer
+        .iter()
+        .zip(&neutral_layer)
+        .any(|(g, w)| (g - w).abs() > 1.0)
+    {
+        bail!("layer without blur: got {sharp_layer:?}, want neutral");
+    }
+    expect_same(
+        "sub-frame values run to run",
+        &blurred,
+        &grab(true, n)?,
+        0,
+        0.0,
+    )?;
+    // A closed shutter keeps the sub-frames (#174): the same values (the fixture doesn't
+    // depend on time), so lens effects work without motion blur.
+    let closed = dir.join("closed");
+    std::fs::create_dir_all(&closed)?;
+    for f in ["sub.glsl", "seen.glsl", "show.glsl"] {
+        std::fs::copy(dir.join(f), closed.join(f))?;
+    }
+    let cm = movie(
+        &closed,
+        &SUBFRAME_MOVIE.replace("shutter = 180", "shutter = 0"),
+    )?;
+    let mut cr = renderer(gl, &cm)?;
+    cr.set_readback(true);
+    cr.set_motion_blur(true);
+    cr.render(&cm, W, H, &FrameInfo::frame(&cm, n), true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let c = cr.read_output().ok_or_else(|| anyhow!("no output"))?;
+    expect_same("shutter = 0 vs a 180° shutter", &c, &blurred, 0, 0.0)?;
+    // The count set on the shot instead of the film: the same frame.
+    let per_shot = dir.join("per-shot");
+    std::fs::create_dir_all(&per_shot)?;
+    for f in ["sub.glsl", "seen.glsl", "show.glsl"] {
+        std::fs::copy(dir.join(f), per_shot.join(f))?;
+    }
+    let shot_film = SUBFRAME_MOVIE
+        .replace("subframes = 4\nshutter = 180\n", "")
+        .replace("duration=1\n", "duration=1\nsubframes = 4\nshutter = 180\n");
+    if !shot_film.contains("duration=1\nsubframes = 4")
+        || shot_film.starts_with("fps = 30\nsubframes")
+    {
+        bail!("the per-shot fixture didn't move the count to the shot");
+    }
+    let pm = movie(&per_shot, &shot_film)?;
+    let mut pr = renderer(gl, &pm)?;
+    pr.set_readback(true);
+    pr.set_motion_blur(true);
+    pr.render(&pm, W, H, &FrameInfo::frame(&pm, n), true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let ps = pr.read_output().ok_or_else(|| anyhow!("no output"))?;
+    expect_same(
+        "subframes on the shot vs on the film",
+        &ps,
+        &blurred,
+        0,
+        0.0,
+    )?;
+    let sharp = grab(false, n)?;
+    let one = written(0, 1);
+    check("without blur", px(&sharp), [one[0], one[1], neutral])?;
+    if one != [neutral, [q(0.5); 3]] {
+        bail!("sub-frame 0 of 1 isn't neutral: {one:?}");
+    }
+    Ok(format!(
+        "jitter of sub-frame 1: {:?}",
+        crate::gfx::subframe_jitter(1, 4)
+    ))
 }

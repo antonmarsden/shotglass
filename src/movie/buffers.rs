@@ -158,8 +158,8 @@ pub(super) fn build_buffers(
         resets.dedup();
         let mut uniforms = Vec::new();
         for (name, v) in &b.uniforms {
-            if !is_ident(name) {
-                bail!("{what}: \"{name}\" is not a valid GLSL name");
+            if let Some(e) = uniform_name_error(name) {
+                bail!("{what}: {e}");
             }
             let a = Anim::from_toml(v).with_context(|| format!("{what}: uniform {name}"))?;
             uniforms.push((name.clone(), a));

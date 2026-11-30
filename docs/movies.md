@@ -40,7 +40,8 @@ fps = 30                      # or 29.97, or "30000/1001"; frame stepping, iFram
 # glsl = "430"                # opt in to a later GLSL; see "Portable shaders" (default 330)
 # loop = true                 # play forever, Shadertoy-style; see "Loop films"
 # loop = "warm"               # ... and feedback buffers carry their state over the seam (0.1.10)
-# motion_blur = { shutter = 180, samples = 8 }   # still/strip/export average 8 sub-frame renders; see docs/motion-blur.md (0.1.13)
+# subframes = 8                # still/strip/export average 8 sub-frame renders; see docs/motion-blur.md (0.1.13)
+# shutter = 180                 # spread them over half a frame: motion blur (0 = none, default)
 
 [sound]
 music = "music.glsl"          # optional
@@ -57,7 +58,8 @@ uniforms.uOrbit  = [0.0, 0.0]                                  # vec2 (up to vec
 uniforms.uDist   = { keys = [[0, 0.95], [6, 0.22]], ease = "smoother" }
 uniforms.uLight  = { keys = [[0, 1], [6.4, 1], [8.2, 0, "in"]] }   # per-key ease
 sound = "sfx/candle.glsl"     # this shot's sound
-# motion_blur = { shutter = 45 }   # override the film's motion_blur shutter for this shot (0 = sharp)
+# shutter = 45                  # this shot's shutter (0 = no motion blur; the sub-frames still render)
+# subframes = 1                 # this shot's sub-frame count
 
 [[shot]]
 id = "moon"
@@ -115,8 +117,13 @@ These uniforms are available:
 | `iChannel0..7`, `iChannelResolution[8]` | images, text and image sequences from the shot's `channels` (see [Textures](channels.md#textures)); an unbound channel reads black and its resolution is 0. Shadertoy code uses 0–3; 4–7 are shotglass's |
 | `iChannelTime[8]` | an image sequence's source time of the frame shown, in seconds (see [Footage](channels.md#footage)); 0 for other channels |
 | `iChannelMeta[8]` | a text channel's metrics in texels: (em, first baseline from the top, line pitch, padding); 0 for images (see [Text](channels.md#text)) |
+| `iSubframe`, `iSubframeCount`, `iSubframeJitter` | with [motion blur](motion-blur.md#sub-frames), the sub-frame being drawn (0 … count − 1), the count, and four values in [0, 1) for it (`.xy` a stratified 2-D set over the frame's sub-frames, for a lens; `.zw` free; the properties are contract, the exact values aren't); 0, 1 and 0.5 without blur and in buffers. `SG_HAS_SUBFRAME` is defined where the engine has them |
 | your `uniforms.*` | declared automatically from `movie.toml` |
 | `CUE_<ID>_START`, `CUE_<ID>_SETTLED`, `CUE_<ID>_END`, `MOVIE_DURATION` | `#define`s from the edit (`SETTLED` = the incoming transition has finished) |
+
+These names are the engine's contract (it follows semver; additions such as the
+sub-frame uniforms in 0.1.13 are minor bumps), so a film's `uniforms.*` can't use these
+names: loading refuses them as reserved.
 
 `#include "file.glsl"` works relative to the including file, then relative to the movie folder.
 `#include <name/file.glsl>` takes `file.glsl` from the library the film calls `name`

@@ -14,7 +14,10 @@ impl Renderer {
         info: &FrameInfo,
         blocking: bool,
     ) -> Option<glow::Texture> {
-        if self.motion_blur && movie.motion_blur.is_some() {
+        if self.motion_blur
+            && movie.subframes.is_some()
+            && movie.blur_offsets(film_frame(movie, info.t)).len() > 1
+        {
             let r = self.render_blurred(movie, w, h, info, blocking);
             self.audit("render");
             return r;
@@ -56,10 +59,12 @@ impl Renderer {
             // Wrapped, as comp times are derived from the (wrapped) sample time: a comp
             // then finds the comp frame of the frame's own time, over a loop's seam too.
             self.blur_offset = t - info.t;
+            self.subframe = (k as i32, offsets.len() as i32);
             // Samples are drawn upright and the resolve flips once, as a frame would.
             self.flip_output = false;
             let r = self.render_at_inner(movie, w, h, &sub, movie.at(t), n, blocking);
             self.flip_output = flip;
+            self.subframe = (0, 1);
             if r.is_none() {
                 done = None;
                 break;
@@ -598,6 +603,18 @@ impl Renderer {
 
             if let Some(l) = p.loc("iFrame") {
                 gl.uniform_1_i32(Some(l), info.frame);
+            }
+            // Sub-frames (#174): neutral (0, 1, 0.5) outside motion blur and in buffers.
+            let (sk, sn) = self.subframe;
+            if let Some(l) = p.loc("iSubframe") {
+                gl.uniform_1_i32(Some(l), sk);
+            }
+            if let Some(l) = p.loc("iSubframeCount") {
+                gl.uniform_1_i32(Some(l), sn);
+            }
+            if let Some(l) = p.loc("iSubframeJitter") {
+                let j = subframe_jitter(sk, sn);
+                gl.uniform_4_f32(Some(l), j[0], j[1], j[2], j[3]);
             }
             if let Some(l) = p.loc("iMouse") {
                 gl.uniform_4_f32(Some(l), 0.0, 0.0, 0.0, 0.0);
