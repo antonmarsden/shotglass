@@ -77,8 +77,14 @@ comp is sampled with whatever shows it.
   frame of the frame's own time).
 - **Sound** is not affected.
 
-The samples are summed in a 32-bit float target and the average is written to the
-normal 8-bit output, once. The average is of the output's (sRGB-encoded) values.
+The average is taken in linear light: each sample's output is decoded from sRGB, summed
+in a 32-bit float target, and the mean is encoded back to sRGB into the normal 8-bit
+output, once. So a pixel that is black in half the samples and white in the other half
+comes out about 188/255 (half the light), not 128, and a bright edge or highlight
+smears with the brightness it has. The output is opaque. What the samples clip (values
+above 1 written by a shader, or clipped by compositing before the output) stays clipped:
+the decode corrects the average, not the pipeline before it (linear compositing and HDR
+working targets are #75). A frame of one sample takes the plain path, unchanged.
 
 ## Sub-frames
 

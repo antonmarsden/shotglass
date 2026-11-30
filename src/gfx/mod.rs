@@ -39,6 +39,9 @@ pub use shaders::{
 const COPY: &str = include_str!("../glsl/copy.glsl");
 /// The engine's layer composite: premultiplied source-over (#69).
 const OVER: &str = include_str!("../glsl/over.glsl");
+/// Sub-frame accumulation in linear light (#179): decode each sample, encode the mean.
+const TO_LINEAR: &str = include_str!("../glsl/to_linear.glsl");
+const FROM_LINEAR: &str = include_str!("../glsl/from_linear.glsl");
 
 /// A layer's footer (#69): `mainImage` writes straight alpha (alpha 1 unless it writes
 /// one); the stored layer is premultiplied. Its opacity is applied when it's
@@ -616,6 +619,8 @@ pub struct Renderer {
     seq_base: Vec<usize>,
     /// The matted over pass (#74), when any layer has a matte.
     over_matte: Option<u64>,
+    /// Sub-frame accumulate and resolve passes (#179), for films with sub-frames.
+    linear: Option<(u64, u64)>,
     /// Layers left out of the picture (the player's mute/solo); export never sets it.
     hidden: std::collections::HashSet<String>,
     /// Draw the output upside down for readback (`set_readback`), and whether the
@@ -968,6 +973,7 @@ impl Renderer {
                 comp_req: vec![],
                 seq_base: vec![0],
                 over_matte: None,
+                linear: None,
                 hidden: Default::default(),
                 flip_output: false,
                 out_flipped: false,
@@ -1420,6 +1426,15 @@ impl Renderer {
         } else {
             None
         };
+        let linear = if seqs.iter().any(|(_, s, _)| s.subframes.is_some()) {
+            let a = transition_source(dialect, "to-linear", &[], &cues, movie);
+            let a = add(self, "sub-frame accumulate".into(), a);
+            let b = transition_source(dialect, "from-linear", &[], &cues, movie);
+            let b = add(self, "sub-frame resolve".into(), b);
+            a.zip(b)
+        } else {
+            None
+        };
         errors.extend(tex_errors);
         warnings.dedup();
         self.warnings = warnings;
@@ -1547,6 +1562,11 @@ impl Renderer {
         if let Some(c) = copy {
             self.compile_now(c);
         }
+        self.linear = linear;
+        if let Some((a, b)) = linear {
+            self.compile_now(a);
+            self.compile_now(b);
+        }
         self.generation += 1;
         for s in &mut self.seqs {
             s.freeze_key = None;
@@ -1619,6 +1639,7 @@ impl Renderer {
             .chain(self.copy)
             .chain(self.over)
             .chain(self.over_matte)
+            .chain(self.linear.into_iter().flat_map(|(a, b)| [a, b]))
         {
             if let Some(Entry {
                 state: State::Failed(m),

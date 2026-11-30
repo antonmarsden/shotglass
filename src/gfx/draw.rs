@@ -32,8 +32,8 @@ impl Renderer {
     }
 
     /// Motion blur (#170): film frame n (the one on screen at `info.t`) as the mean of
-    /// the whole frame drawn at `info.t` + each of `Movie::blur_offsets(n)`, summed with weight
-    /// 1/samples in an RGBA32F target, then resolved into the output. Every sample
+    /// the whole frame drawn at `info.t` + each of `Movie::blur_offsets(n)`, decoded to linear
+    /// light and summed with weight 1/samples in an RGBA32F target (#179), then resolved into the output. Every sample
     /// renders frame n: iFrame, buffer state and footage frames are frame n's (comps:
     /// the comp frame at the frame's own time); iTime, the timeline, layers, comps and
     /// transitions follow the sample's time.
@@ -83,7 +83,7 @@ impl Renderer {
                     crate::movie::BufferFormat::Rgba32f,
                 ));
             }
-            let Some(copy) = self.copy else {
+            let Some((to_linear, _)) = self.linear else {
                 done = None;
                 break;
             };
@@ -101,7 +101,7 @@ impl Renderer {
                 self.gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE);
             }
             self.composite_into(
-                copy,
+                to_linear,
                 Which::Out,
                 Which::Out,
                 0.0,
@@ -117,9 +117,18 @@ impl Renderer {
         }
         self.blur_offset = 0.0;
         done?;
-        let copy = self.copy?;
-        // The resolve: the mean into the RGBA8 output (flipped for readback if asked).
-        self.composite_into(copy, Which::Accum, Which::Accum, 0.0, (w, h), None, None);
+        let (_, from_linear) = self.linear?;
+        // The resolve: the linear mean, sRGB-encoded into the RGBA8 output (flipped for
+        // readback if asked).
+        self.composite_into(
+            from_linear,
+            Which::Accum,
+            Which::Accum,
+            0.0,
+            (w, h),
+            None,
+            None,
+        );
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             self.gl.use_program(None);

@@ -1176,21 +1176,23 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
             .collect();
         let blurred = grab(&mut r, true, frame, None)?;
         let sharp = grab(&mut r, false, frame, None)?;
-        let mut sum = vec![0u32; blurred.data().len() * 4];
+        // The mean in linear light (#179), encoded back to sRGB; alpha stays opaque.
+        let mut sum = vec![0f64; blurred.data().len() * 3];
         for &t in &times {
             let f = grab(&mut r, false, FrameInfo { t, ..frame }, Some(m.at(t)))?;
-            for (s, p) in sum.chunks_mut(4).zip(f.data()) {
-                for c in 0..4 {
-                    s[c] += p[c] as u32;
+            for (s, p) in sum.chunks_mut(3).zip(f.data()) {
+                for c in 0..3 {
+                    s[c] += srgb_to_linear(p[c]);
                 }
             }
         }
-        let k = times.len() as f32;
+        let k = times.len() as f64;
         let mut mean = blurred.clone();
-        for (p, s) in mean.data_mut().iter_mut().zip(sum.chunks(4)) {
-            for c in 0..4 {
-                p[c] = (s[c] as f32 / k).round() as u8;
+        for (p, s) in mean.data_mut().iter_mut().zip(sum.chunks(3)) {
+            for c in 0..3 {
+                p[c] = linear_to_srgb(s[c] / k);
             }
+            p[3] = 255;
         }
         expect_same(
             &format!("frame {n}: blurred vs the mean of its samples"),
@@ -1324,7 +1326,59 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
     if diff(&full, &sharp, 8).1 < 0.01 {
         bail!("without the shot override, frame 10 should blur");
     }
+    // Linear light (#179): a pixel half black, half white over the sub-frames resolves
+    // to about 188/255, not the sRGB-value average 128.
+    let bw = dir.join("bw");
+    write(
+        &bw,
+        &[(
+            "bw.glsl",
+            &scene("fragColor = vec4(vec3(float(iSubframe % 2)), 1.0);"),
+        )],
+    )?;
+    let bm = movie(
+        &bw,
+        "fps = 30
+subframes = 4
+shutter = 0
+[[shot]]
+id=\"a\"
+scene=\"bw.glsl\"
+duration=1
+",
+    )?;
+    let mut wr = renderer(gl, &bm)?;
+    wr.set_readback(true);
+    wr.set_motion_blur(true);
+    wr.render(&bm, W, H, &FrameInfo::frame(&bm, 3), true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let f = wr.read_output().ok_or_else(|| anyhow!("no output"))?;
+    let p = f[(W as usize / 2, H as usize / 2)];
+    if p[..3].iter().any(|&c| c.abs_diff(188) > 1) || p[3] != 255 {
+        bail!("black/white sub-frames resolved to {p:?}, want about (188, 188, 188, 255)");
+    }
     Ok(String::new())
+}
+
+/// sRGB-encoded 8-bit value → linear light (IEC 61966-2-1), as the accumulate pass.
+fn srgb_to_linear(v: u8) -> f64 {
+    let c = v as f64 / 255.0;
+    if c < 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light → sRGB-encoded 8-bit value, as the resolve pass.
+fn linear_to_srgb(l: f64) -> u8 {
+    let l = l.clamp(0.0, 1.0);
+    let c = if l < 0.0031308 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    (c * 255.0).round() as u8
 }
 
 /// Sub-frame uniforms (#174): 4 samples; the scene writes iSubframe, iSubframeCount
@@ -1405,6 +1459,7 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
     };
     let n = 9;
     let samples = 4;
+    // Sub-frames average in linear light (#179).
     let mut mean = [[0f32; 3]; 2];
     for k in 0..samples {
         for (a, b) in mean
@@ -1412,9 +1467,10 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
             .flatten()
             .zip(written(k, samples).iter().flatten())
         {
-            *a += b / samples as f32;
+            *a += (srgb_to_linear(*b as u8) / samples as f64) as f32;
         }
     }
+    let mean = mean.map(|v| v.map(|l| linear_to_srgb(l as f64) as f32));
     let blurred = grab(true, n)?;
     check(
         "blurred frame vs the mean of its sub-frames",

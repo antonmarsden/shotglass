@@ -139,6 +139,8 @@ pub fn transition_source(
     let b = match kind {
         "copy" => b.builtin("copy", COPY)?,
         "over" => b.builtin("over", OVER)?,
+        "to-linear" => b.builtin("to-linear", TO_LINEAR)?,
+        "from-linear" => b.builtin("from-linear", FROM_LINEAR)?,
         _ => b.pass(root, "transition", kind, |_| {
             anyhow::anyhow!(
                 "unknown transition \"{kind}\"; use a library's (\"transitions/iris\") or \
