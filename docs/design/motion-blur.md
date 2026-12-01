@@ -80,9 +80,9 @@ instead (input from the owner's planning session):
 - It matches a film camera: the streak ends at the object's current position.
 
 The cost: moving objects appear about half a shutter later than a centred shutter
-would show them. No sample is at the sharp frame's own time any more: the
-latest is half a slice before it, so a blurred frame is the trail leading up to the
-sharp frame rather than "the sharp frame plus its trail". A `still` at a time between frames keeps that
+would show them. No sample is at the sharp frame's own time: the latest is half a
+slice before it, so a blurred frame is the trail leading up to the sharp frame rather
+than "the sharp frame plus its trail". A `still` at a time between frames keeps that
 time as the shutter's end (as an unblurred still keeps it for iTime); the clamp
 distances are still frame n's.
 

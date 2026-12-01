@@ -3252,12 +3252,7 @@ fn blur_offsets_are_relative_and_clamped() {
     // Midpoints: the mean sample time is the middle of the shutter, for any count.
     for n in [2, 3, 4, 7, 64] {
         let m = fixture(
-            &format!(
-                "fps = 10
-subframes = {n}
-shutter = 180
-{M}"
-            ),
+            &format!("fps = 10\nsubframes = {n}\nshutter = 180\n{M}"),
             Path::new("."),
         )
         .unwrap();
