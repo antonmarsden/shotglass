@@ -365,7 +365,11 @@ impl Control {
             started: Instant::now(),
             addr,
         };
-        c.send(&hello());
+        // TCP greets each client as it connects; a greeting queued here could reach the
+        // first client too (if it connects before the writer thread handles it): two hellos.
+        if c.addr.is_none() {
+            c.send(&hello());
+        }
         Ok(c)
     }
 
@@ -693,6 +697,35 @@ mod tests {
             !c.finished(),
             "a TCP channel doesn't end when a client leaves"
         );
+    }
+
+    /// A client that connects at once gets exactly one hello (the startup greeting is
+    /// stdio's; a queued one used to reach a fast first client as a second hello).
+    #[test]
+    fn tcp_greets_a_fast_first_client_once() {
+        for _ in 0..200 {
+            let c = Control::start(
+                Some(Transport::Tcp("127.0.0.1:0".into())),
+                None,
+                None,
+                || {},
+            )
+            .unwrap();
+            let s = std::net::TcpStream::connect(c.addr.unwrap()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            assert_eq!(read_json(&mut r)["event"], json!("hello"));
+            // On the reader's own handle: a cloned socket keeps its own timeout on Windows.
+            r.get_ref()
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let mut line = String::new();
+            let extra = r.read_line(&mut line);
+            assert!(
+                extra.is_err() || line.is_empty(),
+                "a second line after hello: {line:?}"
+            );
+        }
     }
 
     #[test]
