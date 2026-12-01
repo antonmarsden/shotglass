@@ -520,7 +520,19 @@ impl Renderer {
                             scale: info.scale,
                             ..FrameInfo::at(m, m.shots[to].start)
                         };
+                        // Sample state too (#202): the transition start's seed and its first
+                        // sub-frame, not the frame being drawn's, so a frozen picture doesn't
+                        // depend on which frame filled the cache.
+                        let saved = (self.subframe, self.subframe_seed);
+                        if saved.0.1 > 1 {
+                            self.subframe = (0, saved.0.1);
+                            self.subframe_seed = crate::sampling::frame_seed(
+                                &m.title,
+                                film_frame(m, m.shots[to].start) as i64,
+                            );
+                        }
                         self.draw_scene(k0, &item, freeze_local, Which::Freeze, sw, sh, &finfo, m);
+                        (self.subframe, self.subframe_seed) = saved;
                         // A frame that reads a comp isn't kept: the comp may move.
                         self.seqs[s].freeze_key = p.chans[0].is_empty().then_some(key);
                     }
