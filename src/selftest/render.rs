@@ -1239,7 +1239,10 @@ pub(super) fn invariant_layers(gl: &Gl, dir: &Path) -> Result<String> {
             let (on, d_on) = grab(&mut r, n, scale)?;
             r.set_blur_cache(false);
             let (off, d_off) = grab(&mut r, n, scale)?;
-            expect_same(
+            // Exact, except on the Apple Software Renderer (1/255 on a few pixels at
+            // scale 1, as for buffer folds reached by different paths): noted there.
+            expect_fold(
+                gl,
                 &format!("{mode} frame {n} at scale {scale}: cache on vs off"),
                 &on,
                 &off,
