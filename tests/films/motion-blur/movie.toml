@@ -1,7 +1,8 @@
 # Golden-image film for motion blur (tests/golden.rs, #170): every frame is the mean
-# of the whole frame at 12 times over a 270° trailing shutter. A fast spinning bar
-# (the scene), a dissolve into fast-moving dots, a hard cut to a sharp first frame and a 45° shutter,
-# and a ball layer flying across the whole film. Shaders are film-local, so the
+# of the whole frame at 12 times over a 270° shutter centred on the frame (the default,
+# #186). A fast spinning bar (the scene), a dissolve into fast-moving dots, a hard cut
+# (its first frame resampled after the cut) to a trailing 180° shutter weighted like a
+# comet (#186), and a ball layer flying across the whole film. Shaders are film-local, so the
 # golden only moves when the engine does.
 title = "motion-blur"
 fps = 24
@@ -23,7 +24,9 @@ transition = { type = "fx/mix.glsl", duration = 0.5 }
 id = "cut"
 scene = "scenes/spin.glsl"
 duration = 1.0
-shutter = 45    # a crisp, narrow shutter for this shot only
+shutter = 180                 # this shot only: trailing, the streak fading out
+shutter_offset = "trailing"   # behind the bar (weights from open to close)
+shutter_curve = [0.1, 0.4, 1]
 
 [[layer]]
 id = "ball"

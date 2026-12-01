@@ -47,51 +47,67 @@ jitter gets exactly the unblurred frame. Comp shots can't set it.
 Per-layer blur (a title or HUD that stays sharp over a blurred scene) would need its own
 accumulation per layer; it's left for later.
 
-Film level: `shutter` in [0, 360] (0 since #174: sub-frames for the lens only), `subframes` 1..=64 (default 1), shutter default 0; one sub-frame everywhere
+Film level: `shutter` in [0, 360] (0 since #174: sub-frames for the lens only), `subframes` 1..=64 (default 1), shutter default 0, `shutter_offset` in [-1, 1] or `"trailing"`/`"centre"`/`"center"`/`"leading"` (default 0, #186), `shutter_curve` (`"box"` default, `"triangle"`, 2–64 weights); one sub-frame everywhere
 resolves to no blur, so such a film takes exactly the old path. Comp files can't set
 it: comps are sampled with the film. Engine contract 0.1.13.
 
-### Sample times: a trailing shutter
+### Sample times: a centred shutter (#186)
 
-`Movie::blur_offsets(n)`, a pure function of (film, n), gives the offsets from the
-time rendered; `blur_times(n)` adds them to `frame_time(n)`:
+`Movie::blur_samples(n)`, a pure function of (film, n), is the one source of sample
+times and weights: offsets from the time rendered and weights summing to 1;
+`blur_offsets(n)` is its offsets, `blur_times(n)` adds them to `frame_time(n)`. With
+`o = shutter_offset` (-1..=1, default 0; Houdini's convention, Blender's three named
+positions as words) and `S = shutter/360 · frame`, the window is
+`[frame_time(n) + (o − 1)/2·S, frame_time(n) + (o + 1)/2·S]`, clipped (below), cut into N
+equal slices with a sample in the middle of each:
 
-    t_k = frame_time(n) − (1 − (k + ½)/N) · shutter/360 · frame,   k = 0..N−1
+    t_k = a + (k + ½)/N · (z − a),   k = 0..N−1,   [a, z] = the clipped window
 
-so the interval is `[frame_time(n) − shutter/360 · frame, frame_time(n)]`, cut into N
-equal slices with a sample in the middle of each. At first the samples sat at each
-slice's end (the last at the frame's own time), which put the mean sample time half a
-slice (shutter/2N) after the interval's middle: the blur trailed the motion by that
-much more than the shutter does. Midpoints make the samples an unbiased box filter
-over the interval at any N; at low N the streak is still N discrete copies (a
-per-frame jitter would trade them for flicker, and the times must stay a function of
-(film, n)).
+and sample k's weight is `shutter_curve` at its place in the whole window,
+`u = (t_k − window start)/S`, normalised over the N samples (equal if they are all 0).
+Midpoints make the samples an unbiased (box, or curve-weighted) filter over the window
+at any N; at low N the streak is still N discrete copies, which a soft curve
+(`"triangle"`, a key list) hides. Over a transition `shutter_offset` is interpolated
+like the angle and the two curves' weights are mixed with progress.
 
-The brief suggested a shutter **centred** on `frame_time(n)`. Trailing is chosen
-instead (input from the owner's planning session):
+**Why centred by default.** The first version (#170) was trailing, like a film camera,
+mainly so that no sample would sit after frame n, where feedback buffers haven't
+stepped. Centred is the common renderer default (Cycles, V-Ray; "center on frame" in
+Maya/Arnold), and the player shows sharp frames at `frame_time(n)`: with a centred
+shutter a blurred export's streak sits around where the preview shows the object,
+instead of lagging by half a shutter. The buffer concern is met without stepping
+ahead: every sample, including those after the frame's time, plans frame n (iFrame,
+footage, buffer state, comp frames), so buffers still step once per frame and the
+fold's causality is untouched; what moves because of buffer state stays sharp, as it
+did with a trailing shutter. Trailing (`-1`) and leading (`1`) remain options.
 
-- Feedback buffer state exists only up to frame n. A centred shutter reaches into
-  (n, n+1], where the fold hasn't stepped; stepping ahead would break the fold's
-  causality (sliced catch-up, checkpoints, the cursor only ever moving to n). Any later
-  interpolation of buffer state between n−1 and n (below) needs states on both sides
-  of each sample, which only a trailing shutter has.
-- Mixing a centred scene with trailing buffers would put blurred scene and buffer
-  elements out of step.
-- It matches a film camera: the streak ends at the object's current position.
+Looking ahead needed care in three places (#186), each pinned by the selftest
+"motion blur: look-ahead sub-frames plan frame n":
 
-The cost: moving objects appear about half a shutter later than a centred shutter
-would show them. No sample is at the sharp frame's own time: the latest is half a
-slice before it, so a blurred frame is the trail leading up to the sharp frame rather
-than "the sharp frame plus its trail". A `still` at a time between frames keeps that
-time as the shutter's end (as an unblurred still keeps it for iTime); the clamp
-distances are still frame n's.
+- An item that starts between the frame's time and a later sample (a layer from
+  0.34 s on frame 10 at 0.333 s) is at its start at the frame's time, not at a
+  negative local time: a loop comp there would otherwise wrap to its last frame.
+- A comp's frame time is the user's local time at the frame's time mapped through its
+  `time_scale` (the old `tc − offset` was only right at speed 1); nested comps get the
+  offset in their own clock, and comp instances are memoised by both times.
+- Buffers step during whichever sample first reaches `advance_to`; the step runs with
+  the offset at 0, so a comp it reads is at the frame's comp frame. With a leading
+  shutter a step at the sample's offset read the comp a frame early, and the buffer
+  state then depended on blur, breaking the canonical fold.
 
-Edges: the interval never reaches back over a hard cut into the shot on screen (a
-shot with no `transition_in`), or before 0: those samples are clamped to the shot's
-start, so the first frame after a cut is sharp, never a mix of two shots that are
-never on screen together. Over a transition the motion is continuous, so it isn't
-clamped. Loop films wrap the time as usual (in f64): frame 0 reaches back over the
-seam into the end of the period, since a loop is designed to be seamless.
+A `still` at a time between frames places the window around that time (as an
+unblurred still keeps it for iTime) and clips it to the shot on screen there
+(`blur_samples_at`), so a look-ahead window never crosses the next cut; the settings
+(count, angle, offset, curve) are frame n's.
+
+Edges: the window never crosses a hard cut on either side of the shot on screen (its
+start without `transition_in`, the next shot's start without one), the film's start or
+(not looping) its end. It is **resampled**, not clamped: the same N samples spread over
+the part inside the shot, so samples don't pile up on the cut (which weighted the
+cut's instant N/k times) and the first frame after a cut blurs forward from it, never
+mixing two shots that are never on screen together. Over a transition the motion is
+continuous, so it isn't clipped. Loop films wrap the time as usual (in f64): frame 0's
+window crosses the seam, since a loop is designed to be seamless.
 
 ### Footage: hold frame n's source frame
 
@@ -234,11 +250,15 @@ layers inside comps.
   with `shutter = 0`; neutral without blur; a buffer sees one sample. Golden
   `tests/films/dof`: a thin lens with a moving camera, blurred and with a closed shutter.
 - Unit tests: parsing, validation, `subframes = 1` → the old path, per-shot counts, `blur_times` (trailing,
-  hard cuts, transitions, loop seam).
+  hard cuts, transitions, loop seam); `blur_samples` (#186): offsets (centred default,
+  trailing, leading, per shot and over a transition), curves (box, triangle, keys,
+  normalised, per shot, mixed over a transition) and windows resampled at cuts (before
+  and after a cut between frames, the film's start and end, weights kept).
 - Selftest "motion blur averages the whole frame over the shutter": a blurred frame
-  equals the mean of the frames rendered at `blur_times(n)` with frame n's iFrame
-  (within 1/255), and differs from the sharp frame; the first frame after a cut is
-  sharp; blur off renders a blur film exactly as without the field; a counter buffer
+  equals the weighted mean of the frames rendered at `blur_samples(n)` with frame n's
+  iFrame (within 1/255), and differs from the sharp frame, for the default centred box
+  shutter and a leading weighted one (#186); the first frame after a cut has no sample
+  before it; blur off renders a blur film exactly as without the field; a counter buffer
   reads frame n's state in every sample; a still between frames is the mean over a
   shutter ending at its own time; in a loop film whose frame 0 reaches back over the
   seam, a comp's buffer state is frame 0's in every sample; a shot with `shutter = 0`

@@ -649,8 +649,10 @@ pub struct Renderer {
     blur_cache: bool,
     /// Tests only (#185 mutation check): count every eligible layer as invariant.
     blur_force_invariant: bool,
-    /// The sub-sample's time minus the frame's (#170): comps derive their comp frame
-    /// (footage, buffers) from the frame's time, as the film does.
+    /// The sub-sample's time minus the frame's (#170), in the clock of the sequence
+    /// being planned (the film's, then a comp's while its sequence is planned, #186):
+    /// items derive their frame's time from it (never before their own start), and
+    /// comps their comp frame (footage, buffers) from that. 0 while buffers step.
     blur_offset: f32,
     /// The sub-frame being drawn (#174): (`iSubframe`, `iSubframeCount`); (0, 1) outside
     /// motion blur and while buffers step.
@@ -2275,6 +2277,9 @@ fn seq_targets(s: SeqTargets) -> Vec<Target> {
 struct InstKey {
     comp: usize,
     t: u32,
+    /// The comp time at the frame's own time (#186): two users at the same sample time
+    /// can be at different comp frames.
+    tf: u32,
     full: (i32, i32),
     scale: u32,
     dest: (i32, i32),

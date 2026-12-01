@@ -282,9 +282,11 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   moves the playhead eviction keeps near.
 - **Motion blur (#170) is headless only and never touches the fold.** With `set_motion_blur(true)`
   (`load_renderer`: still, strip, export) a film with `subframes` > 1 (film or shot) has frame n as the mean of
-  `render_at_inner` at `info.t` + each of `Movie::blur_offsets(n)` (trailing shutter ending at the
-  time asked for, clamped at hard cuts; `blur_times` = film-frame times), decoded to linear light and summed in an RGBA32F `accum` target, then encoded back to sRGB into `out` (#179: `glsl/to_linear.glsl`/`from_linear.glsl`, programs `Renderer::linear`). Every sample
-  plans frame n (iFrame, footage, buffer state; comps via `blur_offset`); buffers step once per frame
+  `render_at_inner` at `info.t` + each of `Movie::blur_samples(n)` (#186: offsets and normalised
+  `shutter_curve` weights; centred by default, `shutter_offset`; resampled inside the shot at hard cuts;
+  `blur_times` = film-frame times; samples after the frame time still plan frame n), decoded to linear light and summed with their weights in an RGBA32F `accum` target, then encoded back to sRGB into `out` (#179: `glsl/to_linear.glsl`/`from_linear.glsl`, programs `Renderer::linear`). Every sample
+  plans frame n (iFrame, footage, buffer state; comps at the comp time of the frame's own time: the user's
+  local time minus `blur_offset`, never before its start, through its `time_scale`, #186); buffers step once per frame
   and read `@picture` sharp. A shot's `shutter` / `subframes` override the film's for the
   whole frame (`Movie::shutter_at`, interpolated over a transition; `subframes_at`, the larger over one; shutter 0 = all sub-frames at the frame's time, #174). The player never sets it. One sub-frame everywhere is None (`Movie::subframes`), and a one-sub-frame frame takes the old path.
   Invariant layers (#185): within a blurred frame, a film layer whose linked program reads no

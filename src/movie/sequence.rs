@@ -234,9 +234,14 @@ pub(super) fn build_sequence(
             tail,
             gain: s.sound_gain.unwrap_or(1.0),
         });
-        if sc.comp.is_some() && (s.subframes.is_some() || s.shutter.is_some()) {
+        if sc.comp.is_some()
+            && (s.subframes.is_some()
+                || s.shutter.is_some()
+                || s.shutter_offset.is_some()
+                || s.shutter_curve.is_some())
+        {
             bail!(
-                "{}: subframes and shutter are the film's; a comp's shots are sampled with \
+                "{}: subframes and shutter settings are the film's; a comp's shots are sampled with \
                  the shot or layer that shows the comp",
                 ctx()
             );
@@ -244,8 +249,20 @@ pub(super) fn build_sequence(
         let what = format!("{}: ", ctx());
         let shutter = s.shutter.map(|a| check_shutter(&what, a)).transpose()?;
         let subframes = s.subframes.map(|n| check_subframes(&what, n)).transpose()?;
+        let shutter_offset = s
+            .shutter_offset
+            .as_ref()
+            .map(|o| check_shutter_offset(&what, o))
+            .transpose()?;
+        let shutter_curve = s
+            .shutter_curve
+            .as_ref()
+            .map(|c| check_shutter_curve(&what, c))
+            .transpose()?;
         shots.push(Shot {
             shutter,
+            shutter_offset,
+            shutter_curve,
             subframes,
             channels,
             sound,
