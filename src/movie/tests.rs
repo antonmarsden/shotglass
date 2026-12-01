@@ -3629,8 +3629,10 @@ fn audio_files_parse_and_load() {
     assert!(err("x = \"../a.wav\"").contains("[audio] x"));
     assert!(err("x = { file = \"a.wav\", gain = 2 }").contains("unknown key \"gain\""));
     assert!(err("x = 3").contains("a path"));
-    let nine: String = (0..9).map(|i| format!("a{i} = \"a{i}.wav\"\n")).collect();
-    assert!(err(&nine).contains("at most 8"));
+    let many: String = (0..257).map(|i| format!("a{i} = \"a{i}.wav\"\n")).collect();
+    assert!(err(&many).contains("at most 256"));
+    let lots: String = (0..256).map(|i| format!("a{i} = \"a{i}.wav\"\n")).collect();
+    assert_eq!(film(&lots).unwrap().audio.len(), 256);
     assert!(err("x = \"a.wav\"\nx_frames = \"b.wav\"").contains("audio_x_frames"));
     film("x = \"a.wav\"\nx_n = \"b.wav\"\ny_frames = \"c.wav\"").unwrap();
     // Without [audio], nothing changes.

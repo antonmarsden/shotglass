@@ -341,6 +341,8 @@ pub(super) fn sound_audio_files(gl: &Gl, dir: &Path) -> Result<String> {
     let wav = |seed: u32| audiofile::wav_bytes(22050, 1, &audio_signal(seed));
     std::fs::create_dir_all(dir.join("audio"))?;
     std::fs::write(dir.join("audio/hit.wav"), wav(1))?;
+    // A second file, packed after the first: the mix reads it at a non-zero offset.
+    std::fs::write(dir.join("audio/tail.wav"), wav(7))?;
     write(
         dir,
         &[
@@ -355,13 +357,14 @@ pub(super) fn sound_audio_files(gl: &Gl, dir: &Path) -> Result<String> {
             ),
             (
                 "mix.glsl",
-                "vec2 mainMix(int samp, float time) {\n  return music(samp) + sfx(samp) + 0.5 * audio_hit(samp - 2 * audio_hit_frames());\n}\n",
+                "vec2 mainMix(int samp, float time) {\n  return music(samp) + sfx(samp) + 0.5 * audio_tail(samp - 2 * audio_tail_frames());\n}\n",
             ),
         ],
     )?;
     let toml = r#"
 [audio]
 hit = "audio/hit.wav"
+tail = "audio/tail.wav"
 
 [sound]
 music = "music.glsl"
@@ -384,6 +387,15 @@ sound = "hit.glsl"
     let expect = |seed: u32| -> Vec<f32> {
         let pcm = audiofile::decode(&wav(seed)).unwrap();
         let a = audiofile::resample(&pcm.data, 22050, sr);
+        let tail = audiofile::decode(&wav(7)).unwrap();
+        let t = audiofile::resample(&tail.data, 22050, sr);
+        let at_t = |k: i64, c: usize| -> f32 {
+            if k < 0 || k as usize >= t.len() / 2 {
+                0.0
+            } else {
+                t[k as usize * 2 + c]
+            }
+        };
         let n = m.sound_samples(sr);
         let at = |k: i64, c: usize| -> f32 {
             if k < 0 || k as usize >= a.len() / 2 {
@@ -393,7 +405,6 @@ sound = "hit.glsl"
             }
         };
         let shot_b = (0.7 * sr as f64).round() as i64;
-        let frames = (a.len() / 2) as i64;
         (0..n as i64)
             .flat_map(|s| {
                 let mut v = [at(s - 4800, 0), at(s - 4800, 1) * 0.5];
@@ -403,8 +414,9 @@ sound = "hit.glsl"
                     v[0] += at(s - shot_b, 1) * 0.25 * g;
                     v[1] += at(s - shot_b, 0) * 0.75 * g;
                 }
-                v[0] += 0.5 * at(s - 2 * frames, 0);
-                v[1] += 0.5 * at(s - 2 * frames, 1);
+                let tf = (t.len() / 2) as i64;
+                v[0] += 0.5 * at_t(s - 2 * tf, 0);
+                v[1] += 0.5 * at_t(s - 2 * tf, 1);
                 v.map(|x| x.clamp(-1.0, 1.0))
             })
             .collect()
@@ -526,7 +538,10 @@ sound = "hit.glsl"
     // texture stays for the version that plays on.
     let textures = |g: &GlObjects| g.counts[0];
     let with = textures(&GlObjects::live());
-    let no_audio = toml.replace("[audio]\nhit = \"audio/hit.wav\"\n", "");
+    let no_audio = toml.replace(
+        "[audio]\nhit = \"audio/hit.wav\"\ntail = \"audio/tail.wav\"\n",
+        "",
+    );
     let m3 = movie(dir, &no_audio)?;
     if st.set_movie(&mut r, &m3, sr).is_ok() {
         bail!("a shader calling audio_hit compiled in a film without [audio] hit");

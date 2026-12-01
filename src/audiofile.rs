@@ -14,8 +14,10 @@ use std::sync::Arc;
 /// (about 11.6 minutes at 48 kHz, 256 MB of stereo f32), checked at load.
 pub const MAX_FRAMES: usize = 32 << 20;
 
-/// The most audio files a film may name (texture units 2..10 of a sound pass).
-pub const MAX_FILES: usize = 8;
+/// The most audio files a film may name. They share one texture, so the real limit
+/// is `MAX_FRAMES`; this keeps the uniforms (two ints per file a pass reads) well
+/// inside GL's guaranteed minimum.
+pub const MAX_FILES: usize = 256;
 
 /// The decoders linked into this build for `[audio]`, with their licences
 /// (`shotglass licenses` lists them for films that have audio files). All

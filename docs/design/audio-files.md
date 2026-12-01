@@ -28,8 +28,10 @@ voice = "audio/line-01.flac"       # or { file = "audio/line-01.flac" }
   `rate` overrides) can be added without breaking films.
 - Nothing goes in `shotglass.toml`: the engine contract version is the only project-level
   part. Films with `[audio]` need `shotglass = "0.1.13"` (`contract_warning`).
-- Up to 8 files per film (`audiofile::MAX_FILES`), because each takes a texture unit in a
-  sound pass (units 2..9; 0 and 1 are the mix's bus inputs).
+- Up to 256 files per film (`audiofile::MAX_FILES`). They are packed into one texture (one
+  unit in a sound pass, unit 2; 0 and 1 are the mix's bus inputs), so the real limit is the
+  total length (below); 256 keeps the two `int` uniforms per file a pass reads well inside
+  GL's guaranteed minimum. A sound-effects library can name many short files.
 
 ## Codecs (patent-free / royalty-free only)
 
@@ -74,9 +76,11 @@ The decoders are listed by `shotglass licenses` for films with `[audio]`
   doesn't decode the film's audio again.
 - `Soundtrack::set_movie` resamples each file to the soundtrack rate, cached by
   (file hash, rate) for as long as the film uses it, and hands the result to
-  `Renderer::set_audio_files`, which uploads each new one **once** as an RG32F texture
-  (`TRACK_WIDTH` samples per row, like the mix inputs) and frees the ones no longer named. This
-  happens on load or edit, never on the playback path: no per-frame uploads, no GPU→CPU sync.
+  `Renderer::set_audio_files`, which packs them one after another into **one** RG32F texture
+  (`TRACK_WIDTH` samples per row, like the mix inputs), with each file's start and length.
+  It uploads again only when the set of files or their contents change (editing one file
+  uploads the pack again: fine while the total is minutes). This happens on load or edit,
+  never on the playback path: no per-frame uploads, no GPU→CPU sync.
 - The GLSL header for a file carries its hash in a comment, so a changed file means new
   sound programs, so new track keys, so no stale chunk is ever reused. Files that don't
   change keep their chunks.
@@ -107,7 +111,8 @@ determinism.
 For each file, every sound pass of the film (music, shot sounds, mix) gets:
 
 ```glsl
-uniform sampler2D sg_audio_<name>;
+uniform sampler2D sg_audio;        // once: every file, packed
+uniform int sg_audiooff_<name>;    // where the file starts in it
 uniform int sg_audiolen_<name>;
 int audio_<name>_frames();         // length at the soundtrack rate
 vec2 audio_<name>(int samp);       // texelFetch; silence outside 0 .. frames - 1
@@ -137,12 +142,12 @@ longer than the period is fine; only the part the shaders read is heard.
   files' own rates, and again at the soundtrack rate after resampling (an 8 kHz file is six
   times larger at 48 kHz).
 - A file's texture must fit `MAX_TEXTURE_SIZE` rows of 4096 samples (16384 rows on desktop
-  GPUs: 67 M samples); checked before anything is uploaded, so a refused edit keeps the
-  old textures.
+  GPUs: 67 M samples); checked for the packed total before anything is uploaded, so a
+  refused edit keeps the old texture.
 - Chunk caching and eviction are unchanged: chunks of tracks that read a file are cached
   like any other track's.
 - Long material (a feature-length score) would want streaming decode into a ring of
-  textures instead of whole-file textures. That is a later slice, and the contract
+  textures instead of one texture holding every file. That is a later slice, and the contract
   (`audio_<name>(samp)`) doesn't change.
 
 ## Live reload and broken files

@@ -15,7 +15,7 @@ hit = { file = "audio/hit.wav" }
 ```
 
 Names are GLSL identifiers. Paths are relative to the film folder (library files come later).
-A film may name up to 8 files, about 11 minutes of sound in all (32 Mi sample frames). It needs
+A film may name up to 256 files, about 11 minutes of sound in all (32 Mi sample frames). It needs
 `shotglass = "0.1.13"` in `shotglass.toml`.
 
 Formats, all patent-free and royalty-free:

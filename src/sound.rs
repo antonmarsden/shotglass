@@ -110,21 +110,30 @@ out vec4 shotglass_out;
 /// (silence outside 0 .. `audio_<name>_frames()`). The comment carries the file's
 /// hash, so an edited file gets new programs and so new cache keys.
 pub fn audio_header(m: &Movie) -> String {
-    let mut s = String::new();
+    if m.audio.is_empty() {
+        return String::new();
+    }
+    // All files are packed into one texture; each has its start and length.
+    let mut s = format!(
+        "uniform sampler2D sg_audio;
+vec2 sg_audio_fetch(int start, int frames, int samp) {{
+  if (samp < 0 || samp >= frames) return vec2(0.0);
+  int i = start + samp;
+  return texelFetch(sg_audio, ivec2(i % {w}, i / {w}), 0).rg;
+}}
+",
+        w = TRACK_WIDTH
+    );
     for a in &m.audio {
         let n = &a.name;
         let hash = a.pcm.as_ref().map_or("", |p| p.hash.as_str());
         s += &format!(
             "// [audio] {n} = {hash}
-uniform sampler2D sg_audio_{n};
+uniform int sg_audiooff_{n};
 uniform int sg_audiolen_{n};
 int audio_{n}_frames() {{ return sg_audiolen_{n}; }}
-vec2 audio_{n}(int samp) {{
-  if (samp < 0 || samp >= sg_audiolen_{n}) return vec2(0.0);
-  return texelFetch(sg_audio_{n}, ivec2(samp % {w}, samp / {w}), 0).rg;
-}}
-",
-            w = TRACK_WIDTH
+vec2 audio_{n}(int samp) {{ return sg_audio_fetch(sg_audiooff_{n}, sg_audiolen_{n}, samp); }}
+"
         );
     }
     s
@@ -1067,9 +1076,10 @@ mod tests {
         let m = Movie::load(d).unwrap();
         let h = audio_header(&m);
         for u in [
-            "uniform sampler2D sg_audio_a;",
+            "uniform sampler2D sg_audio;",
+            "uniform int sg_audiooff_a;",
             "uniform int sg_audiolen_a;",
-            "uniform sampler2D sg_audio_a_n;",
+            "uniform int sg_audiooff_a_n;",
             "uniform int sg_audiolen_a_n;",
         ] {
             assert_eq!(h.matches(u).count(), 1, "{u} in\n{h}");
