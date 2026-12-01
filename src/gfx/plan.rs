@@ -51,7 +51,10 @@ impl Renderer {
         for &(i, n, local) in &needed {
             let k = self.usable(base + i, blocking, n)?;
             let shot = &m.shots[i];
-            let itime = shot.scene_time(local);
+            let itime = (
+                shot.scene_time(local),
+                shot.scene_time(self.frame_local(local)),
+            );
             let inst = match shot.comp {
                 // Resolved at full size, as a film's picture is into the output: a comp
                 // shot is then exactly the comp rendered as a film.
@@ -95,7 +98,10 @@ impl Renderer {
         for &(j, local) in &active {
             let k = self.usable(base + m.shots.len() + j, blocking, n)?;
             let layer = &m.layers[j];
-            let itime = layer.scene_time(local);
+            let itime = (
+                layer.scene_time(local),
+                layer.scene_time(self.frame_local(local)),
+            );
             let (w, h) = full;
             let lsize = match layer.scale {
                 None => scaled,
@@ -167,7 +173,7 @@ impl Renderer {
         &mut self,
         film: &Movie,
         channels: &[Option<crate::movie::Channel>; N_CHANNELS],
-        itime: f32,
+        itime: (f32, f32),
         full: (i32, i32),
         scale: f32,
         blocking: bool,
@@ -189,7 +195,7 @@ impl Renderer {
             let i = self.plan_inst(
                 film,
                 *index,
-                itime + time_offset,
+                (itime.0 + time_offset, itime.1 + time_offset),
                 full,
                 scale,
                 dest,
@@ -201,14 +207,27 @@ impl Renderer {
         Some(v)
     }
 
-    /// Plan comp `c` shown at comp time `tc`, drawn at `full` × `scale` (a sized comp:
-    /// its size at scale 1) into a `dest`-sized target; its index in `insts`.
+    /// An item's local time at the frame's own time (#186), for its local time `local`
+    /// at the sample being drawn: never before the item starts (a layer that starts
+    /// within a look-ahead shutter is at its start, not at a negative time, which a
+    /// loop comp would wrap to its last frame).
+    fn frame_local(&self, local: f32) -> f32 {
+        if self.blur_offset == 0.0 {
+            local
+        } else {
+            (local - self.blur_offset).max(0.0)
+        }
+    }
+
+    /// Plan comp `c` shown at comp time `tc.0` (`tc.1` at the frame's own time, #186),
+    /// drawn at `full` × `scale` (a sized comp: its size at scale 1) into a
+    /// `dest`-sized target; its index in `insts`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_inst(
         &mut self,
         film: &Movie,
         c: usize,
-        tc: f32,
+        (tc, tc_frame): (f32, f32),
         full: (i32, i32),
         scale: f32,
         dest: (i32, i32),
@@ -221,9 +240,17 @@ impl Renderer {
             None => (full, scale),
         };
         let t = comp.local(tc);
+        // Motion blur (#170): every sample shows the frame's comp frame, the comp time
+        // at the frame's own time (through the user's `time_scale`, #186).
+        let tf = if self.blur_offset != 0.0 {
+            comp.local(tc_frame)
+        } else {
+            t
+        };
         let key = InstKey {
             comp: c,
             t: t.to_bits(),
+            tf: tf.to_bits(),
             full,
             scale: scale.to_bits(),
             dest,
@@ -240,12 +267,6 @@ impl Renderer {
         // Comp time is f32 arithmetic (`time_offset + local × time_scale`): within 0.001
         // frame of a frame boundary it is that frame, so a comp shown at speed 1 steps
         // exactly one comp frame per film frame.
-        // Motion blur (#170): every sample shows the frame's comp frame.
-        let tf = if self.blur_offset != 0.0 {
-            comp.local(tc - self.blur_offset)
-        } else {
-            t
-        };
         let f = tf as f64 * m.fps_num as f64 / m.fps_den as f64;
         let frame = if (f - f.round()).abs() < 1e-3 {
             f.round() as i64
@@ -263,6 +284,9 @@ impl Renderer {
                 return None;
             }
         }
+        // The comp's own items see the sample-to-frame offset in comp time.
+        let shift = if comp.looping { tc - tc_frame } else { t - tf };
+        let outer = std::mem::replace(&mut self.blur_offset, shift);
         let plan = self.plan_seq(
             film,
             c + 1,
@@ -272,7 +296,9 @@ impl Renderer {
             scaled,
             blocking,
             insts,
-        )?;
+        );
+        self.blur_offset = outer;
+        let plan = plan?;
         insts.push((key, plan));
         Some(insts.len() - 1)
     }

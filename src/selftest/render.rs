@@ -1566,6 +1566,104 @@ shutter_curve = [0.2, 1, 0.4]
     Ok(String::new())
 }
 
+/// Look-ahead sub-frames (#186): samples after the frame's time still plan frame n.
+/// A loop comp on a layer that starts inside the shutter shows its first frame there
+/// (never wraps back to its last); a comp at `time_scale = 2` shows the frame's comp
+/// frame in every sample; a buffer reading a comp steps at the frame's own time, so
+/// its state is the same blurred or not.
+pub(super) fn motion_blur_look_ahead(gl: &Gl, dir: &Path) -> Result<String> {
+    write(
+        dir,
+        &[
+            (
+                "frame.glsl",
+                &scene(
+                    "fragColor = vec4(fract(float(iFrame) * 0.13), fract(float(iFrame) * 0.29), 0.5, 1.0);",
+                ),
+            ),
+            ("grey.glsl", &scene("fragColor = vec4(0.2, 0.2, 0.2, 1.0);")),
+            (
+                "show.glsl",
+                &scene("fragColor = vec4(texture(iChannel0, uv).rgb, 1.0);"),
+            ),
+            (
+                "c.toml",
+                "[[shot]]\nid=\"c\"\nscene=\"frame.glsl\"\nduration=1\n",
+            ),
+        ],
+    )?;
+    let head = "fps = 30\nsubframes = 4\nshutter = 360\n";
+    let shot = "[[shot]]\nid=\"s\"\nscene=\"grey.glsl\"\nduration=1\n";
+    // A fresh renderer per frame, so a buffer steps inside the render being checked.
+    let frame = |m: &Movie, blur: bool, n: u64| -> Result<Frame> {
+        let mut r = renderer(gl, m)?;
+        r.set_readback(true);
+        r.set_motion_blur(blur);
+        r.render(m, W, H, &FrameInfo::frame(m, n), true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+        r.read_output().ok_or_else(|| anyhow!("no output"))
+    };
+    // Frame 10 (0.333 s): the centred window is 0.317..0.35 s; the layer starts at
+    // 0.34 s, so only the last sample (0.346 s) shows it, at its comp's frame 0.
+    let late = |comp: &str| -> Result<Movie> {
+        movie(
+            dir,
+            &format!(
+                "{head}[comps]\nc = {comp}\n{shot}\
+                 [[layer]]\nid=\"l\"\ncomp=\"c\"\nfrom=0.34\n"
+            ),
+        )
+    };
+    let looping = late("{ file = \"c.toml\", loop = true }")?;
+    let held = late("\"c.toml\"")?;
+    let (a, b) = (frame(&looping, true, 10)?, frame(&held, true, 10)?);
+    expect_same(
+        "a loop comp starting inside the shutter vs a held one",
+        &a,
+        &b,
+        0,
+        0.0,
+    )?;
+    if diff(&a, &frame(&held, false, 10)?, 8).1 < 0.001 {
+        bail!("the late layer isn't in any sample of frame 10");
+    }
+    // A comp layer at time_scale = 2: every sample shows comp frame 20.
+    let fast = movie(
+        dir,
+        &format!(
+            "{head}[comps]\nc = \"c.toml\"\n{shot}\
+             [[layer]]\nid=\"l\"\ncomp=\"c\"\ntime_scale=2\n"
+        ),
+    )?;
+    expect_same(
+        "a comp at time_scale = 2: blurred vs sharp",
+        &frame(&fast, true, 10)?,
+        &frame(&fast, false, 10)?,
+        1,
+        0.0,
+    )?;
+    // A buffer copying a comp, shown by a layer: its state is the frame's. Leading,
+    // so every sample is after the frame's time (a step at a sample's offset would
+    // read the comp a frame early).
+    let buf = movie(
+        dir,
+        &format!(
+            "{head}shutter_offset = \"leading\"
+[comps]\nc = \"c.toml\"\n{shot}\
+             [[buffer]]\nid=\"b\"\nscene=\"show.glsl\"\nsize=[8, 8]\nchannels=[\"@c\"]\n\
+             [[layer]]\nid=\"l\"\nscene=\"show.glsl\"\nchannels=[\"@b\"]\n"
+        ),
+    )?;
+    expect_same(
+        "a buffer reading a comp: blurred vs sharp",
+        &frame(&buf, true, 10)?,
+        &frame(&buf, false, 10)?,
+        1,
+        0.0,
+    )?;
+    Ok(String::new())
+}
+
 /// `working = "linear-hdr"` (#184), against the old (display) path on the same scenes.
 ///
 /// 1. A comp's layer writes 8.0 on odd sub-frames and 0 on even ones; the comp is the

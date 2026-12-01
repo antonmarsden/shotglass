@@ -3541,6 +3541,21 @@ duration = 1
         &between("shutter_offset = 1").blur_offsets(17),
         &[0.0125, 0.0375],
     );
+    // A still between frames (0.74 s, frame 7) with a leading shutter: clipped at the
+    // cut from where it is rendered, never crossing into shot b.
+    let lead = between("shutter_offset = 1");
+    let o: Vec<f64> = lead.blur_samples_at(7, 0.74).iter().map(|s| s.0).collect();
+    near(&o, &[0.0025, 0.0075]);
+    // And in shot b just after the cut (0.76 s, still frame 7): a trailing shutter
+    // stays in shot b.
+    let trail = between("shutter_offset = -1");
+    let o: Vec<f64> = trail.blur_samples_at(7, 0.76).iter().map(|s| s.0).collect();
+    near(&o, &[-0.0075, -0.0025]);
+    // At the frame's own time it is `blur_samples`.
+    assert_eq!(
+        lead.blur_samples_at(7, lead.frame_time_precise(7)),
+        lead.blur_samples(7)
+    );
     // Weights follow the curve at each sample's place in the whole window: a falling
     // ramp cut in half keeps the first half's weights (u = 1/8, 3/8: 7/8, 5/8).
     let m = between(

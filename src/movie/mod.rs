@@ -2518,13 +2518,21 @@ impl Movie {
     /// normalised (equal if they are all 0). Without blur: `[(0, 1)]`.
     pub fn blur_samples(&self, n: u64) -> Vec<(f64, f64)> {
         let n = self.wrap_frame(n);
+        self.blur_samples_at(n, self.frame_time_precise(n))
+    }
+
+    /// `blur_samples(n)` for frame `n` rendered at `at` (a `still` between frames,
+    /// #186): the settings are frame n's, the window is placed around `at` and clipped
+    /// to the shot on screen there, so a look-ahead shutter never crosses the next cut.
+    pub fn blur_samples_at(&self, n: u64, at: f64) -> Vec<(f64, f64)> {
+        let n = self.wrap_frame(n);
         let Some(b) = &self.subframes else {
             return vec![(0.0, 1.0)];
         };
         let t = self.frame_time(n);
         let count = self.subframes_at(t, b);
         let equal = vec![(0.0, 1.0 / count as f64); count as usize];
-        let t0 = self.frame_time_precise(n);
+        let t0 = at;
         let dt = self.fps_den as f64 / self.fps_num as f64;
         let open = self.shutter_at(t, b) as f64 / 360.0 * dt;
         // A closed shutter keeps its sub-frames, all at the frame's time (#174): no
@@ -2535,7 +2543,11 @@ impl Movie {
         // -1 → the window ends at the frame's time, 0 → centred, 1 → starts at it.
         let o = self.shutter_param(t, b.offset, |s| s.shutter_offset) as f64;
         let start = (o - 1.0) / 2.0 * open;
-        let i = self.shots.iter().rposition(|s| t >= s.start).unwrap_or(0);
+        let i = self
+            .shots
+            .iter()
+            .rposition(|s| at as f32 >= s.start)
+            .unwrap_or(0);
         let looping = self.loop_frames.is_some();
         let lo = match self.shots.get(i) {
             Some(s) if s.transition_in.is_none() && (i > 0 || !looping) => {

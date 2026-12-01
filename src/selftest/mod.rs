@@ -59,6 +59,10 @@ const CHECKS: &[Check] = &[
         run: motion_blur,
     },
     Check {
+        name: "motion blur: look-ahead sub-frames plan frame n (#186)",
+        run: motion_blur_look_ahead,
+    },
+    Check {
         name: "motion blur: invariant layers draw once per frame (#185)",
         run: invariant_layers,
     },

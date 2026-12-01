@@ -66,7 +66,7 @@ impl Renderer {
         // The shutter is placed around the time asked for (`frame_time(n)` for a film
         // frame; a still between frames keeps its own time, as without blur). Samples
         // after it (#186: centred or leading) still render frame n.
-        let samples = movie.blur_samples(n);
+        let samples = movie.blur_samples_at(n, info.t as f64);
         let flip = self.flip_output;
         let mut done = Some(());
         // #185: the cache lives for this frame only (its decisions are per frame).

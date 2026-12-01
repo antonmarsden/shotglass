@@ -81,8 +81,24 @@ footage, buffer state, comp frames), so buffers still step once per frame and th
 fold's causality is untouched; what moves because of buffer state stays sharp, as it
 did with a trailing shutter. Trailing (`-1`) and leading (`1`) remain options.
 
+Looking ahead needed care in three places (#186), each pinned by the selftest
+"motion blur: look-ahead sub-frames plan frame n":
+
+- An item that starts between the frame's time and a later sample (a layer from
+  0.34 s on frame 10 at 0.333 s) is at its start at the frame's time, not at a
+  negative local time: a loop comp there would otherwise wrap to its last frame.
+- A comp's frame time is the user's local time at the frame's time mapped through its
+  `time_scale` (the old `tc − offset` was only right at speed 1); nested comps get the
+  offset in their own clock, and comp instances are memoised by both times.
+- Buffers step during whichever sample first reaches `advance_to`; the step runs with
+  the offset at 0, so a comp it reads is at the frame's comp frame. With a leading
+  shutter a step at the sample's offset read the comp a frame early, and the buffer
+  state then depended on blur, breaking the canonical fold.
+
 A `still` at a time between frames places the window around that time (as an
-unblurred still keeps it for iTime); the clip distances are still frame n's shot's.
+unblurred still keeps it for iTime) and clips it to the shot on screen there
+(`blur_samples_at`), so a look-ahead window never crosses the next cut; the settings
+(count, angle, offset, curve) are frame n's.
 
 Edges: the window never crosses a hard cut on either side of the shot on screen (its
 start without `transition_in`, the next shot's start without one), the film's start or

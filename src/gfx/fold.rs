@@ -794,9 +794,13 @@ impl Renderer {
         let v = virt(super::seq_movie(film, q), n);
         self.folds[q].playhead = v;
         // Buffers step once per frame, never per sub-frame (#174): they see one sample.
+        // They step at the frame's own time, so a comp a step reads (a channel, an
+        // `after` composite) is at the frame's comp frame, never a sub-frame's (#186).
         let sub = std::mem::replace(&mut self.subframe, (0, 1));
+        let off = std::mem::replace(&mut self.blur_offset, 0.0);
         let r = self.advance_buffers(film, q, v, out, blocking);
         self.subframe = sub;
+        self.blur_offset = off;
         r
     }
 
@@ -1379,7 +1383,7 @@ impl Renderer {
             match self.plan_chans(
                 film,
                 &buf.channels,
-                local,
+                (local, local),
                 buf.size.at(out),
                 1.0,
                 blocking,
