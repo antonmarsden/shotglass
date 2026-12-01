@@ -373,6 +373,22 @@ fn dof_film() {
     );
 }
 
+/// Linear HDR (#184): tests/films/hdr, an 8×-white disc and a 0.8 disc at the same
+/// speed under a 360° shutter in float working targets: the bright one streaks white,
+/// the dim one into grey.
+#[test]
+fn hdr_film() {
+    if skip() {
+        return;
+    }
+    golden_frames(
+        "hdr",
+        &root().join("tests").join("films").join("hdr"),
+        &["--count", COUNT],
+        &[],
+    );
+}
+
 /// Layers phase 2 (#72): tests/films/blends, a bloom from a bright pass read back with
 /// `@glow` and screen-blended, a multiply-blended texture with fades, and a
 /// picture-in-picture of the picture track (`@picture`).

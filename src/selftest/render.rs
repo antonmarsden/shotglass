@@ -1385,6 +1385,68 @@ duration=1
     Ok(String::new())
 }
 
+/// `working = "linear-hdr"` (#184): a comp's layer writes 8.0 on odd sub-frames and 0
+/// on even ones; the comp is the film's shot; the output transform scales by 1/8 and
+/// writes the value as is. The mean 4.0 must reach the output as 0.5 (128): any 8-bit
+/// target on the way clips 8 to 1 (16), and an sRGB decode/encode would move it.
+pub(super) fn linear_hdr(gl: &Gl, dir: &Path) -> Result<String> {
+    write(
+        dir,
+        &[
+            (
+                "black.glsl",
+                &scene("fragColor = vec4(0.0, 0.0, 0.0, 1.0);"),
+            ),
+            (
+                "hot.glsl",
+                &scene("fragColor = vec4(vec3(8.0 * float(iSubframe % 2)), 1.0);"),
+            ),
+            (
+                "out.glsl",
+                "vec4 transition(vec2 uv) { return vec4(getFromColor(uv).rgb * 0.125, 1.0); }
+",
+            ),
+            (
+                "comps/c.toml",
+                "[[shot]]
+id = \"black\"
+scene = \"black.glsl\"
+duration = 1
+                 [[layer]]
+id = \"hot\"
+scene = \"hot.glsl\"
+",
+            ),
+        ],
+    )?;
+    let m = movie(
+        dir,
+        "fps = 30
+subframes = 4
+shutter = 0
+working = \"linear-hdr\"
+output = \"out.glsl\"
+[comps]
+c = \"comps/c.toml\"
+[[shot]]
+id = \"a\"
+comp = \"c\"
+duration = 1
+",
+    )?;
+    let mut r = renderer(gl, &m)?;
+    r.set_readback(true);
+    r.set_motion_blur(true);
+    r.render(&m, W, H, &FrameInfo::frame(&m, 3), true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let f = r.read_output().ok_or_else(|| anyhow!("no output"))?;
+    let p = f[(W as usize / 2, H as usize / 2)];
+    if p[..3].iter().any(|&c| c.abs_diff(128) > 1) || p[3] != 255 {
+        bail!("8.0 on half the sub-frames, output × 1/8, came out {p:?}; want about 128");
+    }
+    Ok(String::new())
+}
+
 /// sRGB-encoded 8-bit value → linear light (IEC 61966-2-1), as the accumulate pass.
 fn srgb_to_linear(v: u8) -> f64 {
     let c = v as f64 / 255.0;

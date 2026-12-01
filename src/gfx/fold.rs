@@ -319,6 +319,7 @@ pub(super) fn new_target(gl: &glow::Context, (w, h): (i32, i32), format: BufferF
             tex,
             alloc: (w, h),
             used: (w, h),
+            float: format != BufferFormat::Rgba8,
         }
     }
 }
@@ -1396,7 +1397,7 @@ impl Renderer {
             self.inst.resize_with(insts.len(), || None);
         }
         for (i, (k, p)) in insts.iter().enumerate() {
-            super::ensure_target(&self.gl, &mut self.inst[i], k.dest.0, k.dest.1);
+            super::ensure_target(&self.gl, &mut self.inst[i], k.dest.0, k.dest.1, self.hdr);
             self.draw_seq(film, p, copy, Some(Which::Inst(i)), k.dest);
         }
         let mut pic_tex: Vec<((i32, i32), glow::Texture)> = vec![];
@@ -1409,7 +1410,13 @@ impl Renderer {
                 }
             };
             std::mem::swap(&mut self.seqs[q], &mut self.folds[q].pics[j].1);
-            super::ensure_target(&self.gl, &mut self.seqs[q].picture, size.0, size.1);
+            super::ensure_target(
+                &self.gl,
+                &mut self.seqs[q].picture,
+                size.0,
+                size.1,
+                self.hdr,
+            );
             self.draw_seq(film, p, copy, Some(Which::Picture), *size);
             pic_tex.push((*size, self.seqs[q].picture.as_ref().unwrap().tex));
             std::mem::swap(&mut self.seqs[q], &mut self.folds[q].pics[j].1);
@@ -1461,7 +1468,13 @@ impl Renderer {
                         }
                     };
                     std::mem::swap(&mut self.seqs[q], &mut self.folds[q].stacks[j].1);
-                    super::ensure_target(&self.gl, &mut self.seqs[q].input, size.0, size.1);
+                    super::ensure_target(
+                        &self.gl,
+                        &mut self.seqs[q].input,
+                        size.0,
+                        size.1,
+                        self.hdr,
+                    );
                     let mut v = self.draw_seq(film, p, copy, Some(Which::Input), size);
                     let input = self.seqs[q].input.as_ref().unwrap().tex;
                     v.push((INPUT_TEX, (input, size.0 as usize, size.1 as usize)));

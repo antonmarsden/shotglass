@@ -3155,6 +3155,58 @@ fn subframes_and_shutter_are_parsed_and_validated() {
 }
 
 #[test]
+fn working_space_and_output_are_parsed_and_validated() {
+    let film = |b: &str| {
+        fixture(
+            &format!(
+                "{b}
+{M}"
+            ),
+            Path::new("."),
+        )
+    };
+    let m = fixture(M, Path::new(".")).unwrap();
+    assert!(!m.linear_hdr);
+    assert_eq!(m.output, None);
+    assert!(!film("working = \"display\"").unwrap().linear_hdr);
+    let m = film("working = \"linear-hdr\"").unwrap();
+    assert!(m.linear_hdr);
+    assert_eq!(m.output, None);
+    let m = film(
+        "working = \"linear-hdr\"
+output = \"fx/out.glsl\"",
+    )
+    .unwrap();
+    assert_eq!(m.output.as_deref(), Some("fx/out.glsl"));
+    assert!(
+        m.referenced_files()
+            .contains(&Path::new("./fx/out.glsl").to_path_buf())
+    );
+    for (bad, says) in [
+        ("working = \"hdr\"", "linear-hdr"),
+        ("output = \"fx/out.glsl\"", "linear-hdr"),
+        (
+            "working = \"linear-hdr\"
+output = \"agx\"",
+            "library",
+        ),
+        (
+            "working = \"linear-hdr\"
+output = \"kit/tonemap/agx\"",
+            "[libraries]",
+        ),
+        (
+            "working = \"linear-hdr\"
+output = \"../out.glsl\"",
+            "output",
+        ),
+    ] {
+        let e = err(film(bad));
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}
+
+#[test]
 fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
     let m = fixture(
         &format!("fps = 10\nsubframes = 4\nshutter = 180\n{M}"),
