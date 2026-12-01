@@ -160,7 +160,9 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   a tolerance over cross-platform hashes.
 - **Slow frames are drawn in viewport strips, never scissored ones** (the Apple Software
   Renderer leaves parts of scissored strips undrawn: stale rows from the previous frame).
-  Selftest "slow frames drawn in strips" pins the count with `set_tiles(Some(n))`.
+  Selftest "slow frames drawn in strips" pins the count with `set_tiles(Some(n))`. Strip edges are on even rows: an odd
+  origin regroups 2×2 quads there, so `dFdy`/`fwidth` and texture LOD changed with the
+  (timer-driven) strip count.
 - **Don't trust built-in `sin`/`cos` where an error is magnified** (the Apple Software
   Renderer's are ~5e-4 off): the demo's `rot()` uses `sincosPrecise` (common.glsl), or
   its zoomed close-up camera lands on different floor/wall points than on llvmpipe.
