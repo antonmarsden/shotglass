@@ -1144,7 +1144,7 @@ uniforms.uTint = [0.9, 0.1, 0.7]
      [[layer]]
 id=\"late\"
 scene=\"still.glsl\"
-from = 0.38
+from = 0.395
 uniforms.uTint = [0.1, 0.3, 0.9]
      [[layer]]
 id=\"cut\"
@@ -1237,7 +1237,7 @@ pub(super) fn invariant_layers(gl: &Gl, dir: &Path) -> Result<String> {
         // is the full-size layer target).
         grab(&mut r, 12, 1.0)?;
         let mut draws = (0, 0);
-        // Frame 12's shutter is 0.3667..0.4 s: "late" starts at 0.38 s, mid-shutter.
+        // Frame 12's (centred, #186) shutter is 0.3833..0.4167 s: "late" starts at 0.395 s, mid-shutter.
         for (n, scale) in [(12u64, 1.0), (13, 1.0), (20, 1.0), (12, 0.5), (20, 0.73)] {
             r.set_blur_cache(true);
             let (on, d_on) = grab(&mut r, n, scale)?;
@@ -1259,7 +1259,7 @@ pub(super) fn invariant_layers(gl: &Gl, dir: &Path) -> Result<String> {
             let late = m
                 .blur_offsets(n)
                 .iter()
-                .filter(|o| m.frame_time_precise(n) + **o >= 0.38)
+                .filter(|o| m.frame_time_precise(n) + **o >= 0.395)
                 .count();
             let want_off = 7 * samples + late;
             let want_on = 4 * samples + 3 + usize::from(late > 0);
@@ -1322,67 +1322,83 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
             ),
         ],
     )?;
-    let m = movie(dir, BLUR_MOVIE)?;
-    let mut r = renderer(gl, &m)?;
-    r.set_readback(true);
-    let grab = |r: &mut Renderer, blur: bool, info: FrameInfo, at: Option<At>| -> Result<Frame> {
+    let grab = |r: &mut Renderer,
+                m: &Movie,
+                blur: bool,
+                info: FrameInfo,
+                at: Option<At>|
+     -> Result<Frame> {
         r.set_motion_blur(blur);
         match at {
-            Some(at) => r.render_at(&m, W, H, &info, at, true),
-            None => r.render(&m, W, H, &info, true),
+            Some(at) => r.render_at(m, W, H, &info, at, true),
+            None => r.render(m, W, H, &info, true),
         }
         .ok_or_else(|| anyhow!("nothing rendered"))?;
         r.read_output().ok_or_else(|| anyhow!("no output"))
     };
-    // Film frames, and a still between frames 7 and 8 (its shutter ends at its own time).
+    // Film frames, a still between frames 7 and 8 (its shutter is placed around its
+    // own time), and the first frame after the hard cut at 0.5 s (frame 15: resampled
+    // over the part of the window in shot b, #186). The default centred box shutter,
+    // and a leading weighted one.
     let dt = 1.0 / 30.0;
-    for (n, frame) in [
-        (3u64, FrameInfo::frame(&m, 3)),
-        (10, FrameInfo::frame(&m, 10)),
-        (7, FrameInfo::at(&m, m.frame_time(7) + 0.4 * dt)),
+    for head in [
+        "",
+        "shutter_offset = 0
+shutter_curve = [0.2, 1, 0.4]
+",
     ] {
-        let times: Vec<f32> = m
-            .blur_offsets(n)
-            .iter()
-            .map(|o| m.wrap_precise(frame.t as f64 + o))
-            .collect();
-        let blurred = grab(&mut r, true, frame, None)?;
-        let sharp = grab(&mut r, false, frame, None)?;
-        // The mean in linear light (#179), encoded back to sRGB; alpha stays opaque.
-        let mut sum = vec![0f64; blurred.data().len() * 3];
-        for &t in &times {
-            let f = grab(&mut r, false, FrameInfo { t, ..frame }, Some(m.at(t)))?;
-            for (s, p) in sum.chunks_mut(3).zip(f.data()) {
-                for c in 0..3 {
-                    s[c] += srgb_to_linear(p[c]);
+        let m = movie(dir, &format!("{head}{BLUR_MOVIE}"))?;
+        let mut r = renderer(gl, &m)?;
+        r.set_readback(true);
+        for (n, frame) in [
+            (3u64, FrameInfo::frame(&m, 3)),
+            (10, FrameInfo::frame(&m, 10)),
+            (7, FrameInfo::at(&m, m.frame_time(7) + 0.4 * dt)),
+            (15, FrameInfo::frame(&m, 15)),
+        ] {
+            let samples: Vec<(f32, f64)> = m
+                .blur_samples(n)
+                .iter()
+                .map(|&(o, w)| (m.wrap_precise(frame.t as f64 + o), w))
+                .collect();
+            if n == 15 && samples.iter().any(|&(t, _)| t < 0.5) {
+                bail!("{head}frame 15 reaches back over the hard cut: {samples:?}");
+            }
+            let blurred = grab(&mut r, &m, true, frame, None)?;
+            let sharp = grab(&mut r, &m, false, frame, None)?;
+            // The weighted mean in linear light (#179, #186), encoded back to sRGB;
+            // alpha stays opaque.
+            let mut sum = vec![0f64; blurred.data().len() * 3];
+            for &(t, w) in &samples {
+                let f = grab(&mut r, &m, false, FrameInfo { t, ..frame }, Some(m.at(t)))?;
+                for (s, p) in sum.chunks_mut(3).zip(f.data()) {
+                    for c in 0..3 {
+                        s[c] += w * srgb_to_linear(p[c]);
+                    }
                 }
             }
-        }
-        let k = times.len() as f64;
-        let mut mean = blurred.clone();
-        for (p, s) in mean.data_mut().iter_mut().zip(sum.chunks(3)) {
-            for c in 0..3 {
-                p[c] = linear_to_srgb(s[c] / k);
+            let mut mean = blurred.clone();
+            for (p, s) in mean.data_mut().iter_mut().zip(sum.chunks(3)) {
+                for c in 0..3 {
+                    p[c] = linear_to_srgb(s[c]);
+                }
+                p[3] = 255;
             }
-            p[3] = 255;
-        }
-        expect_same(
-            &format!("frame {n}: blurred vs the mean of its samples"),
-            &blurred,
-            &mean,
-            1,
-            0.0,
-        )?;
-        if diff(&blurred, &sharp, 8).1 < 0.01 {
-            bail!("frame {n}: the blurred frame is (nearly) the sharp one");
+            expect_same(
+                &format!("{head}frame {n}: blurred vs the weighted mean of its samples"),
+                &blurred,
+                &mean,
+                1,
+                0.0,
+            )?;
+            if n != 15 && diff(&blurred, &sharp, 8).1 < 0.01 {
+                bail!("{head}frame {n}: the blurred frame is (nearly) the sharp one");
+            }
         }
     }
-    // The first frame after the hard cut (frame 15 at 0.5 s) doesn't reach back into
-    // shot a: it is the sharp frame.
-    let cut = FrameInfo::frame(&m, 15);
-    let blurred = grab(&mut r, true, cut, None)?;
-    let sharp = grab(&mut r, false, cut, None)?;
-    expect_same("the frame after a hard cut", &blurred, &sharp, 0, 0.0)?;
+    let m = movie(dir, BLUR_MOVIE)?;
+    let mut r = renderer(gl, &m)?;
+    r.set_readback(true);
     // Blur off: the field changes nothing.
     let mut plain = m.clone();
     plain.subframes = None;
@@ -1393,7 +1409,7 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
     p.render(&plain, W, H, &f, true)
         .ok_or_else(|| anyhow!("nothing rendered"))?;
     let want = p.read_output().ok_or_else(|| anyhow!("no output"))?;
-    let got = grab(&mut r, false, f, None)?;
+    let got = grab(&mut r, &m, false, f, None)?;
     expect_same("blur off vs no subframes", &got, &want, 0, 0.0)?;
 
     // Buffers: one step per film frame, every sample reads frame n's state.
@@ -1494,7 +1510,7 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("nothing rendered"))?;
     let sharp = sr.read_output().ok_or_else(|| anyhow!("no output"))?;
     expect_same("a shot with shutter = 0", &blurred, &sharp, 0, 0.0)?;
-    let full = grab(&mut r, true, f, None)?;
+    let full = grab(&mut r, &m, true, f, None)?;
     if diff(&full, &sharp, 8).1 < 0.01 {
         bail!("without the shot override, frame 10 should blur");
     }

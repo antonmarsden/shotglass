@@ -3127,14 +3127,16 @@ fn subframes_and_shutter_are_parsed_and_validated() {
         film("subframes = 4\nshutter = 180").unwrap().subframes,
         Some(Subframes {
             count: 4,
-            shutter: 180.0
+            shutter: 180.0,
+            offset: -0.5,
+            curve: ShutterCurve::Box,
         })
     );
     // One sub-frame everywhere is the old path.
     assert_eq!(film("subframes = 1").unwrap().subframes, None);
     // No shutter: 0, all sub-frames at the frame's time (lens only, #174).
     let m = film("subframes = 4").unwrap();
-    assert_eq!(m.subframes.unwrap().shutter, 0.0);
+    assert_eq!(m.subframes.as_ref().unwrap().shutter, 0.0);
     assert_eq!(m.blur_offsets(10), vec![0.0; 4]);
     assert_eq!(
         film("subframes = 4\nshutter = 0").unwrap().blur_offsets(10),
@@ -3186,7 +3188,7 @@ fn working_space_and_output_are_parsed_and_validated() {
 #[test]
 fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
     let m = fixture(
-        &format!("fps = 10\nsubframes = 4\nshutter = 180\n{M}"),
+        &format!("fps = 10\nsubframes = 4\nshutter = 180\nshutter_offset = -1\n{M}"),
         Path::new("."),
     )
     .unwrap();
@@ -3213,6 +3215,7 @@ fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
         loop = true
         subframes = 2
         shutter = 360
+        shutter_offset = -1
         [[shot]]
         id = "a"
         scene = "a.glsl"
@@ -3270,7 +3273,7 @@ fn subframes_need_their_contract_and_are_film_level() {
 #[test]
 fn blur_offsets_are_relative_and_clamped() {
     let m = fixture(
-        &format!("fps = 10\nsubframes = 4\nshutter = 360\n{M}"),
+        &format!("fps = 10\nsubframes = 4\nshutter = 360\nshutter_offset = -1\n{M}"),
         Path::new("."),
     )
     .unwrap();
@@ -3281,7 +3284,7 @@ fn blur_offsets_are_relative_and_clamped() {
     // Midpoints: the mean sample time is the middle of the shutter, for any count.
     for n in [2, 3, 4, 7, 64] {
         let m = fixture(
-            &format!("fps = 10\nsubframes = {n}\nshutter = 180\n{M}"),
+            &format!("fps = 10\nsubframes = {n}\nshutter = 180\nshutter_offset = -1\n{M}"),
             Path::new("."),
         )
         .unwrap();
@@ -3316,7 +3319,7 @@ fn override_film(head: &str, shots: [&str; 3]) -> Result<Movie> {
 
 #[test]
 fn shots_override_the_shutter() {
-    let head = "subframes = 4\nshutter = 180";
+    let head = "subframes = 4\nshutter = 180\nshutter_offset = -1";
     let m = override_film(head, ["shutter = 0", "shutter = 360", ""]).unwrap();
     assert_eq!(m.shots[0].shutter, Some(0.0));
     assert_eq!(m.shots[2].shutter, None);
@@ -3349,12 +3352,18 @@ fn shots_override_the_shutter() {
 #[test]
 fn shots_override_the_subframe_count() {
     // The film renders one sub-frame; shot b asks for 8 with a shutter, shot c for 2.
-    let m = override_film("", ["", "subframes = 8\nshutter = 180", "subframes = 2"]).unwrap();
+    let m = override_film(
+        "shutter_offset = -1",
+        ["", "subframes = 8\nshutter = 180", "subframes = 2"],
+    )
+    .unwrap();
     assert_eq!(
         m.subframes,
         Some(Subframes {
             count: 1,
-            shutter: 0.0
+            shutter: 0.0,
+            offset: -1.0,
+            curve: ShutterCurve::Box,
         })
     );
     // Shot a: one sub-frame (the renderer takes the old path for it).
@@ -3370,9 +3379,161 @@ fn shots_override_the_subframe_count() {
     // Shot c: 2 sub-frames, the film's shutter (0): both at the frame's time.
     assert_eq!(m.blur_offsets(95), vec![0.0; 2]);
     // A film of 8 with a cheap shot of 1.
-    let m = override_film("subframes = 8\nshutter = 180", ["subframes = 1", "", ""]).unwrap();
+    let m = override_film(
+        "subframes = 8\nshutter = 180\nshutter_offset = -1",
+        ["subframes = 1", "", ""],
+    )
+    .unwrap();
     assert_eq!(m.blur_offsets(20), vec![0.0]);
     assert_eq!(m.blur_offsets(95).len(), 8);
+}
+
+fn near(a: &[f64], b: &[f64]) {
+    assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+    for (x, y) in a.iter().zip(b) {
+        assert!((x - y).abs() < 1e-6, "{a:?} vs {b:?}");
+    }
+}
+
+fn weights(m: &Movie, n: u64) -> Vec<f64> {
+    m.blur_samples(n).iter().map(|s| s.1).collect()
+}
+
+#[test]
+fn shutter_offset_places_the_window() {
+    let film = |b: &str| {
+        fixture(
+            &format!("fps = 10\nsubframes = 4\nshutter = 360\n{b}\n{M}"),
+            Path::new("."),
+        )
+    };
+    // The default is centred (#186): the mean sample time is the frame's own.
+    let centred = [-0.0375, -0.0125, 0.0125, 0.0375];
+    near(&film("").unwrap().blur_offsets(20), &centred);
+    near(
+        &film("shutter_offset = -0.5").unwrap().blur_offsets(20),
+        &centred,
+    );
+    near(
+        &film("shutter_offset = -1").unwrap().blur_offsets(20),
+        &[-0.0875, -0.0625, -0.0375, -0.0125],
+    );
+    near(
+        &film("shutter_offset = 0").unwrap().blur_offsets(20),
+        &[0.0125, 0.0375, 0.0625, 0.0875],
+    );
+    // Box weights are equal.
+    near(&weights(&film("").unwrap(), 20), &[0.25; 4]);
+    for bad in ["shutter_offset = 0.5", "shutter_offset = -1.5"] {
+        let e = err(film(bad));
+        assert!(e.contains("shutter_offset"), "{e}");
+    }
+    // A shot's offset overrides the film's; over a transition it is interpolated.
+    let m = override_film(
+        "subframes = 4\nshutter = 360",
+        ["shutter_offset = -1", "shutter_offset = 0", ""],
+    )
+    .unwrap();
+    near(&m.blur_offsets(20), &[-0.0875, -0.0625, -0.0375, -0.0125]);
+    near(&m.blur_offsets(60), &[0.0125, 0.0375, 0.0625, 0.0875]);
+    near(&m.blur_offsets(45), &centred);
+}
+
+#[test]
+fn shutter_curve_weights_are_normalised() {
+    let film = |c: &str| {
+        fixture(
+            &format!("fps = 10\nsubframes = 4\nshutter = 360\nshutter_curve = {c}\n{M}"),
+            Path::new("."),
+        )
+    };
+    // Triangle at u = 1/8, 3/8, 5/8, 7/8: 1/4, 3/4, 3/4, 1/4, normalised.
+    near(
+        &weights(&film("\"triangle\"").unwrap(), 20),
+        &[0.125, 0.375, 0.375, 0.125],
+    );
+    near(&weights(&film("\"box\"").unwrap(), 20), &[0.25; 4]);
+    // Keys: linear from 0 at open to 1 at close.
+    let ramp = film("[0, 1]").unwrap();
+    near(&weights(&ramp, 20), &[0.0625, 0.1875, 0.3125, 0.4375]);
+    // Offsets don't move with the curve.
+    near(&ramp.blur_offsets(20), &[-0.0375, -0.0125, 0.0125, 0.0375]);
+    for bad in ["\"gauss\"", "[1]", "[0, 0]", "[1, -1]", "[\"a\", 1]", "1"] {
+        let e = err(film(bad));
+        assert!(e.contains("shutter_curve"), "{bad}: {e}");
+    }
+    // A shot's curve overrides the film's; over a transition the two mix.
+    let m = override_film(
+        "subframes = 4\nshutter = 360",
+        ["shutter_curve = [1, 0]", "shutter_curve = [0, 1]", ""],
+    )
+    .unwrap();
+    near(&weights(&m, 20), &[0.4375, 0.3125, 0.1875, 0.0625]);
+    near(&weights(&m, 60), &[0.0625, 0.1875, 0.3125, 0.4375]);
+    // Halfway through a -> b (4.5 s): the mix is flat.
+    near(&weights(&m, 45), &[0.25; 4]);
+}
+
+#[test]
+fn hard_cuts_resample_the_window() {
+    // a: 0..5, b: 4..9 (transition in), c: 9..12 after a hard cut.
+    let m = override_film("subframes = 4\nshutter = 360", ["", "", ""]).unwrap();
+    // Frame 90, on the cut: the centred window -0.05..0.05 keeps 0..0.05, and all four
+    // samples spread over it (none piled up on the cut).
+    near(&m.blur_offsets(90), &[0.00625, 0.01875, 0.03125, 0.04375]);
+    // A transition's start (b at 4 s) is not clipped.
+    near(&m.blur_offsets(40), &[-0.0375, -0.0125, 0.0125, 0.0375]);
+    // The film's start clips like a cut.
+    near(&m.blur_offsets(0), &[0.00625, 0.01875, 0.03125, 0.04375]);
+    // A cut between frames (a: 0..0.75) clips a leading window's end, a trailing one's
+    // start; the film's end (1.75 s) clips too.
+    let between = |head: &str| {
+        fixture(
+            &format!(
+                "fps = 10
+subframes = 2
+shutter = 360
+{head}
+                 [[shot]]
+id = \"a\"
+scene = \"a.glsl\"
+duration = 0.75
+                 [[shot]]
+id = \"b\"
+scene = \"b.glsl\"
+duration = 1
+"
+            ),
+            Path::new("."),
+        )
+        .unwrap()
+    };
+    near(
+        &between("shutter_offset = 0").blur_offsets(7),
+        &[0.0125, 0.0375],
+    );
+    near(
+        &between("shutter_offset = -1").blur_offsets(8),
+        &[-0.0375, -0.0125],
+    );
+    near(
+        &between("shutter_offset = 0").blur_offsets(17),
+        &[0.0125, 0.0375],
+    );
+    // Weights follow the curve at each sample's place in the whole window: a falling
+    // ramp cut in half keeps the first half's weights (u = 1/8, 3/8: 7/8, 5/8).
+    let m = between(
+        "shutter_offset = 0
+shutter_curve = [1, 0]",
+    );
+    near(&weights(&m, 7), &[0.875 / 1.5, 0.625 / 1.5]);
+    // Clipped to nothing (a trailing shutter on a cut): all at the cut, equal weights.
+    let m = override_film(
+        "subframes = 2\nshutter = 360\nshutter_offset = -1\nshutter_curve = [0, 1]",
+        ["", "", ""],
+    )
+    .unwrap();
+    assert_eq!(m.blur_samples(90), vec![(0.0, 0.5); 2]);
 }
 
 #[test]

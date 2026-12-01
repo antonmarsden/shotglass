@@ -34,7 +34,7 @@ impl Renderer {
 
     /// Motion blur (#170): film frame n (the one on screen at `info.t`) as the mean of
     /// the whole frame drawn at `info.t` + each of `Movie::blur_offsets(n)`, decoded to
-    /// linear light and summed with weight 1/samples in an RGBA32F target (#179), then
+    /// linear light and summed with each sample's weight (#186) in an RGBA32F target (#179), then
     /// encoded back to sRGB into the output. None (never a single sample passed off as
     /// the mean) unless both linear passes are ready. Every sample
     /// renders frame n: iFrame, buffer state and footage frames are frame n's (comps:
@@ -63,10 +63,10 @@ impl Renderer {
             return None;
         }
         let n = film_frame(movie, info.t);
-        // The shutter ends at the time asked for (`frame_time(n)` for a film frame; a
-        // still between frames keeps its own time, as without blur).
-        let offsets = movie.blur_offsets(n);
-        let weight = 1.0 / offsets.len() as f32;
+        // The shutter is placed around the time asked for (`frame_time(n)` for a film
+        // frame; a still between frames keeps its own time, as without blur). Samples
+        // after it (#186: centred or leading) still render frame n.
+        let samples = movie.blur_samples(n);
         let flip = self.flip_output;
         let mut done = Some(());
         // #185: the cache lives for this frame only (its decisions are per frame).
@@ -74,13 +74,14 @@ impl Renderer {
             b.key = None;
             b.used = false;
         }
-        for (k, &o) in offsets.iter().enumerate() {
+        for (k, &(o, weight)) in samples.iter().enumerate() {
+            let weight = weight as f32;
             let t = movie.wrap_precise(info.t as f64 + o);
             let sub = FrameInfo { t, ..*info };
             // Wrapped, as comp times are derived from the (wrapped) sample time: a comp
             // then finds the comp frame of the frame's own time, over a loop's seam too.
             self.blur_offset = t - info.t;
-            self.subframe = (k as i32, offsets.len() as i32);
+            self.subframe = (k as i32, samples.len() as i32);
             // Samples are drawn upright and the resolve flips once, as a frame would.
             self.flip_output = false;
             self.skip_output = self.hdr;

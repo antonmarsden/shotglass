@@ -111,6 +111,12 @@ struct MovieFile {
     /// Shutter angle in degrees (0..=360, default 0): how far back in time the sub-frames
     /// spread. 0 = all at the frame's time (no motion blur).
     shutter: Option<f32>,
+    /// Where the shutter sits relative to the frame's time (#186), in shutters: -0.5
+    /// (the default) centred, -1 trailing (ends at the frame), 0 leading (opens at it).
+    shutter_offset: Option<f32>,
+    /// The shutter's weight over its window (#186): "box" (the default), "triangle",
+    /// or a list of weights evenly spaced from open to close (linear in between).
+    shutter_curve: Option<toml::Value>,
     /// Working space (#184): "display" (the default: 8-bit, display-referred) or
     /// "linear-hdr" (float targets, linear light, unclamped until the output transform).
     working: Option<String>,
@@ -153,12 +159,86 @@ pub const MAX_SUBFRAMES: u32 = 64;
 
 /// The film's sub-frame settings (#170, #174), resolved: only present when some frame
 /// renders more than one sub-frame (the film's `subframes` or a shot's >= 2).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Subframes {
     /// The film's count, 1..=`MAX_SUBFRAMES` (a shot may override it).
     pub count: u32,
     /// The film's shutter in degrees, 0..=360 (a shot may override it).
     pub shutter: f32,
+    /// The film's `shutter_offset` (#186), -1..=0 (a shot may override it).
+    pub offset: f32,
+    /// The film's `shutter_curve` (#186) (a shot may override it).
+    pub curve: ShutterCurve,
+}
+
+/// The default `shutter_offset` (#186): a centred shutter.
+pub const DEFAULT_SHUTTER_OFFSET: f32 = -0.5;
+
+/// `shutter_curve` (#186): a sample's weight by its position u in 0..=1 over the window.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum ShutterCurve {
+    /// Equal weights.
+    #[default]
+    Box,
+    /// Rising from 0 at open to 1 in the middle and back to 0 at close.
+    Triangle,
+    /// Weights evenly spaced from open to close (2 or more), linear in between.
+    Keys(Vec<f32>),
+}
+
+impl ShutterCurve {
+    /// The weight at u (0 = open, 1 = close).
+    pub fn weight(&self, u: f64) -> f64 {
+        let u = u.clamp(0.0, 1.0);
+        match self {
+            ShutterCurve::Box => 1.0,
+            ShutterCurve::Triangle => 1.0 - (2.0 * u - 1.0).abs(),
+            ShutterCurve::Keys(k) => {
+                let x = u * (k.len() - 1) as f64;
+                let i = (x.floor() as usize).min(k.len() - 2);
+                let f = x - i as f64;
+                k[i] as f64 * (1.0 - f) + k[i + 1] as f64 * f
+            }
+        }
+    }
+}
+
+/// `shutter_offset = o` (`what` names the film or shot in the error).
+fn check_shutter_offset(what: &str, o: f32) -> Result<f32> {
+    if !(-1.0..=0.0).contains(&o) {
+        bail!(
+            "{what}shutter_offset = {o} must be from -1 to 0 (-1 = trailing, -0.5 = centred, 0 = leading)"
+        );
+    }
+    Ok(o)
+}
+
+/// `shutter_curve = "box" | "triangle" | [w, …]` (`what` names the film or shot).
+fn check_shutter_curve(what: &str, v: &toml::Value) -> Result<ShutterCurve> {
+    let help = "shutter_curve must be \"box\", \"triangle\" or a list of 2 to 64 weights (>= 0, not all 0) from open to close, e.g. [0, 1, 1, 0]";
+    match v {
+        toml::Value::String(s) if s == "box" => Ok(ShutterCurve::Box),
+        toml::Value::String(s) if s == "triangle" => Ok(ShutterCurve::Triangle),
+        toml::Value::Array(a) => {
+            let k: Vec<f32> = a
+                .iter()
+                .map(|x| match x {
+                    toml::Value::Float(f) => Some(*f as f32),
+                    toml::Value::Integer(i) => Some(*i as f32),
+                    _ => None,
+                })
+                .collect::<Option<_>>()
+                .ok_or_else(|| anyhow!("{what}{help}"))?;
+            if !(2..=64).contains(&k.len())
+                || k.iter().any(|w| !w.is_finite() || *w < 0.0)
+                || k.iter().all(|w| *w == 0.0)
+            {
+                bail!("{what}{help}");
+            }
+            Ok(ShutterCurve::Keys(k))
+        }
+        _ => bail!("{what}{help}"),
+    }
 }
 
 /// `subframes = n` (`what` names the film or shot in the error).
@@ -260,6 +340,10 @@ struct ShotFile {
     subframes: Option<u32>,
     /// This shot's shutter in degrees, overriding the film's (0 = no motion blur).
     shutter: Option<f32>,
+    /// This shot's `shutter_offset` (#186), overriding the film's.
+    shutter_offset: Option<f32>,
+    /// This shot's `shutter_curve` (#186), overriding the film's.
+    shutter_curve: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1081,6 +1165,10 @@ pub struct Shot {
     pub shutter: Option<f32>,
     /// `subframes` (#174): this shot's sub-frame count, overriding the film's.
     pub subframes: Option<u32>,
+    /// `shutter_offset` (#186): overriding the film's.
+    pub shutter_offset: Option<f32>,
+    /// `shutter_curve` (#186): overriding the film's.
+    pub shutter_curve: Option<ShutterCurve>,
 }
 
 impl Shot {
@@ -2160,6 +2248,17 @@ impl Movie {
             .map(|s| check_shutter("", s))
             .transpose()?
             .unwrap_or(0.0);
+        let film_offset = f
+            .shutter_offset
+            .map(|o| check_shutter_offset("", o))
+            .transpose()?
+            .unwrap_or(DEFAULT_SHUTTER_OFFSET);
+        let film_curve = f
+            .shutter_curve
+            .as_ref()
+            .map(|c| check_shutter_curve("", c))
+            .transpose()?
+            .unwrap_or_default();
         let linear_hdr = match f.working.as_deref() {
             None | Some("display") => false,
             Some("linear-hdr") => true,
@@ -2204,6 +2303,8 @@ impl Movie {
         .then_some(Subframes {
             count: film_subframes,
             shutter: film_shutter,
+            offset: film_offset,
+            curve: film_curve,
         });
         if subframes.is_none() {
             let shot_shutter = shots.iter().find(|s| s.shutter.is_some_and(|a| a > 0.0));
@@ -2384,48 +2485,111 @@ impl Movie {
         Ok(movie)
     }
 
-    /// Motion blur (#170): the shutter of frame `n` as offsets (seconds, ≤ 0) from the
-    /// time it is rendered at, a pure function of (film, n). A trailing shutter, as a
-    /// film camera's: the shutter/360 of a frame that ends at the frame, cut into
-    /// `samples` equal slices, one sample in the middle of each (so the mean sample
-    /// time is the interval's middle), offset k = `−(1 − (k + ½)/samples) × shutter/360
-    /// × frame`. It never reaches back over a hard cut into the shot on screen (a
-    /// shot without `transition_in`) or before the film's start; a loop film's first
-    /// frame reaches back over the seam. Without blur: `[0]`.
+    /// Motion blur (#170, #186): the shutter of frame `n` as offsets (seconds) from
+    /// the time it is rendered at, a pure function of (film, n). See `blur_samples`.
     pub fn blur_offsets(&self, n: u64) -> Vec<f64> {
+        self.blur_samples(n).into_iter().map(|(o, _)| o).collect()
+    }
+
+    /// Motion blur (#170, #186): frame `n`'s sub-frames as (offset in seconds from the
+    /// time it is rendered at, weight), weights summing to 1; a pure function of
+    /// (film, n). The window is shutter/360 of a frame, starting `shutter_offset`
+    /// shutters from the frame's time (-0.5, the default: centred; -1 trailing; 0
+    /// leading). It is clipped to the shot on screen at a hard cut on either side (a
+    /// shot without `transition_in`) and to the film (a loop film's window wraps over
+    /// the seam instead), and the same `samples` are then **resampled** over what is
+    /// left: cut into equal slices, one sample in the middle of each. A sample's
+    /// weight is `shutter_curve` at its place in the whole (unclipped) window,
+    /// normalised (equal if they are all 0). Without blur: `[(0, 1)]`.
+    pub fn blur_samples(&self, n: u64) -> Vec<(f64, f64)> {
         let n = self.wrap_frame(n);
-        let Some(b) = self.subframes else {
-            return vec![0.0];
+        let Some(b) = &self.subframes else {
+            return vec![(0.0, 1.0)];
         };
-        let count = self.subframes_at(self.frame_time(n), b);
+        let t = self.frame_time(n);
+        let count = self.subframes_at(t, b);
+        let equal = vec![(0.0, 1.0 / count as f64); count as usize];
         let t0 = self.frame_time_precise(n);
         let dt = self.fps_den as f64 / self.fps_num as f64;
-        let open = self.shutter_at(self.frame_time(n), b) as f64 / 360.0 * dt;
+        let open = self.shutter_at(t, b) as f64 / 360.0 * dt;
         // A closed shutter keeps its sub-frames, all at the frame's time (#174): no
         // motion blur, but lens and other per-sample jitter still average.
         if open == 0.0 || count == 1 {
-            return vec![0.0; count as usize];
+            return equal;
         }
-        let i = self
-            .shots
-            .iter()
-            .rposition(|s| self.frame_time(n) >= s.start)
-            .unwrap_or(0);
+        let start = self.shutter_param(t, b.offset, |s| s.shutter_offset) as f64 * open;
+        let i = self.shots.iter().rposition(|s| t >= s.start).unwrap_or(0);
         let looping = self.loop_frames.is_some();
-        let back = match self.shots.get(i) {
+        let lo = match self.shots.get(i) {
             Some(s) if s.transition_in.is_none() && (i > 0 || !looping) => {
-                (t0 - s.start as f64).max(0.0)
+                (s.start as f64 - t0).min(0.0)
             }
-            _ => f64::INFINITY,
+            _ => f64::NEG_INFINITY,
         };
-        (0..count)
-            .map(|k| -((1.0 - (k as f64 + 0.5) / count as f64) * open).min(back))
-            .collect()
+        let hi = match self.shots.get(i + 1) {
+            Some(s) if s.transition_in.is_none() => (s.start as f64 - t0).max(0.0),
+            Some(_) => f64::INFINITY,
+            None if looping => f64::INFINITY,
+            None => (self.duration as f64 - t0).max(0.0),
+        };
+        let (a, z) = (start.max(lo), (start + open).min(hi));
+        let (a, z) = if a <= z { (a, z) } else { (0.0, 0.0) };
+        let mut out: Vec<(f64, f64)> = (0..count)
+            .map(|k| {
+                let o = a + (k as f64 + 0.5) / count as f64 * (z - a);
+                (o, self.shutter_weight(t, b, (o - start) / open))
+            })
+            .collect();
+        let sum: f64 = out.iter().map(|(_, w)| w).sum();
+        if sum <= 0.0 {
+            return out
+                .iter()
+                .zip(equal)
+                .map(|((o, _), (_, w))| (*o, w))
+                .collect();
+        }
+        for (_, w) in &mut out {
+            *w /= sum;
+        }
+        out
+    }
+
+    /// A shutter setting at `t` (#186): the shot's override or the film's; over a
+    /// transition, from the outgoing shot's to the incoming shot's with progress.
+    fn shutter_param(&self, t: f32, film: f32, of: impl Fn(&Shot) -> Option<f32>) -> f32 {
+        let of = |i: usize| of(&self.shots[i]).unwrap_or(film);
+        match self.at(t) {
+            At::Shot { shot, .. } => of(shot),
+            At::Transition {
+                from, to, progress, ..
+            } => of(from) + (of(to) - of(from)) * progress.clamp(0.0, 1.0),
+        }
+    }
+
+    /// The `shutter_curve` weight at u over the window at `t` (#186); over a transition
+    /// a mix of the two shots' curves with progress.
+    fn shutter_weight(&self, t: f32, b: &Subframes, u: f64) -> f64 {
+        let of = |i: usize| {
+            self.shots[i]
+                .shutter_curve
+                .as_ref()
+                .unwrap_or(&b.curve)
+                .weight(u)
+        };
+        match self.at(t) {
+            At::Shot { shot, .. } => of(shot),
+            At::Transition {
+                from, to, progress, ..
+            } => {
+                let p = progress.clamp(0.0, 1.0) as f64;
+                of(from) * (1.0 - p) + of(to) * p
+            }
+        }
     }
 
     /// The sub-frame count at `t` (#174): the shot's override or the film's; over a
     /// transition the larger of the two shots', so neither side loses samples.
-    fn subframes_at(&self, t: f32, b: Subframes) -> u32 {
+    fn subframes_at(&self, t: f32, b: &Subframes) -> u32 {
         let of = |i: usize| self.shots[i].subframes.unwrap_or(b.count);
         match self.at(t) {
             At::Shot { shot, .. } => of(shot),
@@ -2436,14 +2600,8 @@ impl Movie {
     /// The shutter angle at `t` (#170): the shot's override or the film's; over a
     /// transition, from the outgoing shot's to the incoming shot's as progress goes 0 → 1,
     /// so the streak length never jumps.
-    fn shutter_at(&self, t: f32, b: Subframes) -> f32 {
-        let of = |i: usize| self.shots[i].shutter.unwrap_or(b.shutter);
-        match self.at(t) {
-            At::Shot { shot, .. } => of(shot),
-            At::Transition {
-                from, to, progress, ..
-            } => of(from) + (of(to) - of(from)) * progress.clamp(0.0, 1.0),
-        }
+    fn shutter_at(&self, t: f32, b: &Subframes) -> f32 {
+        self.shutter_param(t, b.shutter, |s| s.shutter)
     }
 
     /// The times frame `n` is rendered at and averaged (`frame_time(n)` + each of

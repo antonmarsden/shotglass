@@ -17,14 +17,16 @@ shader. It is the engine's temporal supersampling; blur written inside a shader
 | field | meaning |
 |---|---|
 | `subframes` | renders averaged per frame, 1 to 64 (default 1: none). Cost is `subframes` × a frame. 8 is usually smooth; fast motion over a wide shutter may want 16–32. |
-| `shutter` | how far back in time the sub-frames spread, as a shutter angle in degrees, 0 to 360 (default 0). 180 = open for half a frame (the classic film look); 360 = the whole frame; 0 = all at the frame's own time: no motion blur, for [sub-frame](#sub-frames) effects such as depth of field. A shutter needs `subframes` of 2 or more. |
+| `shutter` | how long the sub-frames spread in time, as a shutter angle in degrees, 0 to 360 (default 0). 180 = open for half a frame (the classic film look); 360 = the whole frame; 0 = all at the frame's own time: no motion blur, for [sub-frame](#sub-frames) effects such as depth of field. A shutter needs `subframes` of 2 or more. |
+| `shutter_offset` | where the shutter sits relative to the frame's time, in shutters, -1 to 0 (default -0.5: **centred** on the frame, as in most renderers). -1 = trailing (it closes at the frame's time, like a film camera's: the streak ends where the object is), 0 = leading (it opens at the frame's time). |
+| `shutter_curve` | how much each moment of the shutter counts: `"box"` (default: all equally), `"triangle"` (opening and closing gradually, which softens the steps between sub-frames in a streak), or a list of 2 to 64 weights from open to close, linear in between (`[0, 1, 1, 0]`: a soft open and close; `[0.2, 1]`: a streak that fades out behind the object). Weights are normalised. |
 
 The two are separate settings, as in offline renderers: `subframes` is how many
 renders, `shutter` is whether they move in time.
 
 ## Per shot
 
-A shot can override either:
+A shot can override any of them:
 
 ```toml
 [[shot]]
@@ -49,22 +51,26 @@ subframes = 32      # a shallow-focus close-up wants more lens samples
 A film can also leave `subframes` at 1 and give it only to the shots that need it.
 Over a transition the count is the larger of the two shots'. The shot's shutter applies to the whole frame while it is on screen, layers
 included. Over a transition the shutter goes from the outgoing shot's to the incoming
-shot's as the transition progresses, so the streak length never jumps; at a hard cut
-the new shot's shutter starts on its first frame. A comp's shots can't set either: a
+shot's as the transition progresses, so the streak length never jumps (`shutter_offset`
+too, and the two shots' `shutter_curve`s are mixed); at a hard cut the new shot's
+shutter starts on its first frame. A comp's shots can't set any of them: a
 comp is sampled with whatever shows it.
 
 ## What is sampled
 
-- **Times.** A *trailing* shutter, like a film camera's: the interval ends at the
-  frame's own time `frame_time(n)` and reaches `shutter/360` of a frame back; the
-  interval is cut into `subframes` equal slices and each sample is taken in the
-  middle of one (so the samples' average time is the middle of the shutter). Moving
-  things look as if they had a streak behind them that ends where they are. The times
-  depend only on the film and the frame number, so the output stays deterministic.
-- **Cuts.** The shutter never reaches back over a hard cut (a shot without a
-  `transition`) or before the start of the film: the first frame of a shot after a cut
-  is sharp. Over a transition, motion is continuous and the shutter crosses it. In a
-  `loop = true` film, frame 0 reaches back over the seam into the end of the period.
+- **Times.** The shutter is open for `shutter/360` of a frame, by default *centred*
+  on the frame's own time `frame_time(n)` (`shutter_offset`): a moving thing's streak
+  sits around where the sharp preview in the player shows it. The interval is cut into
+  `subframes` equal slices and each sample is taken in the middle of one, weighted by
+  `shutter_curve` there. The times and weights depend only on the film and the frame
+  number, so the output stays deterministic.
+- **Cuts.** The shutter never crosses a hard cut (a shot without a `transition`), on
+  either side, nor the film's start or end: the part of it outside the shot is cut
+  off and the same `subframes` are **spread over the part that's left** (each keeps
+  its `shutter_curve` weight from where it now sits in the whole shutter). So the
+  first frame after a cut blurs only forward from the cut, and no samples pile up on
+  it. Over a transition, motion is continuous and the shutter crosses it. In a
+  `loop = true` film the shutter crosses the seam.
 - **iTime and the timeline** follow each sample's time. **iFrame** is the frame
   number in every sample.
 - **Footage** (image sequences and video) shows frame n's source frame in every
