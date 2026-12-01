@@ -1,5 +1,5 @@
-// A thin lens on the engine's sub-frames (#174): each sub-frame takes its aperture
-// position from iSubframeJitter.xy, so the frame's average is depth of field. With
+// A thin lens on the engine's sub-frames (#174, #187): each sub-frame takes its aperture
+// position from iSubframeLens, so the frame's average is depth of field. With
 // one sample (the player, or an engine without sub-frames) it is a pinhole.
 // Everything is analytic (ray-sphere, ray-plane) with soft edges: no marching, no
 // big trig arguments, so llvmpipe and the Apple Software Renderer agree.
@@ -106,7 +106,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     // edges would show as N overlaid copies. Shift this pixel's points by a per-pixel
     // hash (a Cranley-Patterson rotation): each pixel still gets an evenly spread set,
     // but neighbours get different ones, so the copies become fine grain.
-    vec2 j = fract(iSubframeJitter.xy + pixelHash(uvec2(fragCoord)));
+    vec2 j = fract(iSubframeLens + pixelHash(uvec2(fragCoord)));
     lens = concentricDisc(j) * APERTURE;
   }
   // One sample (jitter 0.5): the lens centre, a pinhole.

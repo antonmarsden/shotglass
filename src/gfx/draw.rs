@@ -67,6 +67,7 @@ impl Renderer {
         // frame; a still between frames keeps its own time, as without blur). Samples
         // after it (#186: centred or leading) still render frame n.
         let samples = movie.blur_samples_at(n, info.t as f64);
+        self.subframe_seed = crate::sampling::frame_seed(&movie.title, n as i64);
         let flip = self.flip_output;
         let mut done = Some(());
         // #185: the cache lives for this frame only (its decisions are per frame).
@@ -190,13 +191,15 @@ impl Renderer {
         let Some(p) = self.prog(k.scene) else {
             return false;
         };
-        const CLOCKS: [&str; 9] = [
+        const CLOCKS: [&str; 11] = [
             "iTime",
             "iMovieTime",
             "iShotTime",
             "iShotProgress",
             "iSubframe",
             "iSubframeJitter",
+            "iSubframeLens",
+            "iSubframePixel",
             "iDate",
             "iChannelTime",
             "iMouse",
@@ -765,6 +768,14 @@ impl Renderer {
             if let Some(l) = p.loc("iSubframeJitter") {
                 let j = subframe_jitter(sk, sn);
                 gl.uniform_4_f32(Some(l), j[0], j[1], j[2], j[3]);
+            }
+            // Sample sets (#187): (0.5, 0.5) with one sub-frame, as above.
+            let (lens, pixel) = crate::sampling::subframe_samples(self.subframe_seed, sk, sn);
+            if let Some(l) = p.loc("iSubframeLens") {
+                gl.uniform_2_f32(Some(l), lens[0], lens[1]);
+            }
+            if let Some(l) = p.loc("iSubframePixel") {
+                gl.uniform_2_f32(Some(l), pixel[0], pixel[1]);
             }
             if let Some(l) = p.loc("iMouse") {
                 gl.uniform_4_f32(Some(l), 0.0, 0.0, 0.0, 0.0);

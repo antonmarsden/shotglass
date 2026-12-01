@@ -109,9 +109,34 @@ moving camera and no motion blur. With one sub-frame (`subframes = 1`, the playe
 0, 1 and 0.5, so a lens is a pinhole;
 feedback buffers always see that. Library code that should also work on older engines:
 
+**Sample sets (#187).** Two more per-sub-frame points, each a `vec2` in [0, 1)²:
+`iSubframeLens`, for a lens position (or a point on an area light), and
+`iSubframePixel`, for a position inside the pixel. Their contract is these properties
+(checked by the selftest), not the exact values:
+
+- **Stratified** over the frame's N sub-frames: the lens set has one point in each of
+  N columns and in each row of height 2^−m (2^m the largest power of two ≤ N); the
+  pixel set, for N = 2^m, has one point in every elementary interval of area 1/N, and
+  so does every aligned stretch of 2^j sub-frames.
+- **Decorrelated:** from each other and from the sub-frame's place in the shutter, so a
+  lens sample never lines up with a shutter time or a pixel offset. Consecutive
+  sub-frames get points far apart.
+- **Stable per frame:** a function of the film's title, the frame number, the sub-frame
+  and the count. The same every run, different from frame to frame (so the remaining
+  grain changes each frame rather than staying fixed) and between films.
+- (0.5, 0.5) with one sub-frame, and in feedback buffers.
+
+Today the lens set is a randomly shifted Hammersley set, near-optimal for a known 2-D
+count, and the pixel set an Owen-scrambled Sobol set; either may change.
+`iSubframeJitter` stays as it was. **Pixel reconstruction is the shader's job:** the
+engine never moves a sub-frame in screen space. Box filtering over one pixel is
+`fragCoord + iSubframePixel - 0.5`; a wider or weighted filter maps the point through
+its inverse CDF. Use the per-pixel shift below for these too, with a different hash
+for each.
+
 ```glsl
 #ifdef SG_HAS_SUBFRAME
-  vec2 j = iSubframeJitter.xy;      // the engine's samples
+  vec2 j = iSubframeLens;           // the engine's lens samples
   if (iSubframeCount > 1)
     j = fract(j + pixelHash(uvec2(fragCoord)));   // decorrelate per pixel (below)
   vec2 lens = concentricDisc(j) * aperture;       // round aperture; 0.5 → centre
@@ -120,7 +145,7 @@ feedback buffers always see that. Library code that should also work on older en
 #endif
 ```
 
-**Decorrelate per pixel.** The jitter is the same for every pixel of a sub-frame, so
+**Decorrelate per pixel.** These sets are the same for every pixel of a sub-frame, so
 used as it is, the frame is N pinhole renders averaged: out-of-focus edges show as N
 overlaid copies. Shifting it by a per-pixel hash and wrapping into [0, 1) (a
 Cranley–Patterson rotation) keeps each pixel's set evenly spread but different from

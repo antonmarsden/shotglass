@@ -75,6 +75,10 @@ const CHECKS: &[Check] = &[
         run: subframe_uniforms,
     },
     Check {
+        name: "sub-frame sample sets: stratified, decorrelated, per frame (#187)",
+        run: subframe_samples,
+    },
+    Check {
         name: "transitions start on the old shot and end on the new one",
         run: transition_endpoints,
     },

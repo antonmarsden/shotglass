@@ -359,7 +359,7 @@ fn motion_blur_film() {
 }
 
 /// Sub-frame uniforms (#174): tests/films/dof, a thin lens on the motion-blur samples
-/// (`iSubframeJitter.xy` on the aperture) while the camera trucks and the focus pulls
+/// (`iSubframeLens` on the aperture, #187) while the camera trucks and the focus pulls
 /// near to far; then the same move with `shutter = 0`: depth of field, no motion blur.
 #[test]
 fn dof_film() {
