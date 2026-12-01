@@ -131,8 +131,13 @@ pub fn decode(bytes: &[u8]) -> Result<Pcm> {
     let digest = sha2::Sha256::digest(bytes);
     let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     let head = |m: &[u8]| bytes.starts_with(m);
-    let (rate, channels, data) = if head(b"RIFF") || head(b"RIFX") || head(b"RF64") {
+    let (rate, channels, data) = if head(b"RIFF") {
         wav(bytes)?
+    } else if head(b"RIFX") || head(b"RF64") || head(b"BW64") {
+        bail!(
+            "a big-endian (RIFX) or 64-bit (RF64/BW64) WAV, which shotglass doesn't read: save \
+             it as a plain WAV or FLAC"
+        )
     } else if head(b"fLaC") {
         flac(bytes)?
     } else if head(b"OggS") {
@@ -208,6 +213,10 @@ fn is_adts(b: &[u8]) -> bool {
 /// MP3 (and MP1/MP2): patents expired in 2017. Tags are skipped, and the encoder
 /// delay and padding trimmed when the stream says them (LAME/Lavc tag).
 fn mp3(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    // The length from a scan of the frame headers, before anything is decoded.
+    if let Some(n) = mp3_frames(bytes) {
+        check_length(n)?;
+    }
     let d = nanomp3::decode_all::<f32>(bytes);
     if d.format_changed {
         bail!("the MP3 changes sample rate or channel count part way through");
@@ -216,6 +225,11 @@ fn mp3(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
         bail!("no MP3 audio in the file");
     };
     Ok((d.sample_rate, ch.num() as u16, d.samples))
+}
+
+/// An MP3's length in sample frames (after gapless trimming), from its headers.
+fn mp3_frames(bytes: &[u8]) -> Option<u64> {
+    nanomp3::SliceReader::<f32>::new(bytes).total_samples()
 }
 
 fn flac(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
@@ -480,6 +494,8 @@ mod tests {
         assert!(e(b"\xFF\xF1\x50\x80rest").contains("AAC"));
         assert!(e(b"ID3\x04\x00\x00\x00\x00\x00\x00").contains("no MP3 audio"));
         assert!(e(b"hello").contains("not a WAV"));
+        assert!(e(b"RF64\xff\xff\xff\xffWAVE").contains("RF64"));
+        assert!(e(b"RIFX\x00\x00\x00\x24WAVE").contains("RIFX"));
         // Half a WAV (a header cut short).
         let b = wav_bytes(8000, 1, &[0.1; 100]);
         assert!(decode(&b[..20]).is_err());
@@ -673,6 +689,11 @@ mod tests {
         assert_eq!((mp3.rate, mp3.channels), (22050, 1));
         // The LAME tag's delay and padding are trimmed: the input's length exactly.
         assert_eq!(mp3.frames(), 8820);
+        // The length the early check uses agrees with the decoded length.
+        let bytes =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/audio/pluck.mp3"))
+                .unwrap();
+        assert_eq!(mp3_frames(&bytes), Some(8820));
         let diff: Vec<f32> = mp3
             .data
             .iter()

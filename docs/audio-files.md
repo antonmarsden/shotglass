@@ -41,7 +41,7 @@ int  audio_voice_frames();      // its length in samples at that rate
 ```
 
 Outside `0 .. audio_voice_frames() - 1` it returns silence. Files are resampled to the
-soundtrack rate (48 kHz when playing, `wav --rate` or export's rate otherwise) once, when the
+soundtrack rate (the output device's rate when playing, often 48 or 44.1 kHz; `wav --rate` or export's rate otherwise) once, when the
 film loads, so sample `k` of the file lines up with sample `k` of the soundtrack whatever its
 original rate.
 
