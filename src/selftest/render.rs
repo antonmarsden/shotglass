@@ -278,7 +278,13 @@ pub(super) fn tiled_drawing(gl: &Gl, dir: &Path) -> Result<String> {
         dir,
         &[(
             "s.glsl",
-            &scene("fragColor = vec4(uv, fract(uv.x * 7.0 + uv.y * 3.0 + iTime), 1.0);"),
+            // Derivatives too: odd strip origins regroup 2×2 quads (dFdy changes on
+            // the Apple Software Renderer), so strips must start on even rows.
+            &scene(
+                "float s = sin(uv.y * 40.0 + iTime) * 0.5 + 0.5; \
+                 float d = clamp(abs(dFdy(s * s)) * 20.0 + fwidth(uv.x * uv.y) * 10.0, 0.0, 1.0); \
+                 fragColor = vec4(uv.x, d, fract(uv.x * 7.0 + uv.y * 3.0 + iTime), 1.0);",
+            ),
         )],
     )?;
     let m = movie(
