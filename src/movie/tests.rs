@@ -3128,7 +3128,7 @@ fn subframes_and_shutter_are_parsed_and_validated() {
         Some(Subframes {
             count: 4,
             shutter: 180.0,
-            offset: -0.5,
+            offset: 0.0,
             curve: ShutterCurve::Box,
         })
     );
@@ -3411,7 +3411,7 @@ fn shutter_offset_places_the_window() {
     let centred = [-0.0375, -0.0125, 0.0125, 0.0375];
     near(&film("").unwrap().blur_offsets(20), &centred);
     near(
-        &film("shutter_offset = -0.5").unwrap().blur_offsets(20),
+        &film("shutter_offset = 0").unwrap().blur_offsets(20),
         &centred,
     );
     near(
@@ -3419,19 +3419,40 @@ fn shutter_offset_places_the_window() {
         &[-0.0875, -0.0625, -0.0375, -0.0125],
     );
     near(
-        &film("shutter_offset = 0").unwrap().blur_offsets(20),
+        &film("shutter_offset = 1").unwrap().blur_offsets(20),
         &[0.0125, 0.0375, 0.0625, 0.0875],
     );
     // Box weights are equal.
     near(&weights(&film("").unwrap(), 20), &[0.25; 4]);
-    for bad in ["shutter_offset = 0.5", "shutter_offset = -1.5"] {
+    // Fractions and words (#186).
+    near(
+        &film("shutter_offset = 0.5").unwrap().blur_offsets(20),
+        &[-0.0125, 0.0125, 0.0375, 0.0625],
+    );
+    for (w, o) in [
+        ("trailing", "-1"),
+        ("centre", "0"),
+        ("center", "0"),
+        ("leading", "1"),
+    ] {
+        let by_word = film(&format!("shutter_offset = \"{w}\"")).unwrap();
+        let by_num = film(&format!("shutter_offset = {o}")).unwrap();
+        assert_eq!(by_word.blur_samples(20), by_num.blur_samples(20), "{w}");
+    }
+    let e = err(film("shutter_offset = \"middle\""));
+    assert!(e.contains("trailing") && e.contains("leading"), "{e}");
+    for bad in [
+        "shutter_offset = 1.5",
+        "shutter_offset = -1.5",
+        "shutter_offset = true",
+    ] {
         let e = err(film(bad));
         assert!(e.contains("shutter_offset"), "{e}");
     }
     // A shot's offset overrides the film's; over a transition it is interpolated.
     let m = override_film(
         "subframes = 4\nshutter = 360",
-        ["shutter_offset = -1", "shutter_offset = 0", ""],
+        ["shutter_offset = -1", "shutter_offset = 1", ""],
     )
     .unwrap();
     near(&m.blur_offsets(20), &[-0.0875, -0.0625, -0.0375, -0.0125]);
@@ -3509,7 +3530,7 @@ duration = 1
         .unwrap()
     };
     near(
-        &between("shutter_offset = 0").blur_offsets(7),
+        &between("shutter_offset = 1").blur_offsets(7),
         &[0.0125, 0.0375],
     );
     near(
@@ -3517,13 +3538,13 @@ duration = 1
         &[-0.0375, -0.0125],
     );
     near(
-        &between("shutter_offset = 0").blur_offsets(17),
+        &between("shutter_offset = 1").blur_offsets(17),
         &[0.0125, 0.0375],
     );
     // Weights follow the curve at each sample's place in the whole window: a falling
     // ramp cut in half keeps the first half's weights (u = 1/8, 3/8: 7/8, 5/8).
     let m = between(
-        "shutter_offset = 0
+        "shutter_offset = 1
 shutter_curve = [1, 0]",
     );
     near(&weights(&m, 7), &[0.875 / 1.5, 0.625 / 1.5]);

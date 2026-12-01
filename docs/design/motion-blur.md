@@ -47,7 +47,7 @@ jitter gets exactly the unblurred frame. Comp shots can't set it.
 Per-layer blur (a title or HUD that stays sharp over a blurred scene) would need its own
 accumulation per layer; it's left for later.
 
-Film level: `shutter` in [0, 360] (0 since #174: sub-frames for the lens only), `subframes` 1..=64 (default 1), shutter default 0, `shutter_offset` in [-1, 0] (default -0.5, #186), `shutter_curve` (`"box"` default, `"triangle"`, 2–64 weights); one sub-frame everywhere
+Film level: `shutter` in [0, 360] (0 since #174: sub-frames for the lens only), `subframes` 1..=64 (default 1), shutter default 0, `shutter_offset` in [-1, 1] or `"trailing"`/`"centre"`/`"center"`/`"leading"` (default 0, #186), `shutter_curve` (`"box"` default, `"triangle"`, 2–64 weights); one sub-frame everywhere
 resolves to no blur, so such a film takes exactly the old path. Comp files can't set
 it: comps are sampled with the film. Engine contract 0.1.13.
 
@@ -56,8 +56,9 @@ it: comps are sampled with the film. Engine contract 0.1.13.
 `Movie::blur_samples(n)`, a pure function of (film, n), is the one source of sample
 times and weights: offsets from the time rendered and weights summing to 1;
 `blur_offsets(n)` is its offsets, `blur_times(n)` adds them to `frame_time(n)`. With
-`o = shutter_offset` (-1..=0, default -0.5) and `S = shutter/360 · frame`, the window
-is `[frame_time(n) + o·S, frame_time(n) + (1 + o)·S]`, clipped (below), cut into N
+`o = shutter_offset` (-1..=1, default 0; Houdini's convention, Blender's three named
+positions as words) and `S = shutter/360 · frame`, the window is
+`[frame_time(n) + (o − 1)/2·S, frame_time(n) + (o + 1)/2·S]`, clipped (below), cut into N
 equal slices with a sample in the middle of each:
 
     t_k = a + (k + ½)/N · (z − a),   k = 0..N−1,   [a, z] = the clipped window
@@ -78,7 +79,7 @@ instead of lagging by half a shutter. The buffer concern is met without stepping
 ahead: every sample, including those after the frame's time, plans frame n (iFrame,
 footage, buffer state, comp frames), so buffers still step once per frame and the
 fold's causality is untouched; what moves because of buffer state stays sharp, as it
-did with a trailing shutter. Trailing (`-1`) and leading (`0`) remain options.
+did with a trailing shutter. Trailing (`-1`) and leading (`1`) remain options.
 
 A `still` at a time between frames places the window around that time (as an
 unblurred still keeps it for iTime); the clip distances are still frame n's shot's.

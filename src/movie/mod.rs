@@ -111,9 +111,10 @@ struct MovieFile {
     /// Shutter angle in degrees (0..=360, default 0): how far back in time the sub-frames
     /// spread. 0 = all at the frame's time (no motion blur).
     shutter: Option<f32>,
-    /// Where the shutter sits relative to the frame's time (#186), in shutters: -0.5
-    /// (the default) centred, -1 trailing (ends at the frame), 0 leading (opens at it).
-    shutter_offset: Option<f32>,
+    /// Where the shutter sits relative to the frame's time (#186), -1..=1: -1 trailing
+    /// (ends at the frame), 0 centred (the default), 1 leading (opens at it); or
+    /// "trailing", "centre"/"center", "leading".
+    shutter_offset: Option<toml::Value>,
     /// The shutter's weight over its window (#186): "box" (the default), "triangle",
     /// or a list of weights evenly spaced from open to close (linear in between).
     shutter_curve: Option<toml::Value>,
@@ -165,14 +166,14 @@ pub struct Subframes {
     pub count: u32,
     /// The film's shutter in degrees, 0..=360 (a shot may override it).
     pub shutter: f32,
-    /// The film's `shutter_offset` (#186), -1..=0 (a shot may override it).
+    /// The film's `shutter_offset` (#186), -1..=1 (a shot may override it).
     pub offset: f32,
     /// The film's `shutter_curve` (#186) (a shot may override it).
     pub curve: ShutterCurve,
 }
 
 /// The default `shutter_offset` (#186): a centred shutter.
-pub const DEFAULT_SHUTTER_OFFSET: f32 = -0.5;
+pub const DEFAULT_SHUTTER_OFFSET: f32 = 0.0;
 
 /// `shutter_curve` (#186): a sample's weight by its position u in 0..=1 over the window.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -204,11 +205,24 @@ impl ShutterCurve {
 }
 
 /// `shutter_offset = o` (`what` names the film or shot in the error).
-fn check_shutter_offset(what: &str, o: f32) -> Result<f32> {
-    if !(-1.0..=0.0).contains(&o) {
-        bail!(
-            "{what}shutter_offset = {o} must be from -1 to 0 (-1 = trailing, -0.5 = centred, 0 = leading)"
-        );
+/// A number from -1 (trailing) through 0 (centred) to 1 (leading), as Houdini's
+/// Shutter Offset, or one of the words "trailing", "centre"/"center", "leading".
+pub(crate) fn check_shutter_offset(what: &str, v: &toml::Value) -> Result<f32> {
+    let help = "must be a number from -1 to 1 or one of \"trailing\" (-1), \"centre\" or \
+                \"center\" (0), \"leading\" (1)";
+    let o = match v {
+        toml::Value::Float(f) => *f as f32,
+        toml::Value::Integer(i) => *i as f32,
+        toml::Value::String(s) => match s.as_str() {
+            "trailing" => -1.0,
+            "centre" | "center" => 0.0,
+            "leading" => 1.0,
+            _ => bail!("{what}shutter_offset = \"{s}\" {help}"),
+        },
+        _ => bail!("{what}shutter_offset = {v} {help}"),
+    };
+    if !(-1.0..=1.0).contains(&o) {
+        bail!("{what}shutter_offset = {o} {help}");
     }
     Ok(o)
 }
@@ -341,7 +355,7 @@ struct ShotFile {
     /// This shot's shutter in degrees, overriding the film's (0 = no motion blur).
     shutter: Option<f32>,
     /// This shot's `shutter_offset` (#186), overriding the film's.
-    shutter_offset: Option<f32>,
+    shutter_offset: Option<toml::Value>,
     /// This shot's `shutter_curve` (#186), overriding the film's.
     shutter_curve: Option<toml::Value>,
 }
@@ -2250,6 +2264,7 @@ impl Movie {
             .unwrap_or(0.0);
         let film_offset = f
             .shutter_offset
+            .as_ref()
             .map(|o| check_shutter_offset("", o))
             .transpose()?
             .unwrap_or(DEFAULT_SHUTTER_OFFSET);
@@ -2493,9 +2508,9 @@ impl Movie {
 
     /// Motion blur (#170, #186): frame `n`'s sub-frames as (offset in seconds from the
     /// time it is rendered at, weight), weights summing to 1; a pure function of
-    /// (film, n). The window is shutter/360 of a frame, starting `shutter_offset`
-    /// shutters from the frame's time (-0.5, the default: centred; -1 trailing; 0
-    /// leading). It is clipped to the shot on screen at a hard cut on either side (a
+    /// (film, n). The window is shutter/360 of a frame, placed by `shutter_offset`
+    /// around the frame's time (0, the default: centred; -1 trailing: ending at it; 1
+    /// leading: starting at it). It is clipped to the shot on screen at a hard cut on either side (a
     /// shot without `transition_in`) and to the film (a loop film's window wraps over
     /// the seam instead), and the same `samples` are then **resampled** over what is
     /// left: cut into equal slices, one sample in the middle of each. A sample's
@@ -2517,7 +2532,9 @@ impl Movie {
         if open == 0.0 || count == 1 {
             return equal;
         }
-        let start = self.shutter_param(t, b.offset, |s| s.shutter_offset) as f64 * open;
+        // -1 → the window ends at the frame's time, 0 → centred, 1 → starts at it.
+        let o = self.shutter_param(t, b.offset, |s| s.shutter_offset) as f64;
+        let start = (o - 1.0) / 2.0 * open;
         let i = self.shots.iter().rposition(|s| t >= s.start).unwrap_or(0);
         let looping = self.loop_frames.is_some();
         let lo = match self.shots.get(i) {

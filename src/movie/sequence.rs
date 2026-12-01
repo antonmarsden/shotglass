@@ -251,6 +251,7 @@ pub(super) fn build_sequence(
         let subframes = s.subframes.map(|n| check_subframes(&what, n)).transpose()?;
         let shutter_offset = s
             .shutter_offset
+            .as_ref()
             .map(|o| check_shutter_offset(&what, o))
             .transpose()?;
         let shutter_curve = s

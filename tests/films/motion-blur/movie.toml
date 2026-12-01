@@ -25,7 +25,7 @@ id = "cut"
 scene = "scenes/spin.glsl"
 duration = 1.0
 shutter = 180                 # this shot only: trailing, the streak fading out
-shutter_offset = -1           # behind the bar (weights from open to close)
+shutter_offset = "trailing"   # behind the bar (weights from open to close)
 shutter_curve = [0.1, 0.4, 1]
 
 [[layer]]

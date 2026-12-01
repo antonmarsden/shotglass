@@ -42,7 +42,7 @@ fps = 30                      # or 29.97, or "30000/1001"; frame stepping, iFram
 # loop = "warm"               # ... and feedback buffers carry their state over the seam (0.1.10)
 # subframes = 8                # still/strip/export average 8 sub-frame renders; see docs/motion-blur.md (0.1.13)
 # shutter = 180                 # spread them over half a frame: motion blur (0 = none, default)
-# shutter_offset = -0.5         # centred on the frame (default); -1 trailing, 0 leading
+# shutter_offset = 0            # centred (default); -1 "trailing", 1 "leading", or between
 # shutter_curve = "box"         # "box" (default), "triangle" or weights open → close: [0, 1, 1, 0]
 # working = "linear-hdr"        # float working targets in linear light; see docs/hdr.md (0.1.13)
 # output = "kit/tonemap/agx"    # with linear-hdr: the output transform (default: clamp + sRGB encode)

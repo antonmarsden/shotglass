@@ -1343,7 +1343,7 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
     let dt = 1.0 / 30.0;
     for head in [
         "",
-        "shutter_offset = 0
+        "shutter_offset = \"leading\"
 shutter_curve = [0.2, 1, 0.4]
 ",
     ] {
