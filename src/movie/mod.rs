@@ -3058,7 +3058,6 @@ pub const HEADER_UNIFORMS: &[&str] = &[
     "iShotProgress",
     "iSubframe",
     "iSubframeCount",
-    "iSubframeJitter",
     "iSubframeLens",
     "iSubframePixel",
 ];

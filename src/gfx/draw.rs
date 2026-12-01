@@ -191,13 +191,12 @@ impl Renderer {
         let Some(p) = self.prog(k.scene) else {
             return false;
         };
-        const CLOCKS: [&str; 11] = [
+        const CLOCKS: [&str; 10] = [
             "iTime",
             "iMovieTime",
             "iShotTime",
             "iShotProgress",
             "iSubframe",
-            "iSubframeJitter",
             "iSubframeLens",
             "iSubframePixel",
             "iDate",
@@ -764,10 +763,6 @@ impl Renderer {
             }
             if let Some(l) = p.loc("iSubframeCount") {
                 gl.uniform_1_i32(Some(l), sn);
-            }
-            if let Some(l) = p.loc("iSubframeJitter") {
-                let j = subframe_jitter(sk, sn);
-                gl.uniform_4_f32(Some(l), j[0], j[1], j[2], j[3]);
             }
             // Sample sets (#187): (0.5, 0.5) with one sub-frame, as above.
             let (lens, pixel) = crate::sampling::subframe_samples(self.subframe_seed, sk, sn);

@@ -1788,15 +1788,15 @@ fn linear_to_srgb(l: f64) -> u8 {
 }
 
 /// Sub-frame uniforms (#174): 4 samples; the scene writes iSubframe, iSubframeCount
-/// and iSubframeJitter in thirds, a buffer stores what it saw and a layer shows it on
-/// the right and writes (jitter.wz, count) bottom left.
+/// and (iSubframeLens, iSubframePixel) in thirds, a buffer stores what it saw and a
+/// layer shows it on the right and writes (pixel.yx, count) bottom left.
 const SUBFRAME_MOVIE: &str = "fps = 30\nsubframes = 4\nshutter = 180\n\
      [[shot]]\nid=\"a\"\nscene=\"sub.glsl\"\nduration=1\n\
      [[buffer]]\nid=\"seen\"\nscene=\"seen.glsl\"\nsize=[4, 4]\nformat=\"rgba32f\"\n\
      [[layer]]\nid=\"show\"\nscene=\"show.glsl\"\nchannels=[\"@seen\"]\n";
 
 /// Sub-frame uniforms (#174): a blurred frame is the mean of what each sub-frame k of
-/// N wrote (k, N and `subframe_jitter(k, N)`), the same run to run; without blur the
+/// N wrote (k, N and its `sampling::subframe_samples`), the same run to run; without blur the
 /// values are neutral (0, 1, 0.5); buffers always see one sample.
 pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
     write(
@@ -1805,19 +1805,19 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
             (
                 "sub.glsl",
                 &scene(
-                    "vec4 j = iSubframeJitter;\n  fragColor = uv.x < 1.0 / 3.0\n    ? vec4(float(iSubframe) / 8.0, float(iSubframeCount) / 8.0, j.x, 1.0)\n    : vec4(j.yzw, 1.0);",
+                    "vec4 j = vec4(iSubframeLens, iSubframePixel);\n  fragColor = uv.x < 1.0 / 3.0\n    ? vec4(float(iSubframe) / 8.0, float(iSubframeCount) / 8.0, j.x, 1.0)\n    : vec4(j.yzw, 1.0);",
                 ),
             ),
             (
                 "seen.glsl",
                 &scene(
-                    "fragColor = vec4(float(iSubframe) / 8.0, float(iSubframeCount) / 8.0, iSubframeJitter.x, 1.0);",
+                    "fragColor = vec4(float(iSubframe) / 8.0, float(iSubframeCount) / 8.0, iSubframeLens.x, 1.0);",
                 ),
             ),
             (
                 "show.glsl",
                 &scene(
-                    "fragColor = uv.x > 2.0 / 3.0 ? vec4(texture(iChannel0, vec2(0.5)).rgb, 1.0)\n    : uv.y < 0.5 && uv.x < 1.0 / 3.0 ? vec4(iSubframeJitter.wz, float(iSubframeCount) / 8.0, 1.0)\n    : vec4(0.0);",
+                    "fragColor = uv.x > 2.0 / 3.0 ? vec4(texture(iChannel0, vec2(0.5)).rgb, 1.0)\n    : uv.y < 0.5 && uv.x < 1.0 / 3.0 ? vec4(iSubframePixel.yx, float(iSubframeCount) / 8.0, 1.0)\n    : vec4(0.0);",
                 ),
             ),
         ],
@@ -1846,9 +1846,13 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
         })
     };
     let q = |v: f32| (v * 255.0).round();
+    let n = 9;
+    // The sample sets are per film and frame (#187).
+    let seed = crate::sampling::frame_seed(&m.title, n as i64);
     // Per sub-frame: [left, middle] as written; right is the buffer's (one sample).
     let written = |k: i32, n: i32| -> [[f32; 3]; 2] {
-        let j = crate::gfx::subframe_jitter(k, n);
+        let (lens, pixel) = crate::sampling::subframe_samples(seed, k, n);
+        let j = [lens[0], lens[1], pixel[0], pixel[1]];
         [
             [q(k as f32 / 8.0), q(n as f32 / 8.0), q(j[0])],
             [q(j[1]), q(j[2]), q(j[3])],
@@ -1863,7 +1867,6 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
         }
         Ok(())
     };
-    let n = 9;
     let samples = 4;
     // Sub-frames average in linear light (#179).
     let mut mean = [[0f32; 3]; 2];
@@ -1958,8 +1961,8 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
         bail!("sub-frame 0 of 1 isn't neutral: {one:?}");
     }
     Ok(format!(
-        "jitter of sub-frame 1: {:?}",
-        crate::gfx::subframe_jitter(1, 4)
+        "samples of sub-frame 1: {:?}",
+        crate::sampling::subframe_samples(seed, 1, 4)
     ))
 }
 

@@ -178,43 +178,29 @@ The scene header tells a shader which sub-frame it is drawing, so lens depth of 
 soft shadows and antialiasing jitter can share the motion-blur samples (N renders for
 blur *and* DoF, not N × M):
 
-- `int iSubframe` (0 … N − 1), `int iSubframeCount` (N), `vec4 iSubframeJitter`
-  (each component in [0, 1)), and `#define SG_HAS_SUBFRAME`.
-- **Jitter:** a function of (k, N) only (`gfx::subframe_jitter`): the same values every
-  frame and every run, so no frame-to-frame flicker.
-  - `.xy` is a stratified 2-D set for the frame's N sub-frames: the Hammersley set,
-    point i = ((i + ½)/N, radical inverse of i in base 2 + ½/N). Each of N columns gets
-    exactly one point, and each of N rows does too when N is a power of two. A lens
-    or area light sampled with them has no gaps or clumps, so edges converge faster
-    than with a sequence that doesn't know N. (The first version used a 4-D Kronecker
-    sequence for all four; at 64 sub-frames the Hammersley set leaves about 40% less
-    grain on the `dof` film's defocused edges.)
-  - Sub-frame k takes point `(k · p) mod N`, with p coprime to N and near N/φ, so the
-    lens position isn't a ramp in k. Sample times are an even ramp in k
-    (`blur_offsets`), and a ramp in both would sweep the lens across the aperture as
-    the shutter runs, so moving and defocused edges would line up into patterns.
-  - `.zw` is a 2-D Kronecker (R2) sequence in k, started at 0.5, for anything else per
-    sample (soft shadows, AA).
-  - With one sub-frame all four are 0.5. All four belong to the shader; the engine uses
-    none of them.
-  - **Only the properties are contract:** values in [0, 1), deterministic per (k, N),
-    stratified `.xy`, 0.5 with one sub-frame. The exact values (Hammersley, R2) are not,
-    so a better sequence (e.g. Owen-scrambled Sobol) is a minor change, with re-blessed
-    goldens for films that read it. Per-pixel scrambling, the bigger remaining gain,
-    belongs in the kit and needs only `iSubframe` and `iSubframeCount`.
-  - Shaders should still decorrelate per pixel when using it for a lens (see the user
-    page): the set is the same for every pixel of a frame.
+- `int iSubframe` (0 … N − 1), `int iSubframeCount` (N), the sample sets
+  `vec2 iSubframeLens` and `vec2 iSubframePixel` (#187, below), and
+  `#define SG_HAS_SUBFRAME`.
+- **`iSubframeJitter` (removed in #193).** #174 shipped one `vec4`: `.xy` the N-point
+  Hammersley set, point k·p mod N (p coprime to N near N/φ, so the lens isn't a ramp
+  in shutter time), a function of (k, N) only; `.zw` an R2 (Kronecker) sequence in k.
+  (Its first version used a 4-D Kronecker sequence for all four; at 64 sub-frames the
+  Hammersley set left about 40% less grain on the `dof` film's defocused edges.) #187's
+  `iSubframeLens` is the same lattice with a per-frame shift, and `iSubframePixel`
+  measured as well as `.zw` on `dof` and much better on sharp edges (#193, below), so
+  the samples are named by what they are and the `vec4` went, with no shim (pre-1.0).
+  A compile message that mentions it names the replacements (`shader::remap_log`).
 - **Everything else follows the sample's time** as above: keyframes, cue-driven values,
   `iTime`, transition progress, so focus or aperture pulls during the shutter just work.
 - **Which passes:** everything built on the scene header: shot scenes, layers and comp
   shots, layers and channels (a comp is drawn per sample, so it sees the sample it is
   drawn for). Transitions and blend passes (the transition header) don't get them: they
   mix pictures already drawn for the sample. **Buffers** step once per frame and always
-  see `iSubframe = 0`, `iSubframeCount = 1`, jitter 0.5 (`advance_to` sets the neutral
+  see `iSubframe = 0`, `iSubframeCount = 1`, samples (0.5, 0.5) (`advance_to` sets the neutral
   values around the step, also a `@picture` drawn for a buffer), so their state can't
   depend on output settings; `fold_key` doesn't involve them.
 - **One sample** (`subframes = 1`, the player): `iSubframe = 0`, `iSubframeCount = 1`,
-  jitter (0.5, 0.5, 0.5, 0.5), so a lens shader degrades to a pinhole. Sub-frame 0 of N
+  samples (0.5, 0.5), so a lens shader degrades to a pinhole. Sub-frame 0 of N
   is also centred.
 - **A closed shutter keeps the samples:** `shutter = 0` (film or shot) gives `subframes`
   sub-frames at the frame's own time, so depth of field works with a moving camera and
@@ -222,7 +208,7 @@ blur *and* DoF, not N × M):
   and the lens are separate settings. Before #174 a closed shutter meant one sample.
   Films that don't read them render exactly as before: the uniforms
   are inactive and the passes are unchanged (same goldens).
-- **Reserved names:** `iSubframe`, `iSubframeCount`, `iSubframeJitter`,
+- **Reserved names:** `iSubframe`, `iSubframeCount`,
   `iSubframeLens`, `iSubframePixel` (#187) and `SG_HAS_SUBFRAME` are the engine's; a film's `uniforms.*` entry of one of these names
   (or any other scene-header name, `movie::HEADER_UNIFORMS`) is refused at load, and a
   shader declaring one itself no longer compiles. Contract addition in shotglass 0.1.13 (with motion blur).
@@ -241,7 +227,7 @@ vs time, as mean correlations over frames, plus a shift-invariant check that
 consecutive sub-frames take far-apart points on each axis), and stable per (film,
 frame).
 
-- **Lens:** the N-point Hammersley set, point k·p mod N for sub-frame k (as
+- **Lens:** the N-point Hammersley set, point k·p mod N for sub-frame k (as #174's
   `iSubframeJitter.xy`: a rank-1 lattice with shutter time), with a toroidal shift of
   both coordinates per frame. A toroidal shift keeps the N columns and the lattice; an
   XOR shift of x scrambles the lattice, and on the `dof` film's blurred frames that
@@ -259,8 +245,17 @@ frame).
   shifted Hammersley `iSubframeLens` 1.16 / 0.73 / 0.46. With a pixel jitter as well,
   `iSubframePixel` measured 1.41 / 0.94 / 0.68 against `iSubframeJitter.zw`'s (R2,
   which forms one lattice with the lens and time) 1.37 / 0.92 / 0.63, and a randomly
-  permuted Hammersley pixel set 1.39 / 0.95 / 0.67. A film that prefers the old
-  coupling can still read `.zw`.
+  permuted Hammersley pixel set 1.39 / 0.95 / 0.67.
+- **R2 vs Owen-Sobol for the pixel set, re-measured (#193)** before `iSubframeJitter`
+  went: the same method (RMSE ×255 against the linear-light mean of eight
+  differently titled 64-sub-frame renders, 11 frames at 320×180, each figure the mean
+  over four more titles), with box AA (`floor(fragCoord) + pixel`) on `dof` (lens +
+  pixel) and on a film of hard edges (a spinning star, a moving checker, thin moving
+  lines; pixel + shutter time). At 16 / 32 / 64 sub-frames: `dof` R2 1.30 / 0.83 /
+  0.60, Owen-Sobol 1.28 / 0.86 / 0.60; hard edges R2 3.65 / 1.33 / 0.75, Owen-Sobol
+  1.49 / 0.93 / 0.67. A tie on `dof`, and R2 is much worse on sharp edges (the same
+  points in every pixel, and a lattice with time that lines up with moving edges), so
+  the pixel set stays Owen-Sobol, independent of the lens.
 - **Pixel reconstruction** is the shader's job: the engine never offsets a sub-frame
   in screen space, and every sub-frame has the same weight in the accumulation (or
   the shutter curve's weight, #186). A shader box-filters with
@@ -275,7 +270,7 @@ frame).
 With `subframes = N` every pass would draw N times. A film layer whose scene can't
 change within the frame is drawn at the first sample and reused by the rest: its
 linked program reads no clock (`iTime`, `iMovieTime`, `iShotTime`, `iShotProgress`,
-`iSubframe`, `iSubframeJitter`, `iSubframeLens`, `iSubframePixel`, `iDate`,
+`iSubframe`, `iSubframeLens`, `iSubframePixel`, `iDate`,
 `iChannelTime`, `iMouse`; the driver drops
 unused uniforms), none of its animated uniforms, and no other pass (`@input`,
 `@picture`, a layer, a comp, a buffer). Cue defines and textures are in the program
@@ -288,7 +283,7 @@ layers inside comps.
 ## Tests
 
 - Selftest "sub-frame uniforms…": a blurred frame is the mean of what each sub-frame
-  wrote (k, N, `subframe_jitter(k)`), and a layer's too; identical run to run; the same
+  wrote (k, N, its `iSubframeLens` / `iSubframePixel`), and a layer's too; identical run to run; the same
   with `shutter = 0`; neutral without blur; a buffer sees one sample. Golden
   `tests/films/dof`: a thin lens on `iSubframeLens` with a moving camera, blurred and
   with a closed shutter.

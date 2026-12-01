@@ -109,7 +109,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec2 j = fract(iSubframeLens + pixelHash(uvec2(fragCoord)));
     lens = concentricDisc(j) * APERTURE;
   }
-  // One sample (jitter 0.5): the lens centre, a pinhole.
+  // One sample (iSubframeLens = 0.5): the lens centre, a pinhole.
 #endif
   vec3 focal = ro + rd * (focus / dot(rd, fw));
   vec3 o = ro + rt * lens.x + up * lens.y;
