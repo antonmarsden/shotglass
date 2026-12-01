@@ -2,9 +2,21 @@
 
 use super::*;
 
+/// An item's local time at the frame's own time (#186), for its local time `local` at
+/// the sample being drawn, `offset` after the frame's time: never before the item starts
+/// (a layer that starts within a look-ahead shutter is at its start, not at a negative
+/// time, which a loop comp would wrap to its last frame).
+fn frame_local(local: f32, offset: f32) -> f32 {
+    if offset == 0.0 {
+        local
+    } else {
+        (local - offset).max(0.0)
+    }
+}
+
 impl Renderer {
-    /// Plan sequence `seq` (0: the film; 1 + c: comp c) at `(t, iFrame, footage frame)`,
-    /// its local clock (#74): keys for its needed shots and active layers, and the comp
+    /// Plan sequence `seq` (0: the film; 1 + c: comp c) at `clock`, its local clocks
+    /// (#74, #204): keys for its needed shots and active layers, and the comp
     /// instances they show (pushed to `insts` before their user, memoised by (comp,
     /// time, size, scale)). None when something isn't ready and `blocking` is off.
     #[allow(clippy::too_many_arguments)]
@@ -13,12 +25,18 @@ impl Renderer {
         film: &Movie,
         seq: usize,
         at: At,
-        (t, frame, n): (f32, i32, u64),
+        clock: SeqClock,
         full: (i32, i32),
         scaled: (i32, i32),
         blocking: bool,
         insts: &mut Vec<(InstKey, SeqPlan)>,
     ) -> Option<SeqPlan> {
+        let SeqClock {
+            t,
+            frame,
+            n,
+            offset,
+        } = clock;
         let m = seq_movie(film, seq);
         let base = *self.seq_base.get(seq)?;
         let scale = scaled.0 as f32 / full.0 as f32;
@@ -51,10 +69,10 @@ impl Renderer {
         for &(i, n, local) in &needed {
             let k = self.usable(base + i, blocking, n)?;
             let shot = &m.shots[i];
-            let itime = (
-                shot.scene_time(local),
-                shot.scene_time(self.frame_local(local)),
-            );
+            let itime = ItemTimes {
+                sample: shot.scene_time(local),
+                frame: shot.scene_time(frame_local(local, offset)),
+            };
             let inst = match shot.comp {
                 // Resolved at full size, as a film's picture is into the output: a comp
                 // shot is then exactly the comp rendered as a film.
@@ -98,10 +116,10 @@ impl Renderer {
         for &(j, local) in &active {
             let k = self.usable(base + m.shots.len() + j, blocking, n)?;
             let layer = &m.layers[j];
-            let itime = (
-                layer.scene_time(local),
-                layer.scene_time(self.frame_local(local)),
-            );
+            let itime = ItemTimes {
+                sample: layer.scene_time(local),
+                frame: layer.scene_time(frame_local(local, offset)),
+            };
             let (w, h) = full;
             let lsize = match layer.scale {
                 None => scaled,
@@ -173,7 +191,7 @@ impl Renderer {
         &mut self,
         film: &Movie,
         channels: &[Option<crate::movie::Channel>; N_CHANNELS],
-        itime: (f32, f32),
+        itime: ItemTimes,
         full: (i32, i32),
         scale: f32,
         blocking: bool,
@@ -195,7 +213,10 @@ impl Renderer {
             let i = self.plan_inst(
                 film,
                 *index,
-                (itime.0 + time_offset, itime.1 + time_offset),
+                ItemTimes {
+                    sample: itime.sample + time_offset,
+                    frame: itime.frame + time_offset,
+                },
                 full,
                 scale,
                 dest,
@@ -207,19 +228,8 @@ impl Renderer {
         Some(v)
     }
 
-    /// An item's local time at the frame's own time (#186), for its local time `local`
-    /// at the sample being drawn: never before the item starts (a layer that starts
-    /// within a look-ahead shutter is at its start, not at a negative time, which a
-    /// loop comp would wrap to its last frame).
-    fn frame_local(&self, local: f32) -> f32 {
-        if self.blur_offset == 0.0 {
-            local
-        } else {
-            (local - self.blur_offset).max(0.0)
-        }
-    }
-
-    /// Plan comp `c` shown at comp time `tc.0` (`tc.1` at the frame's own time, #186),
+    /// Plan comp `c` shown at comp time `tc.sample` (`tc.frame` at the frame's own time,
+    /// #186),
     /// drawn at `full` × `scale` (a sized comp: its size at scale 1) into a
     /// `dest`-sized target; its index in `insts`.
     #[allow(clippy::too_many_arguments)]
@@ -227,7 +237,7 @@ impl Renderer {
         &mut self,
         film: &Movie,
         c: usize,
-        (tc, tc_frame): (f32, f32),
+        tc: ItemTimes,
         full: (i32, i32),
         scale: f32,
         dest: (i32, i32),
@@ -239,14 +249,15 @@ impl Renderer {
             Some((cw, ch)) => ((cw as i32, ch as i32), 1.0),
             None => (full, scale),
         };
+        let ItemTimes {
+            sample: tc,
+            frame: tc_frame,
+        } = tc;
         let t = comp.local(tc);
         // Motion blur (#170): every sample shows the frame's comp frame, the comp time
-        // at the frame's own time (through the user's `time_scale`, #186).
-        let tf = if self.blur_offset != 0.0 {
-            comp.local(tc_frame)
-        } else {
-            t
-        };
+        // at the frame's own time (through the user's `time_scale`, #186). A sharp draw
+        // has `tc_frame == tc`, so this is `t` then.
+        let tf = comp.local(tc_frame);
         let key = InstKey {
             comp: c,
             t: t.to_bits(),
@@ -285,20 +296,22 @@ impl Renderer {
             }
         }
         // The comp's own items see the sample-to-frame offset in comp time.
-        let shift = if comp.looping { tc - tc_frame } else { t - tf };
-        let outer = std::mem::replace(&mut self.blur_offset, shift);
+        let offset = if comp.looping { tc - tc_frame } else { t - tf };
         let plan = self.plan_seq(
             film,
             c + 1,
             m.at(t),
-            (t, frame, frame.max(0) as u64),
+            SeqClock {
+                t,
+                frame,
+                n: frame.max(0) as u64,
+                offset,
+            },
             full,
             scaled,
             blocking,
             insts,
-        );
-        self.blur_offset = outer;
-        let plan = plan?;
+        )?;
         insts.push((key, plan));
         Some(insts.len() - 1)
     }

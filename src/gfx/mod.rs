@@ -624,16 +624,9 @@ pub struct Renderer {
     blur_cache: bool,
     /// Tests only (#185 mutation check): count every eligible layer as invariant.
     blur_force_invariant: bool,
-    /// The sub-sample's time minus the frame's (#170), in the clock of the sequence
-    /// being planned (the film's, then a comp's while its sequence is planned, #186):
-    /// items derive their frame's time from it (never before their own start), and
-    /// comps their comp frame (footage, buffers) from that. 0 while buffers step.
-    blur_offset: f32,
-    /// The sub-frame being drawn (#174): (`iSubframe`, `iSubframeCount`); (0, 1) outside
-    /// motion blur and while buffers step.
-    subframe: (i32, i32),
-    /// The sample-set seed of the frame being blurred (#187): `sampling::frame_seed`.
-    subframe_seed: u32,
+    /// The sub-frame being drawn (#174, #187): `SubSample::NEUTRAL` outside motion blur
+    /// and while buffers step.
+    subframe: SubSample,
     generation: u64,
     timer: Option<GpuTimer>,
     /// Portability warnings from assembling the current movie's shaders.
@@ -994,9 +987,7 @@ impl Renderer {
                 blur_layers: vec![],
                 blur_cache: true,
                 blur_force_invariant: false,
-                blur_offset: 0.0,
-                subframe: (0, 1),
-                subframe_seed: 0,
+                subframe: SubSample::NEUTRAL,
                 generation: 0,
                 timer,
                 textures: HashMap::new(),
@@ -2283,6 +2274,64 @@ fn seq_targets(s: SeqTargets) -> Vec<Target> {
     all.extend(s.work);
     all.extend(s.held);
     all.into_iter().flatten().collect()
+}
+
+/// The sub-frame a scene draw belongs to (#174, #187): (`iSubframe`, `iSubframeCount`)
+/// and its sample pair (`iSubframeLens`, `iSubframePixel`), evaluated once per sub-frame
+/// and shared by all its scene draws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SubSample {
+    pub(super) k: i32,
+    pub(super) n: i32,
+    pub(super) lens: [f32; 2],
+    pub(super) pixel: [f32; 2],
+}
+
+impl SubSample {
+    /// One sub-frame: (0, 1) and centred samples.
+    pub(super) const NEUTRAL: SubSample = SubSample {
+        k: 0,
+        n: 1,
+        lens: [0.5; 2],
+        pixel: [0.5; 2],
+    };
+
+    /// Sub-frame `k` of `n` of the frame whose sample-set seed is `seed`.
+    pub(super) fn new(seed: u32, k: i32, n: i32) -> SubSample {
+        let (lens, pixel) = crate::sampling::subframe_samples(seed, k, n);
+        SubSample { k, n, lens, pixel }
+    }
+}
+
+/// A sequence's clocks for one planned draw (#204): `t` drives the picture (the
+/// sample's time: iTime, the timeline, layers, transitions), `frame`/`n` are the
+/// discrete frame it shows (iFrame, footage), and `offset` is the sample's time minus
+/// the frame's own time in this sequence's clock, from which items derive their
+/// reference time (never before their own start) and comps their comp frame
+/// (footage, buffers). `offset` is 0 for a sharp draw and every buffer step.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SeqClock {
+    pub(super) t: f32,
+    pub(super) frame: i32,
+    pub(super) n: u64,
+    pub(super) offset: f32,
+}
+
+/// An item's clocks (#186, #204): its time at the sample being drawn and at the
+/// frame's own time (equal for a sharp draw).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ItemTimes {
+    pub(super) sample: f32,
+    pub(super) frame: f32,
+}
+
+impl ItemTimes {
+    pub(super) fn sharp(t: f32) -> ItemTimes {
+        ItemTimes {
+            sample: t,
+            frame: t,
+        }
+    }
 }
 
 /// A comp drawn this frame (#74): comp `seq - 1` at its local time, drawn at

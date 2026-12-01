@@ -12,7 +12,8 @@
 //! checkpoints are GPU copies (`glBlitFramebuffer`) kept under their own budget.
 
 use super::{
-    INPUT_TEX, LAYER_TEX, PICTURE_TEX, Renderer, SeqPlan, SeqTargets, ShotKeys, Target, Which, hash,
+    INPUT_TEX, ItemTimes, LAYER_TEX, PICTURE_TEX, Renderer, SeqClock, SeqPlan, SeqTargets,
+    ShotKeys, SubSample, Target, Which, hash,
 };
 
 use crate::gfx::Tracked;
@@ -794,13 +795,12 @@ impl Renderer {
         let v = virt(super::seq_movie(film, q), n);
         self.folds[q].playhead = v;
         // Buffers step once per frame, never per sub-frame (#174): they see one sample.
-        // They step at the frame's own time, so a comp a step reads (a channel, an
-        // `after` composite) is at the frame's comp frame, never a sub-frame's (#186).
-        let sub = std::mem::replace(&mut self.subframe, (0, 1));
-        let off = std::mem::replace(&mut self.blur_offset, 0.0);
+        // They step at the frame's own time (their plans pass a zero clock offset), so a
+        // comp a step reads (a channel, an `after` composite) is at the frame's comp
+        // frame, never a sub-frame's (#186).
+        let sub = std::mem::replace(&mut self.subframe, SubSample::NEUTRAL);
         let r = self.advance_buffers(film, q, v, out, blocking);
         self.subframe = sub;
-        self.blur_offset = off;
         r
     }
 
@@ -1331,7 +1331,12 @@ impl Renderer {
                     film,
                     q,
                     at,
-                    (t, rm.min(i32::MAX as u64) as i32, rm),
+                    SeqClock {
+                        t,
+                        frame: rm.min(i32::MAX as u64) as i32,
+                        n: rm,
+                        offset: 0.0,
+                    },
                     size,
                     size,
                     blocking,
@@ -1361,7 +1366,12 @@ impl Renderer {
                 film,
                 q,
                 at,
-                (t, rm.min(i32::MAX as u64) as i32, rm),
+                SeqClock {
+                    t,
+                    frame: rm.min(i32::MAX as u64) as i32,
+                    n: rm,
+                    offset: 0.0,
+                },
                 size,
                 size,
                 blocking,
@@ -1383,7 +1393,7 @@ impl Renderer {
             match self.plan_chans(
                 film,
                 &buf.channels,
-                (local, local),
+                ItemTimes::sharp(local),
                 buf.size.at(out),
                 1.0,
                 blocking,
