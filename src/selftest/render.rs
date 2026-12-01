@@ -1136,6 +1136,21 @@ channels=[\"@still\"]
 id=\"anim\"
 scene=\"anim.glsl\"
 uniforms.uAmp = { keys = [[0.0, 0.0], [1.0, 1.0]] }
+     [[layer]]
+id=\"half\"
+scene=\"still.glsl\"
+scale = 0.5
+uniforms.uTint = [0.9, 0.1, 0.7]
+     [[layer]]
+id=\"late\"
+scene=\"still.glsl\"
+from = 0.38
+uniforms.uTint = [0.1, 0.3, 0.9]
+     [[layer]]
+id=\"cut\"
+scene=\"still.glsl\"
+matte = { source = \"@move\" }
+uniforms.uTint = [1.0, 1.0, 0.2]
 ";
 
 /// Invariant passes (#185): with sub-frames, a layer whose scene can't change within
@@ -1202,45 +1217,58 @@ pub(super) fn invariant_layers(gl: &Gl, dir: &Path) -> Result<String> {
         r.set_readback(true);
         r.set_motion_blur(true);
         let samples = m.blur_offsets(12).len();
-        let grab = |r: &mut Renderer, n: u64| -> Result<(Frame, usize)> {
+        let grab = |r: &mut Renderer, n: u64, scale: f32| -> Result<(Frame, usize)> {
             let before = r.scene_draws;
-            r.render(&m, W, H, &FrameInfo::frame(&m, n), true)
+            let info = FrameInfo {
+                scale,
+                ..FrameInfo::frame(&m, n)
+            };
+            r.render(&m, W, H, &info, true)
                 .ok_or_else(|| anyhow!("nothing rendered"))?;
             let f = r.read_output().ok_or_else(|| anyhow!("no output"))?;
             Ok((f, r.scene_draws - before))
         };
-        // Warm up (compiles, uploads), then frames with the cache on and off.
-        grab(&mut r, 12)?;
+        // Warm up (compiles, uploads), then frames with the cache on and off, at full
+        // and reduced render scale (the cached target is exact-size; the uncached one
+        // is the full-size layer target).
+        grab(&mut r, 12, 1.0)?;
         let mut draws = (0, 0);
-        for n in [12u64, 13, 20] {
+        // Frame 12's shutter is 0.3667..0.4 s: "late" starts at 0.38 s, mid-shutter.
+        for (n, scale) in [(12u64, 1.0), (13, 1.0), (20, 1.0), (12, 0.5), (20, 0.73)] {
             r.set_blur_cache(true);
-            let (on, d_on) = grab(&mut r, n)?;
+            let (on, d_on) = grab(&mut r, n, scale)?;
             r.set_blur_cache(false);
-            let (off, d_off) = grab(&mut r, n)?;
+            let (off, d_off) = grab(&mut r, n, scale)?;
             expect_same(
-                &format!("{mode} frame {n}: cache on vs off"),
+                &format!("{mode} frame {n} at scale {scale}: cache on vs off"),
                 &on,
                 &off,
                 0,
                 0.0,
             )?;
-            draws = (d_on, d_off);
-            // Shot + 4 layers per sample without the cache; the still layer once with it.
-            if d_off != 5 * samples || d_on != 4 * samples + 1 {
+            // The shot and every active layer per sample without the cache; the four
+            // still layers ("still", "half", "late", "cut") once each with it.
+            let late = m
+                .blur_offsets(n)
+                .iter()
+                .filter(|o| m.frame_time_precise(n) + **o >= 0.38)
+                .count();
+            let want_off = 7 * samples + late;
+            let want_on = 4 * samples + 3 + usize::from(late > 0);
+            if (d_on, d_off) != (want_on, want_off) {
                 bail!(
-                    "{mode} frame {n}: {d_on} scene draws with the cache, {d_off} without;                      want {} and {}",
-                    4 * samples + 1,
-                    5 * samples
+                    "{mode} frame {n}: {d_on} scene draws with the cache, {d_off} without;                      want {want_on} and {want_off}"
                 );
             }
+            draws = (d_on, d_off);
         }
         // Mutation check: count the moving layers as invariant and the frame changes.
         r.set_blur_cache(true);
         r.set_blur_force_invariant(true);
-        let (wrong, _) = grab(&mut r, 12)?;
+        let (wrong, _) = grab(&mut r, 12, 1.0)?;
         r.set_blur_force_invariant(false);
         r.set_blur_cache(false);
-        let (right, _) = grab(&mut r, 12)?;
+        let (right, _) = grab(&mut r, 12, 1.0)?;
         if diff(&wrong, &right, 8).1 < 0.001 {
             bail!("{mode}: forcing time-varying layers invariant changed nothing");
         }
