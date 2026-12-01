@@ -2210,12 +2210,21 @@ pub(super) fn subframe_preview(gl: &Gl, dir: &Path) -> Result<String> {
     for (budget, want) in [(0.001f32, 1u32), (1.0e6, 8)] {
         let mut recent: Vec<f32> = vec![];
         let mut reached = false;
-        for i in 0..400u64 {
+        // Bounded by wall time, not a frame count: timer results arrive when the GPU
+        // gets to them, and a busy driver (NVIDIA, late in a full selftest run) can
+        // hold every query in flight for hundreds of quick iterations.
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let mut i = 0u64;
+        while Instant::now() < deadline {
             let n = i % m.frame_count();
+            i += 1;
             let info = FrameInfo::frame(&m, n);
             p.pump(&m, info.t, false);
             p.set_subframe_cap(Some(cap));
             let _ = p.render(&m, W, H, &info, false);
+            // The player presents every frame; flush as a swap would, so the queued
+            // frame (and its timer query) reaches the GPU.
+            unsafe { gl.flush() };
             if let Some(g) = p.gpu_ms() {
                 recent.push(g);
             }
