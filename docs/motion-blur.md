@@ -123,7 +123,8 @@ feedback buffers always see that. Library code that should also work on older en
   sub-frames get points far apart.
 - **Stable per frame:** a function of the film's title, the frame number, the sub-frame
   and the count. The same every run, different from frame to frame (so the remaining
-  grain changes each frame rather than staying fixed) and between films.
+  grain changes each frame rather than staying fixed) and between films with
+  different titles (films without a `title` are all "Untitled" and share sets).
 - (0.5, 0.5) with one sub-frame, and in feedback buffers.
 
 Today the lens set is a randomly shifted Hammersley set, near-optimal for a known 2-D

@@ -233,7 +233,8 @@ blur *and* DoF, not N × M):
 
 `iSubframeLens` and `iSubframePixel` (`vec2`, `sampling::subframe_samples`) are seeded
 by `sampling::frame_seed(title, n)` and keyed by (k, N): deterministic per frame,
-different between frames and films. The contract is the properties
+different between frames and between films with different titles (an untitled film
+is "Untitled"). The contract is the properties
 `sampling::properties` checks (the selftest runs it, unit tests mutate it): values in
 [0, 1), centred with one sub-frame, stratified, decorrelated (lens vs pixel and each
 vs time, as mean correlations over frames, plus a shift-invariant check that
