@@ -335,6 +335,10 @@ const CHECKS: &[Check] = &[
         run: sound_errors,
     },
     Check {
+        name: "audio files: sample k at the soundtrack rate in music, shot sounds and the mix; chunks, streaming, edits, broken files",
+        run: sound_audio_files,
+    },
+    Check {
         name: "export writes every frame and sample, matching still and wav",
         run: export_lossless,
     },

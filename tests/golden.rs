@@ -594,6 +594,19 @@ fn loop_soundtrack() {
     golden_sound("loop", &root().join("tests").join("films").join("loop"));
 }
 
+/// Audio files (#32): a WAV and a FLAC read by the music, a shot sound and the mix,
+/// resampled from 22050 Hz to the 8 kHz the references use.
+#[test]
+fn sampled_soundtrack() {
+    if skip() {
+        return;
+    }
+    golden_sound(
+        "sampled",
+        &root().join("tests").join("films").join("sampled"),
+    );
+}
+
 #[test]
 fn demo_soundtrack() {
     if skip() {

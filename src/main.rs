@@ -3,6 +3,7 @@
 mod anim;
 mod app;
 mod audio;
+mod audiofile;
 mod bundle;
 #[cfg(feature = "webm")]
 mod conform;

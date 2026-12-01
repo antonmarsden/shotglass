@@ -20,6 +20,72 @@ impl Renderer {
         Ok(k)
     }
 
+    /// The audio files (#32) sound passes read, as (name, content key, interleaved
+    /// stereo at the soundtrack rate). Uploads the ones not already on the GPU (once,
+    /// at load: never on the playback path) and frees the rest. Each is bound as
+    /// `sg_audio_<name>` (frames in `sg_audio_<name>_n`) in every sound pass.
+    pub fn set_audio_files(
+        &mut self,
+        files: &[(String, u64, &[f32])],
+    ) -> std::result::Result<(), String> {
+        let r = self.set_audio_files_inner(files);
+        self.audit("set_audio_files");
+        r
+    }
+
+    fn set_audio_files_inner(
+        &mut self,
+        files: &[(String, u64, &[f32])],
+    ) -> std::result::Result<(), String> {
+        // Refuse before touching anything, so a failed edit keeps the files it had.
+        for (name, _, data) in files {
+            let rows = (data.len() / 2).max(1).div_ceil(TRACK_WIDTH);
+            if rows > self.max_texture_size {
+                return Err(format!(
+                    "audio \"{name}\" is too long for one texture on this GPU ({rows} rows of \
+                     {TRACK_WIDTH} samples, max {})",
+                    self.max_texture_size
+                ));
+            }
+        }
+        let gl = self.gl.clone();
+        let mut old = std::mem::take(&mut self.audio_files);
+        let mut new = vec![];
+        let mut result = Ok(());
+        for (name, key, data) in files {
+            if let Some(i) = old.iter().position(|e| e.1 == *key) {
+                let (_, k, t, n) = old.swap_remove(i);
+                new.push((name.clone(), k, t, n));
+                continue;
+            }
+            let frames = data.len() / 2;
+            unsafe {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                gl.active_texture(glow::TEXTURE0);
+                let t = upload_track(&gl, data, self.max_texture_size);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                match t {
+                    Ok(t) => new.push((name.clone(), *key, t, frames)),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+        for (_, _, t, _) in old {
+            unsafe { gl.free_texture(t) };
+        }
+        if result.is_err() {
+            for (_, _, t, _) in new {
+                unsafe { gl.free_texture(t) };
+            }
+        } else {
+            self.audio_files = new;
+        }
+        result
+    }
+
     /// Delete audio programs that aren't in `keep`.
     pub fn retain_audio(&mut self, keep: &[u64]) {
         let drop: Vec<u64> = self
@@ -125,7 +191,22 @@ impl Renderer {
             let mut bindings = AudioSubmit {
                 gl: &gl,
                 input_tex: vec![],
+                file_units: 0,
             };
+            for (k, (name, _, tex, frames)) in self.audio_files.iter().enumerate() {
+                let Some(l) = prog.loc(&format!("sg_audio_{name}")) else {
+                    continue;
+                };
+                let unit = AUDIO_FILE_UNIT + k as u32;
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
+                gl.uniform_1_i32(Some(l), unit as i32);
+                if let Some(l) = prog.loc(&format!("sg_audio_{name}_n")) {
+                    gl.uniform_1_i32(Some(l), *frames as i32);
+                }
+                bindings.file_units = k + 1;
+            }
+            gl.active_texture(glow::TEXTURE0);
             let mut staging = None;
             let t_upload = std::time::Instant::now();
             if let Some((music, sfx, base)) = inputs {

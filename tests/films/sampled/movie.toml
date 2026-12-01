@@ -1,0 +1,27 @@
+# Golden film for audio files (#32, tests/golden.rs): a 0.4 s pluck (22050 Hz mono WAV,
+# and the same as FLAC) played by the music, a shot sound and the mix, resampled to
+# the soundtrack rate. The golden soundtrack is rendered at 8 kHz.
+title = "sampled"
+fps = 30
+
+[audio]
+pluck = "audio/pluck.wav"
+pluck_flac = { file = "audio/pluck.flac" }
+
+[sound]
+music = "music.glsl"   # the pluck at 0.1 s, panned
+mix = "mix.glsl"       # a 250 ms echo, and the FLAC played backwards from 1.0 s
+mix_lookback = 0.3
+
+[[shot]]
+id = "dark"
+scene = "scenes/plain.glsl"
+duration = 0.75
+uniforms.uTint = 0.2
+
+[[shot]]
+id = "light"
+scene = "scenes/plain.glsl"
+duration = 0.75
+sound = "sfx/hit.glsl"   # the pluck at half speed (every other sample twice) from 0.2 s in
+uniforms.uTint = 0.7

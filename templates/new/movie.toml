@@ -18,6 +18,11 @@ music = "music.glsl"      # vec2 mainSound(int samp, float time); time = movie t
 # mix = "mix.glsl"        # optional final pass: vec2 mainMix(int samp, float time)
 volume = 0.8
 
+# Audio files (WAV, FLAC, Ogg Vorbis/Opus; shotglass = "0.1.13"; docs/audio-files.md),
+# read in any sound shader as audio_voice(samp):
+# [audio]
+# voice = "audio/line-01.flac"
+
 [[shot]]
 id = "first"
 scene = "scenes/first.glsl"

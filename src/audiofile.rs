@@ -1,0 +1,530 @@
+//! Audio files for sound shaders (#32): decoding and resampling, CPU side.
+//!
+//! Patent-free / royalty-free codecs only: WAV (PCM and float), FLAC, Ogg Vorbis, and
+//! Ogg Opus (through libopus, with the `webm` feature). Pure-Rust decoders (`hound`,
+//! `claxon`, `lewton`, `ogg`). Every file becomes interleaved stereo f32 at its own rate
+//! (`Pcm`) when the film loads; the soundtrack resamples it to its rate once
+//! (`resample`, a windowed sinc in f64: deterministic) and uploads it once.
+
+use anyhow::{Context, Result, anyhow, bail};
+use std::path::Path;
+use std::sync::Arc;
+
+/// The most decoded sample frames all of a film's audio files may hold together
+/// (about 11.6 minutes at 48 kHz, 256 MB of stereo f32), checked at load.
+pub const MAX_FRAMES: usize = 32 << 20;
+
+/// The most audio files a film may name (texture units 2..10 of a sound pass).
+pub const MAX_FILES: usize = 8;
+
+/// The decoders linked into this build for `[audio]`, with their licences
+/// (`shotglass licenses` lists them for films that have audio files). All
+/// royalty-free formats: no MP3, AAC or other patent-encumbered codecs.
+pub const DECODER_LICENCES: &[(&str, &str)] = &[
+    ("hound (WAV)", "Apache-2.0"),
+    ("claxon (FLAC)", "Apache-2.0"),
+    ("lewton (Vorbis)", "MIT OR Apache-2.0"),
+    ("ogg", "BSD-3-Clause"),
+    #[cfg(feature = "webm")]
+    ("libopus (Opus)", "BSD-3-Clause"),
+];
+
+/// A decoded audio file: interleaved stereo at `rate`.
+#[derive(Clone)]
+pub struct Pcm {
+    pub rate: u32,
+    pub data: Arc<Vec<f32>>,
+    /// The channel count of the file (1 or 2).
+    pub channels: u16,
+    /// sha256 of the file's bytes, first 16 hex digits: what caches key on.
+    pub hash: String,
+}
+
+impl std::fmt::Debug for Pcm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Pcm({} frames at {} Hz, {} ch, {})",
+            self.frames(),
+            self.rate,
+            self.channels,
+            self.hash
+        )
+    }
+}
+
+impl Pcm {
+    pub fn frames(&self) -> usize {
+        self.data.len() / 2
+    }
+}
+
+/// Decode an audio file (format by its contents, not its name).
+pub fn load(path: &Path) -> Result<Pcm> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    decode(&bytes).with_context(|| format!("decoding {}", path.display()))
+}
+
+/// Decode a file's bytes.
+pub fn decode(bytes: &[u8]) -> Result<Pcm> {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let head = |m: &[u8]| bytes.starts_with(m);
+    let (rate, channels, data) = if head(b"RIFF") || head(b"RIFX") || head(b"RF64") {
+        wav(bytes)?
+    } else if head(b"fLaC") {
+        flac(bytes)?
+    } else if head(b"OggS") {
+        ogg(bytes)?
+    } else if head(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
+        bail!(
+            "this looks like MP3 or AAC, which shotglass doesn't read (patent-free codecs \
+             only): convert it to FLAC, Ogg Vorbis, Ogg Opus or WAV"
+        )
+    } else {
+        bail!("not a WAV, FLAC, Ogg Vorbis or Ogg Opus file")
+    };
+    if rate == 0 {
+        bail!("the file says its sample rate is 0");
+    }
+    let data = to_stereo(channels, data)?;
+    if data.iter().any(|x| !x.is_finite()) {
+        bail!("the file has non-finite samples (NaN or infinity)");
+    }
+    Ok(Pcm {
+        rate,
+        data: Arc::new(data),
+        channels,
+        hash,
+    })
+}
+
+/// Mono is copied to both sides; stereo is kept; anything else is refused (for now:
+/// a downmix is a choice the film should make).
+fn to_stereo(channels: u16, d: Vec<f32>) -> Result<Vec<f32>> {
+    match channels {
+        1 => Ok(d.iter().flat_map(|&x| [x, x]).collect()),
+        2 => Ok(d),
+        n => bail!("{n} channels: only mono and stereo files are supported (downmix it first)"),
+    }
+}
+
+fn wav(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    let r = hound::WavReader::new(std::io::Cursor::new(bytes))?;
+    let s = r.spec();
+    let data = match s.sample_format {
+        hound::SampleFormat::Float => r.into_samples::<f32>().collect::<Result<Vec<_>, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1u64 << (s.bits_per_sample - 1)) as f64;
+            r.into_samples::<i32>()
+                .map(|x| x.map(|x| (x as f64 * scale) as f32))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    Ok((s.sample_rate, s.channels, data))
+}
+
+fn flac(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    let mut r = claxon::FlacReader::new(std::io::Cursor::new(bytes))?;
+    let info = r.streaminfo();
+    let scale = 1.0 / (1u64 << (info.bits_per_sample - 1)) as f64;
+    let data = r
+        .samples()
+        .map(|x| x.map(|x| (x as f64 * scale) as f32))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((info.sample_rate, info.channels as u16, data))
+}
+
+fn ogg(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    let mut pr = ogg::PacketReader::new(std::io::Cursor::new(bytes));
+    let first = pr
+        .read_packet()?
+        .ok_or_else(|| anyhow!("an empty Ogg file"))?;
+    if first.data.starts_with(b"\x01vorbis") {
+        vorbis(bytes)
+    } else if first.data.starts_with(b"OpusHead") {
+        opus(bytes)
+    } else {
+        bail!("an Ogg file that is neither Vorbis nor Opus")
+    }
+}
+
+fn vorbis(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    use lewton::inside_ogg::OggStreamReader;
+    use lewton::samples::InterleavedSamples;
+    let mut r = OggStreamReader::new(std::io::Cursor::new(bytes))?;
+    let rate = r.ident_hdr.audio_sample_rate;
+    let channels = r.ident_hdr.audio_channels as u16;
+    let mut data = vec![];
+    while let Some(p) = r.read_dec_packet_generic::<InterleavedSamples<f32>>()? {
+        data.extend_from_slice(&p.samples);
+    }
+    Ok((rate, channels, data))
+}
+
+#[cfg(feature = "webm")]
+fn opus(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    let mut pr = ogg::PacketReader::new(std::io::Cursor::new(bytes));
+    let head = pr
+        .read_packet()?
+        .ok_or_else(|| anyhow!("no OpusHead"))?
+        .data;
+    if head.len() < 19 {
+        bail!("a short OpusHead");
+    }
+    let channels = head[9] as u16;
+    let pre_skip = u16::from_le_bytes([head[10], head[11]]) as usize;
+    let gain_db = i16::from_le_bytes([head[16], head[17]]) as f64 / 256.0;
+    if head[18] != 0 || !(1..=2).contains(&channels) {
+        bail!("{channels} channels: only mono and stereo files are supported (downmix it first)");
+    }
+    pr.read_packet()?.ok_or_else(|| anyhow!("no OpusTags"))?;
+    let ch = if channels == 1 {
+        opus::Channels::Mono
+    } else {
+        opus::Channels::Stereo
+    };
+    let mut dec = opus::Decoder::new(48000, ch)?;
+    let mut buf = vec![0f32; 5760 * channels as usize];
+    let mut data = vec![];
+    let mut last_granule = 0u64;
+    while let Some(p) = pr.read_packet()? {
+        let n = dec.decode_float(&p.data, &mut buf, false)?;
+        data.extend_from_slice(&buf[..n * channels as usize]);
+        if p.last_in_page() {
+            last_granule = p.absgp_page();
+        }
+    }
+    // The end is trimmed to the last granule position; the start by pre-skip.
+    let c = channels as usize;
+    let end = (last_granule as usize).min(data.len() / c);
+    if end < pre_skip {
+        bail!("an Opus stream shorter than its pre-skip");
+    }
+    let g = 10f64.powf(gain_db / 20.0);
+    let data = data[pre_skip * c..end * c]
+        .iter()
+        .map(|&x| (x as f64 * g) as f32)
+        .collect();
+    Ok((48000, channels, data))
+}
+
+#[cfg(not(feature = "webm"))]
+fn opus(_: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    bail!("this build has no Opus decoder (it comes with the `webm` feature): use FLAC or Vorbis")
+}
+
+/// Zero crossings of the resampling filter on each side of the centre.
+const ZEROS: f64 = 32.0;
+
+/// Resample interleaved stereo from `from` Hz to `to` Hz: a Blackman-windowed sinc
+/// (32 zero crossings each side, cutoff 0.97 of the lower Nyquist), every output frame
+/// an f64 dot product of exact rational positions, so the result depends only on the
+/// input and the two rates. Frames past either end of the input read as silence.
+/// `ceil(frames · to / from)` frames out.
+pub fn resample(src: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to {
+        return src.to_vec();
+    }
+    let n = src.len() / 2;
+    let g = gcd(from as u64, to as u64);
+    let (up, down) = (to as u64 / g, from as u64 / g);
+    let out_n = (n as u64 * up).div_ceil(down) as usize;
+    // Cutoff relative to the input's Nyquist.
+    let fc = 0.97 * (to as f64 / from as f64).min(1.0);
+    let half = (ZEROS / fc).ceil() as i64;
+    // Taps for one phase p (output position = idx + p / up input frames).
+    let taps = |p: u64| -> Vec<f64> {
+        let frac = p as f64 / up as f64;
+        let mut t: Vec<f64> = (-half + 1..=half)
+            .map(|k| {
+                let x = k as f64 - frac;
+                let u = x / half as f64;
+                if u.abs() >= 1.0 {
+                    return 0.0;
+                }
+                let w = 0.42
+                    + 0.5 * (std::f64::consts::PI * u).cos()
+                    + 0.08 * (2.0 * std::f64::consts::PI * u).cos();
+                fc * sinc(fc * x) * w
+            })
+            .collect();
+        let s: f64 = t.iter().sum();
+        for v in &mut t {
+            *v /= s;
+        }
+        t
+    };
+    let table: Option<Vec<Vec<f64>>> = (up <= 4096).then(|| (0..up).map(taps).collect());
+    let mut out = vec![0f32; out_n * 2];
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 16);
+    let per = out_n.div_ceil(threads).max(4096);
+    std::thread::scope(|s| {
+        for (ci, part) in out.chunks_mut(per * 2).enumerate() {
+            let table = &table;
+            let taps = &taps;
+            s.spawn(move || {
+                let mut own;
+                for (k, o) in part.chunks_mut(2).enumerate() {
+                    let j = (ci * per + k) as u64;
+                    let pos = j * down;
+                    let (idx, p) = ((pos / up) as i64, pos % up);
+                    let t: &[f64] = match table {
+                        Some(t) => &t[p as usize],
+                        None => {
+                            own = taps(p);
+                            &own
+                        }
+                    };
+                    let (mut l, mut r) = (0f64, 0f64);
+                    for (i, w) in t.iter().enumerate() {
+                        let x = idx - half + 1 + i as i64;
+                        if x >= 0 && (x as usize) < n {
+                            l += w * src[x as usize * 2] as f64;
+                            r += w * src[x as usize * 2 + 1] as f64;
+                        }
+                    }
+                    o[0] = l as f32;
+                    o[1] = r as f32;
+                }
+            });
+        }
+    });
+    out
+}
+
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 {
+        1.0
+    } else {
+        let a = std::f64::consts::PI * x;
+        a.sin() / a
+    }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// Write a 16-bit PCM WAV (tests and selftest fixtures).
+pub fn wav_bytes(rate: u32, channels: u16, samples: &[f32]) -> Vec<u8> {
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut c = std::io::Cursor::new(vec![]);
+    {
+        let mut w = hound::WavWriter::new(&mut c, spec).unwrap();
+        for &x in samples {
+            w.write_sample((x.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                .unwrap();
+        }
+        w.finalize().unwrap();
+    }
+    c.into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wav_mono_becomes_stereo() {
+        let b = wav_bytes(8000, 1, &[0.0, 0.5, -0.5]);
+        let p = decode(&b).unwrap();
+        assert_eq!((p.rate, p.channels, p.frames()), (8000, 1, 3));
+        let q = 16384.0 / 32768.0;
+        assert_eq!(*p.data, vec![0.0, 0.0, q, q, -q, -q]);
+    }
+
+    #[test]
+    fn wav_float_and_stereo() {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 44100,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut c = std::io::Cursor::new(vec![]);
+        {
+            let mut w = hound::WavWriter::new(&mut c, spec).unwrap();
+            for x in [0.25f32, -0.75, 1.5, 0.0] {
+                w.write_sample(x).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let p = decode(&c.into_inner()).unwrap();
+        assert_eq!((p.rate, p.channels), (44100, 2));
+        assert_eq!(*p.data, vec![0.25, -0.75, 1.5, 0.0]);
+    }
+
+    #[test]
+    fn refuses_what_it_cant_read() {
+        let e = |b: &[u8]| format!("{:#}", decode(b).unwrap_err());
+        assert!(e(b"ID3\x04rest").contains("MP3"), "{}", e(b"ID3\x04rest"));
+        assert!(e(b"hello").contains("not a WAV"));
+        // Half a WAV (a header cut short).
+        let b = wav_bytes(8000, 1, &[0.1; 100]);
+        assert!(decode(&b[..20]).is_err());
+        // Three channels.
+        let spec = hound::WavSpec {
+            channels: 3,
+            sample_rate: 8000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut c = std::io::Cursor::new(vec![]);
+        {
+            let mut w = hound::WavWriter::new(&mut c, spec).unwrap();
+            for _ in 0..6 {
+                w.write_sample(0i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        assert!(e(&c.into_inner()).contains("3 channels"));
+    }
+
+    #[test]
+    fn hash_follows_the_bytes() {
+        let a = decode(&wav_bytes(8000, 1, &[0.1, 0.2])).unwrap();
+        let b = decode(&wav_bytes(8000, 1, &[0.1, 0.3])).unwrap();
+        assert_eq!(a.hash.len(), 16);
+        assert_ne!(a.hash, b.hash);
+    }
+
+    fn fixture(name: &str) -> Pcm {
+        load(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/audio")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    /// RMS of a over its length, and of a − b (b resampled to a's rate if needed).
+    fn rms(a: &[f32]) -> f32 {
+        (a.iter().map(|x| x * x).sum::<f32>() / a.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn fixture_files_decode_alike() {
+        // The same 0.4 s pluck (22050 Hz mono, tests/audio, made by ffmpeg from the WAV).
+        let wav = fixture("pluck.wav");
+        assert_eq!((wav.rate, wav.channels, wav.frames()), (22050, 1, 8820));
+        let flac = fixture("pluck.flac");
+        assert_eq!(*flac.data, *wav.data, "FLAC is lossless");
+        let ogg = fixture("pluck.ogg");
+        assert_eq!((ogg.rate, ogg.channels), (22050, 1));
+        assert!(ogg.frames().abs_diff(8820) < 64, "{}", ogg.frames());
+        let n = ogg.frames().min(8820) * 2;
+        let diff: Vec<f32> = ogg.data[..n]
+            .iter()
+            .zip(&wav.data[..n])
+            .map(|(a, b)| a - b)
+            .collect();
+        assert!(
+            rms(&diff) < 0.1 * rms(&wav.data),
+            "Vorbis: {} vs {}",
+            rms(&diff),
+            rms(&wav.data)
+        );
+    }
+
+    #[cfg(feature = "webm")]
+    #[test]
+    fn opus_fixture_decodes_with_pre_skip_and_end_trimmed() {
+        let wav = fixture("pluck.wav");
+        let opus = fixture("pluck.opus");
+        assert_eq!((opus.rate, opus.channels), (48000, 2));
+        // ffmpeg's granule positions give exactly the input length at 48 kHz.
+        assert_eq!(opus.frames(), 8820 * 48000 / 22050);
+        let want = resample(&wav.data, 22050, 48000);
+        // The best alignment within ±1 ms.
+        let best = (-48i64..=48)
+            .map(|lag| {
+                let d: Vec<f32> = (2000..17000)
+                    .flat_map(|i| {
+                        let j = (i as i64 + lag) as usize;
+                        [
+                            opus.data[j * 2] - want[i * 2],
+                            opus.data[j * 2 + 1] - want[i * 2 + 1],
+                        ]
+                    })
+                    .collect();
+                (rms(&d), lag)
+            })
+            .fold((f32::MAX, 0), |a, b| if b.0 < a.0 { b } else { a });
+        // Aligned as decoded (pre-skip dropped), and close at 48 kb/s.
+        assert_eq!(best.1, 0, "Opus is off by {} samples", best.1);
+        assert!(
+            best.0 < 0.3 * rms(&want),
+            "Opus: {best:?} vs {}",
+            rms(&want)
+        );
+    }
+
+    fn sine(rate: u32, hz: f64, n: usize) -> Vec<f32> {
+        (0..n)
+            .flat_map(|i| {
+                let x = (std::f64::consts::TAU * hz * i as f64 / rate as f64).sin() as f32 * 0.5;
+                [x, -x]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resampling_keeps_a_sine() {
+        for (from, to) in [
+            (44100, 48000),
+            (48000, 44100),
+            (22050, 48000),
+            (48000, 8000),
+        ] {
+            let hz = 440.0;
+            let src = sine(from, hz, from as usize / 2);
+            let out = resample(&src, from, to);
+            assert_eq!(
+                out.len() / 2,
+                (src.len() as u64 / 2 * to as u64).div_ceil(from as u64) as usize
+            );
+            let want = sine(to, hz, out.len() / 2);
+            // Away from the ends (the filter reads silence past them).
+            let skip = to as usize / 20;
+            let err = out[skip * 2..out.len() - skip * 2]
+                .iter()
+                .zip(&want[skip * 2..])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(err < 2e-3, "{from} → {to}: max error {err}");
+        }
+    }
+
+    #[test]
+    fn resampling_removes_what_the_new_rate_cant_hold() {
+        // 6 kHz into 8 kHz (Nyquist 4 kHz): gone.
+        let src = sine(48000, 6000.0, 24000);
+        let out = resample(&src, 48000, 8000);
+        let peak = out[800..out.len() - 800]
+            .iter()
+            .fold(0f32, |m, x| m.max(x.abs()));
+        assert!(peak < 1e-3, "{peak}");
+    }
+
+    #[test]
+    fn resampling_is_deterministic_and_identity_at_the_same_rate() {
+        let src = sine(44100, 1000.0, 10000);
+        assert_eq!(resample(&src, 44100, 44100), src);
+        let a = resample(&src, 44100, 48000);
+        let b = resample(&src, 44100, 48000);
+        assert_eq!(a, b);
+        // Odd rates without a phase table agree with themselves too.
+        let c = resample(&src[..2000], 44101, 48000);
+        assert_eq!(c, resample(&src[..2000], 44101, 48000));
+        assert!(c.iter().all(|x| x.is_finite()));
+    }
+}

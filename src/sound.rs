@@ -104,12 +104,38 @@ uniform int iBlockWidth;
 out vec4 shotglass_out;
 ";
 
+/// The GLSL contract for `[audio]` files (#32), in every sound pass of a film that
+/// has any (and nothing at all otherwise, so those films keep their programs):
+/// `vec2 audio_<name>(int samp)` is sample `samp` of the file at the soundtrack rate
+/// (silence outside 0 .. `audio_<name>_frames()`). The comment carries the file's
+/// hash, so an edited file gets new programs and so new cache keys.
+pub fn audio_header(m: &Movie) -> String {
+    let mut s = String::new();
+    for a in &m.audio {
+        let n = &a.name;
+        let hash = a.pcm.as_ref().map_or("", |p| p.hash.as_str());
+        s += &format!(
+            "// [audio] {n} = {hash}
+uniform sampler2D sg_audio_{n};
+uniform int sg_audio_{n}_n;
+int audio_{n}_frames() {{ return sg_audio_{n}_n; }}
+vec2 audio_{n}(int samp) {{
+  if (samp < 0 || samp >= sg_audio_{n}_n) return vec2(0.0);
+  return texelFetch(sg_audio_{n}, ivec2(samp % {w}, samp / {w}), 0).rg;
+}}
+",
+            w = TRACK_WIDTH
+        );
+    }
+    s
+}
+
 const SAMPLE_INDEX: &str =
     "int s = iBlockOffset + int(gl_FragCoord.y) * iBlockWidth + int(gl_FragCoord.x);";
 
 /// The movie-level music shader (`mainSound`, movie time).
 pub fn music_source(d: Dialect, m: &Movie, cues: &str, path: &Path) -> anyhow::Result<Assembled> {
-    Ok(Builder::new(d, &format!("{COMMON}{GLSL_EASE}{cues}"), &m.root)
+    Ok(Builder::new(d, &format!("{COMMON}{GLSL_EASE}{}{cues}", audio_header(m)), &m.root)
         .libraries(&m.libraries)
         .file(path)?
         .footer(&format!(
@@ -124,7 +150,8 @@ pub fn shot_sound_source(d: Dialect, m: &Movie, cues: &str, i: usize) -> anyhow:
     let shot = &m.shots[i];
     let snd = shot.sound.as_ref().expect("shot has a sound");
     let mut header = format!(
-        "{COMMON}{GLSL_EASE}uniform float iShotStart;\nuniform float iShotDuration;\n{cues}"
+        "{COMMON}{GLSL_EASE}{}uniform float iShotStart;\nuniform float iShotDuration;\n{cues}",
+        audio_header(m)
     );
     let mut assign = String::new();
     for (name, a) in &shot.uniforms {
@@ -144,7 +171,11 @@ pub fn shot_sound_source(d: Dialect, m: &Movie, cues: &str, i: usize) -> anyhow:
 /// The final mix shader (`mainMix`, reading `music()` and `sfx()`).
 pub fn mix_source(d: Dialect, m: &Movie, cues: &str, path: &Path) -> anyhow::Result<Assembled> {
     Ok(
-        Builder::new(d, &format!("{COMMON}{GLSL_EASE}{cues}{}", mix_helpers()), &m.root)
+        Builder::new(
+            d,
+            &format!("{COMMON}{GLSL_EASE}{}{cues}{}", audio_header(m), mix_helpers()),
+            &m.root,
+        )
             .libraries(&m.libraries)
             .file(path)?
             .footer(&format!(
@@ -225,6 +256,8 @@ pub struct Soundtrack {
     /// Blocks queued on the GPU by `stream`, keyed like `chunks`.
     in_flight: HashMap<(u64, usize), InFlight>,
     stats: StreamStats,
+    /// `[audio]` files at the soundtrack rate (#32), by (file hash, rate).
+    resampled: HashMap<(String, u32), Arc<Vec<f32>>>,
 }
 
 impl Default for Soundtrack {
@@ -249,6 +282,7 @@ impl Soundtrack {
             rendered: vec![],
             in_flight: HashMap::new(),
             stats: StreamStats::default(),
+            resampled: HashMap::new(),
         }
     }
 
@@ -391,6 +425,7 @@ impl Soundtrack {
         if !errors.is_empty() {
             return Err(errors);
         }
+        self.set_audio_files(r, m, sr)?;
         // The sfx bus depends on each shot track and on the fades (transition timing).
         let mut sfx_parts = vec![hash(&cues)];
         for (i, t) in &shots {
@@ -443,6 +478,50 @@ impl Soundtrack {
         for key in stale {
             r.cancel_audio(self.in_flight.remove(&key).unwrap().ticket);
         }
+        Ok(())
+    }
+
+    /// Resample the film's `[audio]` files to `sr` (once per file and rate: kept
+    /// while the film uses them) and hand them to the renderer.
+    fn set_audio_files(
+        &mut self,
+        r: &mut Renderer,
+        m: &Movie,
+        sr: u32,
+    ) -> Result<(), Vec<ShaderError>> {
+        let err = |what: String, e: String| {
+            vec![ShaderError {
+                what,
+                messages: vec![e],
+            }]
+        };
+        let mut files = vec![];
+        for a in &m.audio {
+            let Some(p) = &a.pcm else {
+                return Err(err(
+                    format!("[audio] {}", a.name),
+                    "the file wasn't loaded".into(),
+                ));
+            };
+            let d = self
+                .resampled
+                .entry((p.hash.clone(), sr))
+                .or_insert_with(|| Arc::new(crate::audiofile::resample(&p.data, p.rate, sr)))
+                .clone();
+            files.push((a.name.clone(), hash(&format!("{} {sr}", p.hash)), d));
+        }
+        let live: HashSet<(String, u32)> = m
+            .audio
+            .iter()
+            .filter_map(|a| a.pcm.as_ref().map(|p| (p.hash.clone(), sr)))
+            .collect();
+        let refs: Vec<(String, u64, &[f32])> = files
+            .iter()
+            .map(|(n, k, d)| (n.clone(), *k, d.as_slice()))
+            .collect();
+        r.set_audio_files(&refs)
+            .map_err(|e| err("[audio]".into(), e))?;
+        self.resampled.retain(|k, _| live.contains(k));
         Ok(())
     }
 

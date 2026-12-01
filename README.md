@@ -93,6 +93,7 @@ The detailed user documentation lives in [`docs/`](docs/):
 - [Linear HDR](docs/hdr.md): `working = "linear-hdr"` and `output`: float working targets in linear light, so highlights brighter than white survive layers, comps and motion blur until one output transform the film names.
 - [Motion blur](docs/motion-blur.md): `subframes` and `shutter` (film or shot): each exported frame the average of several renders of the whole frame, over a shutter for motion blur or at one time for lens effects, so footage, layers and comps blur with no shader changes.
 - [Sound](docs/sound.md): Music, per-shot sound and the mix pass, all synthesised on the GPU in GLSL.
+- [Audio files](docs/audio-files.md): WAV, FLAC, Ogg Vorbis and Ogg Opus files (`[audio]`) that sound shaders and the mix read sample by sample.
 - [Loop films](docs/loop-films.md): Films that play forever (`loop = true`), Shadertoy-style, with a seamless picture and sound.
 - [The player](docs/player.md): The interactive player, avoiding frame drops, and how long films stay fast.
 - [Player control channel](docs/control.md): Driving the player from a script or another program (JSON lines over stdio or TCP): seek, scrub, wait, screenshots, playback stats and a report.

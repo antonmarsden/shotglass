@@ -3602,3 +3602,56 @@ fn uniforms_cannot_reuse_engine_names() {
     )
     .unwrap();
 }
+
+#[test]
+fn audio_files_parse_and_load() {
+    let film = |audio: &str| fixture(&format!("{M}\n[audio]\n{audio}\n"), Path::new("/f"));
+    let m = film("voice = \"audio/voice.flac\"\nhit = { file = \"sfx/hit.wav\" }").unwrap();
+    let names: Vec<_> = m
+        .audio
+        .iter()
+        .map(|a| (a.name.as_str(), a.rel.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [("hit", "sfx/hit.wav"), ("voice", "audio/voice.flac")]
+    );
+    assert_eq!(m.audio[1].path, Path::new("/f/audio/voice.flac"));
+    assert!(m.audio[0].pcm.is_none(), "a bare parse doesn't decode");
+    assert!(
+        m.referenced_files()
+            .contains(&PathBuf::from("/f/sfx/hit.wav"))
+    );
+    assert!(m.contract_warning().unwrap().contains("[audio]"));
+    let err = |a: &str| format!("{:#}", film(a).unwrap_err());
+    assert!(err("2x = \"a.wav\"").contains("GLSL identifier"));
+    assert!(err("x = \"<kit/a.wav>\"").contains("libraries"));
+    assert!(err("x = \"../a.wav\"").contains("[audio] x"));
+    assert!(err("x = { file = \"a.wav\", gain = 2 }").contains("unknown key \"gain\""));
+    assert!(err("x = 3").contains("a path"));
+    let nine: String = (0..9).map(|i| format!("a{i} = \"a{i}.wav\"\n")).collect();
+    assert!(err(&nine).contains("at most 8"));
+    // Without [audio], nothing changes.
+    assert!(fixture(M, Path::new("/f")).unwrap().audio.is_empty());
+
+    // Loading decodes; a missing or broken file refuses the film, naming the entry.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for s in ["a", "b", "c"] {
+        std::fs::write(d.join(format!("{s}.glsl")), "").unwrap();
+    }
+    std::fs::write(
+        d.join("movie.toml"),
+        format!("{M}\n[audio]\nhit = \"hit.wav\"\n"),
+    )
+    .unwrap();
+    let e = format!("{:#}", Movie::load(d).unwrap_err());
+    assert!(e.contains("[audio] hit") && e.contains("hit.wav"), "{e}");
+    let wav = crate::audiofile::wav_bytes(8000, 1, &[0.5; 80]);
+    std::fs::write(d.join("hit.wav"), &wav[..wav.len() - 100]).unwrap();
+    assert!(Movie::load(d).is_err(), "a truncated WAV loads");
+    std::fs::write(d.join("hit.wav"), &wav).unwrap();
+    let m = Movie::load(d).unwrap();
+    let pcm = m.audio[0].pcm.as_ref().unwrap();
+    assert_eq!((pcm.rate, pcm.frames()), (8000, 80));
+}

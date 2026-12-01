@@ -153,6 +153,21 @@ struct MovieFile {
     /// Named comps (#74): `intro = "comps/intro.toml"` or `{ file, size, loop }`.
     #[serde(default)]
     comps: BTreeMap<String, toml::Value>,
+    /// Audio files for sound shaders (#32): `voice = "audio/voice.flac"` or
+    /// `{ file = "…" }`. Read in GLSL as `audio_voice(samp)`.
+    #[serde(default)]
+    audio: BTreeMap<String, toml::Value>,
+}
+
+/// An `[audio]` entry (#32): a file sound shaders and the mix read by sample index.
+#[derive(Clone, Debug)]
+pub struct AudioFile {
+    pub name: String,
+    /// As written, for messages.
+    pub rel: String,
+    pub path: PathBuf,
+    /// The decoded file; filled by `load` (None after a bare `parse`).
+    pub pcm: Option<crate::audiofile::Pcm>,
 }
 
 /// The most sub-frames a film or shot may ask for.
@@ -1511,6 +1526,8 @@ pub struct Movie {
     pub mix: Option<PathBuf>,
     pub mix_lookback: f32,
     pub volume: f32,
+    /// `[audio]` (#32), in name order. Always empty in a comp's own movie.
+    pub audio: Vec<AudioFile>,
     pub shots: Vec<Shot>,
     /// Layers above the picture track, bottom to top.
     pub layers: Vec<Layer>,
@@ -1562,6 +1579,8 @@ impl Movie {
         m.check_case();
         m.check_textures()
             .with_context(|| format!("in {}", m.root.join("movie.toml").display()))?;
+        m.load_audio()
+            .with_context(|| format!("in {}", m.root.join("movie.toml").display()))?;
         Ok(m)
     }
 
@@ -1590,7 +1609,30 @@ impl Movie {
         self.check_case();
         self.check_textures()
             .with_context(|| format!("in {}", self.root.join("movie.toml").display()))?;
+        self.load_audio()
+            .with_context(|| format!("in {}", self.root.join("movie.toml").display()))?;
         Ok(self)
+    }
+
+    /// Decode every `[audio]` file (#32). A missing or broken file refuses the
+    /// version (the player keeps the last working one), and so does going over
+    /// `audiofile::MAX_FRAMES` in all.
+    fn load_audio(&mut self) -> Result<()> {
+        let mut total = 0usize;
+        for a in &mut self.audio {
+            let pcm = crate::audiofile::load(&a.path)
+                .with_context(|| format!("[audio] {} (\"{}\")", a.name, a.rel))?;
+            total += pcm.frames();
+            a.pcm = Some(pcm);
+        }
+        if total > crate::audiofile::MAX_FRAMES {
+            bail!(
+                "[audio]: {total} sample frames in all, more than the {} limit (about 11 \
+                 minutes at 48 kHz); shorten or split the files",
+                crate::audiofile::MAX_FRAMES
+            );
+        }
+        Ok(())
     }
 
     /// Does any shot bind a texture?
@@ -1725,6 +1767,10 @@ impl Movie {
         }
         if self.linear_hdr {
             features.push("working = \"linear-hdr\", which needs shotglass 0.1.13");
+            need = semver::Version::new(0, 1, 13);
+        }
+        if !self.audio.is_empty() {
+            features.push("audio files ([audio]), which need shotglass 0.1.13");
             need = semver::Version::new(0, 1, 13);
         }
         if features.is_empty() {
@@ -2056,6 +2102,7 @@ impl Movie {
     /// the film folder).
     pub fn referenced_files(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = self.music.iter().chain(self.mix.iter()).cloned().collect();
+        v.extend(self.audio.iter().map(|a| a.path.clone()));
         if let Some(o) = &self.output
             && let TransitionKind::File(p) = transition_kind(o)
         {
@@ -2168,6 +2215,7 @@ impl Movie {
         if f.shots.is_empty() {
             bail!("a movie needs at least one [[shot]]");
         }
+        let audio = parse_audio(&f.audio, root)?;
         let mut textures: BTreeMap<String, Channel> = BTreeMap::new();
         for (name, v) in &f.textures {
             let what = format!("[textures] {name}");
@@ -2404,6 +2452,7 @@ impl Movie {
                     mix: None,
                     mix_lookback: 1.0,
                     volume: 1.0,
+                    audio: vec![],
                     shots,
                     layers,
                     buffers,
@@ -2448,6 +2497,7 @@ impl Movie {
                 .and_then(|s| s.mix.as_ref())
                 .map(|p| root.join(p)),
             mix_lookback: f.sound.as_ref().and_then(|s| s.mix_lookback).unwrap_or(1.0),
+            audio,
             shots,
             layers,
             buffers,
@@ -3073,6 +3123,51 @@ fn uniform_name_error(name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// `[audio]` (#32): names are GLSL identifiers (they become `audio_<name>`), values a
+/// film-relative path or `{ file = "…" }`.
+fn parse_audio(t: &BTreeMap<String, toml::Value>, root: &Path) -> Result<Vec<AudioFile>> {
+    if t.len() > crate::audiofile::MAX_FILES {
+        bail!(
+            "[audio]: {} files, at most {} (combine them into fewer files)",
+            t.len(),
+            crate::audiofile::MAX_FILES
+        );
+    }
+    let mut v = vec![];
+    for (name, val) in t {
+        let what = format!("[audio] {name}");
+        if !is_ident(name) {
+            bail!("{what}: the name must be a GLSL identifier (it becomes audio_{name}())");
+        }
+        let file = match val {
+            toml::Value::String(s) => s.clone(),
+            toml::Value::Table(t) => {
+                if let Some(k) = t.keys().find(|k| *k != "file") {
+                    bail!("{what}: unknown key \"{k}\" (only `file`)");
+                }
+                match t.get("file") {
+                    Some(toml::Value::String(s)) => s.clone(),
+                    _ => bail!("{what}: needs `file = \"…\"`"),
+                }
+            }
+            _ => bail!("{what}: a path (\"audio/voice.flac\") or {{ file = \"…\" }}"),
+        };
+        if file.starts_with('<') {
+            bail!(
+                "{what}: audio from libraries isn't supported yet; put the file in the film folder"
+            );
+        }
+        library::check_rel_path(&file).map_err(|e| anyhow!("{what}: {e}"))?;
+        v.push(AudioFile {
+            name: name.clone(),
+            path: root.join(&file),
+            rel: file,
+            pcm: None,
+        });
+    }
+    Ok(v)
 }
 
 fn is_ident(s: &str) -> bool {
