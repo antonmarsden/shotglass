@@ -558,11 +558,16 @@ impl Renderer {
                                 .resize_with(m.layers.len(), Default::default);
                         }
                         let hdr = self.hdr;
+                        // The layout of the target it replaces: exactly the layer's size
+                        // when held, else full size with the layer in the corner (the
+                        // composite then samples it the same way; the Apple Software
+                        // Renderer differed by 1/255 at a render scale of 0.73).
+                        let (aw, ah) = if read.contains(&j) { (lw, lh) } else { (w, h) };
                         let b = &mut self.blur_layers[j];
                         b.used = true;
                         let hit = b.key == Some((k, (lw, lh)));
                         if !hit {
-                            ensure_target(&self.gl, &mut b.target, lw, lh, hdr);
+                            ensure_target(&self.gl, &mut b.target, aw, ah, hdr);
                             b.key = Some((k, (lw, lh)));
                             self.draw_scene(k, &item, local, Which::Cached(j), lw, lh, &info, m);
                         }

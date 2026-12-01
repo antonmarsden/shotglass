@@ -93,7 +93,7 @@ thread_local! {
     pub(super) static FOLD_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
 }
 
-/// `expect_same` for buffer states (and #185's cached vs redrawn layers). On the renderers in `INEXACT_SOUND_RENDERERS` (the
+/// `expect_same` for buffer states. On the renderers in `INEXACT_SOUND_RENDERERS` (the
 /// Apple Software Renderer) the same fold reached by different paths differs by 1/255
 /// from the first frames, and float state compounds it over a long fold (cause unknown;
 /// not the slow-frame strips), so a mismatch is noted, not failed, as for sound. Real

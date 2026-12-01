@@ -1216,6 +1216,10 @@ pub(super) fn invariant_layers(gl: &Gl, dir: &Path) -> Result<String> {
         let mut r = renderer(gl, &m)?;
         r.set_readback(true);
         r.set_motion_blur(true);
+        // One strip: the count follows the GPU timer, so cache on (faster) and off
+        // could otherwise draw in different counts, and the Apple Software Renderer
+        // gives 1/255 differences between strip counts (an engine matter, not #185's).
+        r.set_tiles(Some(1));
         let samples = m.blur_offsets(12).len();
         let grab = |r: &mut Renderer, n: u64, scale: f32| -> Result<(Frame, usize)> {
             let before = r.scene_draws;
@@ -1239,10 +1243,7 @@ pub(super) fn invariant_layers(gl: &Gl, dir: &Path) -> Result<String> {
             let (on, d_on) = grab(&mut r, n, scale)?;
             r.set_blur_cache(false);
             let (off, d_off) = grab(&mut r, n, scale)?;
-            // Exact, except on the Apple Software Renderer (1/255 on a few pixels at
-            // scale 1, as for buffer folds reached by different paths): noted there.
-            expect_fold(
-                gl,
+            expect_same(
                 &format!("{mode} frame {n} at scale {scale}: cache on vs off"),
                 &on,
                 &off,
