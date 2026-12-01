@@ -83,6 +83,12 @@ pub enum Command {
         layer: String,
     },
     ShowAll,
+    /// The sub-frame preview (#176): turn it on or off, and/or set the adaptive cap
+    /// (it keeps adapting from there while playing).
+    Subframes {
+        on: Option<bool>,
+        cap: Option<u32>,
+    },
     Screenshot {
         path: PathBuf,
     },
@@ -119,6 +125,7 @@ impl Command {
             Command::HideLayer { .. } => "hide_layer",
             Command::SoloLayer { .. } => "solo_layer",
             Command::ShowAll => "show_all",
+            Command::Subframes { .. } => "subframes",
             Command::Screenshot { .. } => "screenshot",
             Command::Stats { .. } => "stats",
             Command::Reload => "reload",
@@ -770,6 +777,13 @@ mod tests {
             }
         );
         assert_eq!(cmd(r#"{"cmd":"stats"}"#), Command::Stats { reset: false });
+        assert_eq!(
+            cmd(r#"{"cmd":"subframes","on":true}"#),
+            Command::Subframes {
+                on: Some(true),
+                cap: None
+            }
+        );
         assert!(parse_line("  # a comment").unwrap().is_none());
         assert!(parse_line("// another").unwrap().is_none());
         assert!(parse_line("").unwrap().is_none());

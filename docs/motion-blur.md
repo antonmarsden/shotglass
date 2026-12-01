@@ -162,9 +162,33 @@ between GPUs), and map to a disc (e.g. Shirley–Chiu's concentric map) for roun
 
 ## Where it applies
 
-`shotglass still`, `strip` and `export` (WebM, ffmpeg and PNG) render the blur.
-**The player shows the film without blur**: it renders once per film frame and never
-waits, and `subframes` × the work wouldn't fit. Use `shotglass still` or `strip` to look
-at blurred frames. `shotglass quality` measures the unblurred picture for now.
+`shotglass still`, `strip` and `export` (WebM, ffmpeg and PNG) render the blur with the
+film's full sub-frame count. `shotglass quality` measures the unblurred picture for now.
+
+**The player shows the film without blur unless you turn on the sub-frame preview**
+(#176): press B or tick "sub-frames" in the Performance panel. It's a preview setting,
+like muted layers: `still`, `strip` and `export` always use the film's count.
+
+- **Paused** (and idle for a moment), the player draws the film's full count, so the
+  frame matches `still`.
+- **Playing or scrubbing**, the count adapts to the GPU budget (one film frame of GPU
+  time, as for the render scale; GPU time only, compiles and sound don't count). If a
+  frame's sub-frames take over 90% of the budget, the count is halved (several times at
+  once if needed) to fit 80%. **Sub-frames go first:** the render scale drops only once
+  the preview is down to one sub-frame, and it comes back first: the count doubles
+  again only at full resolution, one step at a time, and only when the doubled count is
+  predicted under 60% of the budget. Between 60% and 90% nothing moves, so the count
+  doesn't flicker.
+- A lower count halves frame n's (8 → 4 → 2 → 1; 6 → 3 → 1), keeping its shutter,
+  offset, curve and cut resampling, and the sample sets (`iSubframeLens`,
+  `iSubframePixel`) for that count. One sub-frame is the unblurred frame. So a preview
+  frame can differ from the export's; while it does, the transport shows "sub-frames
+  4/8".
+- The stats show the count drawn and the film's (`subframes` on the control channel).
+  Without a GPU timer the preview draws one sub-frame while playing.
+
+Rough cost: a frame's GPU time × the count (layers that can't change within a frame
+are drawn once, #185). The demo at 1920×1080 on an RTX 3060 fits 8 at 30 fps; heavy
+shots and the `dof` film's 64 drop to fewer while playing.
 
 See [the design note](design/motion-blur.md) for why it works this way.

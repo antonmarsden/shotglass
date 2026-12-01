@@ -293,7 +293,12 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   plans frame n (iFrame, footage, buffer state; comps at the comp time of the frame's own time: the user's
   local time minus `blur_offset`, never before its start, through its `time_scale`, #186); buffers step once per frame
   and read `@picture` sharp. A shot's `shutter` / `subframes` override the film's for the
-  whole frame (`Movie::shutter_at`, interpolated over a transition; `subframes_at`, the larger over one; shutter 0 = all sub-frames at the frame's time, #174). The player never sets it. One sub-frame everywhere is None (`Movie::subframes`), and a one-sub-frame frame takes the old path.
+  whole frame (`Movie::shutter_at`, interpolated over a transition; `subframes_at`, the larger over one; shutter 0 = all sub-frames at the frame's time, #174). The player sets it only for its sub-frame preview (#176, B; preview-only like hidden layers): `set_subframe_cap`
+  halves frame n's count down to the cap (`Movie::blur_samples_capped`; one sub-frame = the unblurred path), the
+  cap adapting to GPU time in `app::next_subframes` (lowered before the render scale, raised after it, 60–90%
+  hysteresis; full count when paused idle). A blurred frame is timed as one query (`GpuTimer::begin_frame`; strips
+  use time per sub-frame). Headless renders never set a cap; selftest "motion blur: the player's sub-frame
+  preview…" pins caps vs the film's frame, the fold, and the controller playing non-blocking. One sub-frame everywhere is None (`Movie::subframes`), and a one-sub-frame frame takes the old path.
   Invariant layers (#185): within a blurred frame, a film layer whose linked program reads no
   clock uniform, no animated uniform and no pass (`@…`) is drawn once (`Which::Cached`, keyed by
   its `ShotKeys` and size, per frame only) and its opacity still composited per sample; the

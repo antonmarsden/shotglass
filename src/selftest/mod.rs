@@ -67,6 +67,10 @@ const CHECKS: &[Check] = &[
         run: invariant_layers,
     },
     Check {
+        name: "motion blur: the player's sub-frame preview adapts its count (#176)",
+        run: subframe_preview,
+    },
+    Check {
         name: "linear-hdr: a value over 1 survives layer, comp, accumulation and output",
         run: linear_hdr,
     },

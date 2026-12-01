@@ -603,6 +603,13 @@ pub struct Renderer {
     /// Average a `motion_blur` film's frames over its shutter (#170, `set_motion_blur`);
     /// headless renders turn it on, the player leaves it off.
     motion_blur: bool,
+    /// The player's sub-frame preview (#176, `set_subframe_cap`): at most this many
+    /// sub-frames per blurred frame (the film's count halved until it fits); None =
+    /// the film's count. Headless renders never set it.
+    subframe_cap: Option<u32>,
+    /// (sub-frames drawn, the film's count) for the last frame `render` finished
+    /// (#176); (1, the count) with blur off, (1, 1) for a film without sub-frames.
+    last_subframes: (u32, u32),
     /// The float target sub-frame samples accumulate in (#170); freed when unused.
     accum: Option<Target>,
     /// Invariant layer scenes (#185), per film layer: drawn at a blurred frame's first
@@ -969,6 +976,8 @@ impl Renderer {
                 flip_output: false,
                 out_flipped: false,
                 motion_blur: false,
+                subframe_cap: None,
+                last_subframes: (1, 1),
                 accum: None,
                 blur_layers: vec![],
                 blur_cache: true,
@@ -1031,6 +1040,19 @@ impl Renderer {
     /// (the default, and the player), every film renders as if it had no blur.
     pub fn set_motion_blur(&mut self, on: bool) {
         self.motion_blur = on;
+    }
+
+    /// The player's sub-frame preview (#176): draw at most `cap` sub-frames per blurred
+    /// frame (frame n's count halved until it fits, `Movie::blur_samples_capped`);
+    /// None draws the film's count. Preview only: export, still and strip never set it.
+    pub fn set_subframe_cap(&mut self, cap: Option<u32>) {
+        self.subframe_cap = cap;
+    }
+
+    /// (sub-frames drawn, the film's count) for the last frame `render` returned
+    /// (#176): (1, the film's count) with blur off, (1, 1) for a film without sub-frames.
+    pub fn last_subframes(&self) -> (u32, u32) {
+        self.last_subframes
     }
 
     /// Reuse layer scenes that can't change within a blurred frame (#185; default on).
@@ -1859,12 +1881,14 @@ impl Renderer {
 
     fn poll_timer(&mut self) {
         let gl = self.gl.clone();
-        if let Some(ms) = self.timer.as_mut().and_then(|t| t.poll(&gl)) {
-            // Keep each strip under ~100 ms of GPU time.
-            let per_tile = ms / self.tiles as f32;
-            let off = per_tile > 100.0 || (self.tiles > 1 && ms < 50.0 * self.tiles as f32);
+        if let Some((ms, renders)) = self.timer.as_mut().and_then(|t| t.poll(&gl)) {
+            // Keep each strip under ~100 ms of GPU time (a blurred frame's strips are
+            // per sub-frame, #176).
+            let one = ms / renders as f32;
+            let per_tile = one / self.tiles as f32;
+            let off = per_tile > 100.0 || (self.tiles > 1 && one < 50.0 * self.tiles as f32);
             if off && !self.tiles_pinned {
-                self.tiles = ((ms / 100.0).ceil() as u32).clamp(1, 64);
+                self.tiles = ((one / 100.0).ceil() as u32).clamp(1, 64);
             }
             self.gpu_samples.push_back(ms);
             if self.gpu_samples.len() > 16 {
@@ -2162,7 +2186,12 @@ impl Drop for Renderer {
                 if t.active.is_some() {
                     self.gl.end_query(glow::TIME_ELAPSED);
                 }
-                for q in t.free.into_iter().chain(t.pending).chain(t.active) {
+                for q in t
+                    .free
+                    .into_iter()
+                    .chain(t.pending.into_iter().map(|p| p.0))
+                    .chain(t.active)
+                {
                     self.gl.free_query(q);
                 }
             }
@@ -2506,9 +2535,14 @@ fn query_u64(gl: &glow::Context, q: glow::Query, pname: u32) -> u64 {
 
 /// GPU time per frame from GL_TIME_ELAPSED queries (results arrive a few frames late).
 struct GpuTimer {
-    pending: std::collections::VecDeque<glow::Query>,
+    /// Queries in flight, each with the number of renders it timed (#176: a blurred
+    /// frame is timed as one, its sub-frames inside).
+    pending: std::collections::VecDeque<(glow::Query, u32)>,
     free: Vec<glow::Query>,
     active: Option<glow::Query>,
+    /// A whole blurred frame is being timed (#176): `begin`/`end` from the frame's
+    /// renders are ignored until `end_frame`.
+    frame: bool,
 }
 
 impl GpuTimer {
@@ -2521,30 +2555,54 @@ impl GpuTimer {
             free: queries,
             pending: Default::default(),
             active: None,
+            frame: false,
         })
     }
     fn begin(&mut self, gl: &glow::Context) {
+        if self.frame {
+            return;
+        }
         if let Some(q) = self.free.pop() {
             unsafe { gl.begin_query(glow::TIME_ELAPSED, q) };
             self.active = Some(q);
         }
     }
     fn end(&mut self, gl: &glow::Context) {
+        if !self.frame {
+            self.finish(gl, Some(1));
+        }
+    }
+    /// Time a whole blurred frame as one (#176): one query around all its sub-frames.
+    fn begin_frame(&mut self, gl: &glow::Context) {
+        self.begin(gl);
+        self.frame = true;
+    }
+    /// End `begin_frame`'s query: kept (`Some(renders)`, the sub-frames drawn) or, for a
+    /// frame that wasn't finished, dropped unread (a partial time would mislead).
+    fn end_frame(&mut self, gl: &glow::Context, renders: Option<u32>) {
+        self.frame = false;
+        self.finish(gl, renders);
+    }
+    fn finish(&mut self, gl: &glow::Context, renders: Option<u32>) {
         if let Some(q) = self.active.take() {
             unsafe { gl.end_query(glow::TIME_ELAPSED) };
-            self.pending.push_back(q);
+            match renders {
+                Some(r) => self.pending.push_back((q, r.max(1))),
+                None => self.free.push(q),
+            }
         }
     }
     /// The newest result that arrived since the last poll, if any.
-    fn poll(&mut self, gl: &glow::Context) -> Option<f32> {
+    /// (ms, renders timed) of the newest result that arrived since the last poll.
+    fn poll(&mut self, gl: &glow::Context) -> Option<(f32, u32)> {
         let mut fresh = None;
-        while let Some(&q) = self.pending.front() {
+        while let Some(&(q, r)) = self.pending.front() {
             let ready = query_u64(gl, q, glow::QUERY_RESULT_AVAILABLE) != 0;
             if !ready {
                 break;
             }
             let ns = query_u64(gl, q, glow::QUERY_RESULT);
-            fresh = Some(ns as f32 / 1.0e6);
+            fresh = Some((ns as f32 / 1.0e6, r));
             self.pending.pop_front();
             self.free.push(q);
         }
