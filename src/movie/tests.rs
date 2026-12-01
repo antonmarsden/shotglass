@@ -3628,3 +3628,127 @@ fn uniforms_cannot_reuse_engine_names() {
     )
     .unwrap();
 }
+
+#[test]
+fn audio_files_parse_and_load() {
+    let film = |audio: &str| fixture(&format!("{M}\n[audio]\n{audio}\n"), Path::new("/f"));
+    let m = film("voice = \"audio/voice.flac\"\nhit = { file = \"sfx/hit.wav\" }").unwrap();
+    let names: Vec<_> = m
+        .audio
+        .iter()
+        .map(|a| (a.name.as_str(), a.rel.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [("hit", "sfx/hit.wav"), ("voice", "audio/voice.flac")]
+    );
+    assert_eq!(m.audio[1].path, Path::new("/f/audio/voice.flac"));
+    assert!(m.audio[0].pcm.is_none(), "a bare parse doesn't decode");
+    assert!(
+        m.referenced_files()
+            .contains(&PathBuf::from("/f/sfx/hit.wav"))
+    );
+    assert!(m.contract_warning().unwrap().contains("[audio]"));
+    let err = |a: &str| format!("{:#}", film(a).unwrap_err());
+    assert!(err("2x = \"a.wav\"").contains("GLSL identifier"));
+    assert!(err("x = \"<kit/a.wav>\"").contains("libraries"));
+    assert!(err("x = \"../a.wav\"").contains("[audio] x"));
+    assert!(err("x = { file = \"a.wav\", gain = 2 }").contains("unknown key \"gain\""));
+    assert!(err("x = 3").contains("a path"));
+    let many: String = (0..257).map(|i| format!("a{i} = \"a{i}.wav\"\n")).collect();
+    assert!(err(&many).contains("at most 256"));
+    let lots: String = (0..256).map(|i| format!("a{i} = \"a{i}.wav\"\n")).collect();
+    assert_eq!(film(&lots).unwrap().audio.len(), 256);
+    assert!(err("x = \"a.wav\"\nx_frames = \"b.wav\"").contains("audio_x_frames"));
+    film("x = \"a.wav\"\nx_n = \"b.wav\"\ny_frames = \"c.wav\"").unwrap();
+    // Without [audio], nothing changes.
+    assert!(fixture(M, Path::new("/f")).unwrap().audio.is_empty());
+
+    // Loading decodes; a missing or broken file refuses the film, naming the entry.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for s in ["a", "b", "c"] {
+        std::fs::write(d.join(format!("{s}.glsl")), "").unwrap();
+    }
+    std::fs::write(
+        d.join("movie.toml"),
+        format!("{M}\n[audio]\nhit = \"hit.wav\"\n"),
+    )
+    .unwrap();
+    let e = format!("{:#}", Movie::load(d).unwrap_err());
+    assert!(e.contains("[audio] hit") && e.contains("hit.wav"), "{e}");
+    let wav = crate::audiofile::wav_bytes(8000, 1, &[0.5; 80]);
+    std::fs::write(d.join("hit.wav"), &wav[..wav.len() - 100]).unwrap();
+    assert!(Movie::load(d).is_err(), "a truncated WAV loads");
+    std::fs::write(d.join("hit.wav"), &wav).unwrap();
+    let m = Movie::load(d).unwrap();
+    let pcm = m.audio[0].pcm.as_ref().unwrap();
+    assert_eq!((pcm.rate, pcm.frames()), (8000, 80));
+}
+
+#[test]
+fn unread_audio_files_are_warned_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let wav = crate::audiofile::wav_bytes(8000, 1, &[0.5; 8]);
+    for f in ["a", "b", "c", "e", "f", "g"] {
+        std::fs::write(d.join(format!("{f}.wav")), &wav).unwrap();
+    }
+    let files = [
+        (
+            "s.glsl",
+            "void mainImage(out vec4 c, in vec2 f) { c = vec4(1.0); }\n",
+        ),
+        // a: read directly; c: only its length; f: through an include; g: only in a
+        // comment (counts: a commented-out read doesn't warn); b: never read.
+        (
+            "music.glsl",
+            "#include \"lib/play.glsl\"\n// audio_g(samp) for later\nvec2 mainSound(int samp, float time) {\n  return audio_a(samp) * float(audio_c_frames()) + play(samp);\n}\n",
+        ),
+        ("lib/play.glsl", "vec2 play(int s) { return audio_f(s); }\n"),
+        // e: only in a shot's sound.
+        (
+            "hit.glsl",
+            "vec2 mainSound(int samp, float time) { return audio_e(samp); }\n",
+        ),
+    ];
+    for (f, text) in files {
+        std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.join(f), text).unwrap();
+    }
+    let toml = |audio: &str| {
+        format!(
+            "[sound]\nmusic = \"music.glsl\"\n[[shot]]\nid = \"x\"\nscene = \"s.glsl\"\nduration = 1\nsound = \"hit.glsl\"\n[audio]\n{audio}"
+        )
+    };
+    let all = "a = \"a.wav\"\nb = \"b.wav\"\nc = \"c.wav\"\ne = \"e.wav\"\nf = \"f.wav\"\ng = \"g.wav\"\n";
+    std::fs::write(d.join("movie.toml"), toml(all)).unwrap();
+    let m = Movie::load(d).unwrap();
+    let audio: Vec<&String> = m
+        .warnings
+        .iter()
+        .filter(|w| w.contains("[audio]"))
+        .collect();
+    assert_eq!(audio.len(), 1, "{audio:?}");
+    assert!(audio[0].starts_with("[audio] b isn't read"), "{}", audio[0]);
+    // A name that is a prefix of a read one isn't read by it.
+    std::fs::write(d.join("movie.toml"), toml("a_x = \"a.wav\"\na = \"a.wav\"\nc = \"c.wav\"\ne = \"e.wav\"\nf = \"f.wav\"\ng = \"g.wav\"\n")).unwrap();
+    let m = Movie::load(d).unwrap();
+    assert!(
+        m.warnings
+            .iter()
+            .any(|w| w.starts_with("[audio] a_x isn't read")),
+        "{:?}",
+        m.warnings
+    );
+    // A source that can't be assembled (a missing include) judges nothing here.
+    std::fs::remove_file(d.join("lib/play.glsl")).unwrap();
+    std::fs::write(d.join("movie.toml"), toml(all)).unwrap();
+    if let Ok(m) = Movie::load(d) {
+        assert!(
+            !m.warnings.iter().any(|w| w.contains("[audio]")),
+            "{:?}",
+            m.warnings
+        );
+    }
+}

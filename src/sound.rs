@@ -104,12 +104,92 @@ uniform int iBlockWidth;
 out vec4 shotglass_out;
 ";
 
+/// The GLSL contract for `[audio]` files (#32), in every sound pass of a film that
+/// has any (and nothing at all otherwise, so those films keep their programs):
+/// `vec2 audio_<name>(int samp)` is sample `samp` of the file at the soundtrack rate
+/// (silence outside 0 .. `audio_<name>_frames()`). The comment carries the file's
+/// hash, so an edited file gets new programs and so new cache keys.
+pub fn audio_header(m: &Movie) -> String {
+    if m.audio.is_empty() {
+        return String::new();
+    }
+    // All files are packed into one texture; each has its start and length.
+    let mut s = format!(
+        "uniform sampler2D sg_audio;
+vec2 sg_audio_fetch(int start, int frames, int samp) {{
+  if (samp < 0 || samp >= frames) return vec2(0.0);
+  int i = start + samp;
+  return texelFetch(sg_audio, ivec2(i % {w}, i / {w}), 0).rg;
+}}
+",
+        w = TRACK_WIDTH
+    );
+    for a in &m.audio {
+        let n = &a.name;
+        let hash = a.pcm.as_ref().map_or("", |p| p.hash.as_str());
+        s += &format!(
+            "// [audio] {n} = {hash}
+uniform int sg_audiooff_{n};
+uniform int sg_audiolen_{n};
+int audio_{n}_frames() {{ return sg_audiolen_{n}; }}
+vec2 audio_{n}(int samp) {{ return sg_audio_fetch(sg_audiooff_{n}, sg_audiolen_{n}, samp); }}
+"
+        );
+    }
+    s
+}
+
+/// `[audio]` entries no sound shader reads (#32), for a warning like `[textures]`'
+/// "isn't used". A file counts as read when `audio_<name>` or `audio_<name>_frames`
+/// appears as a word in an assembled music, shot sound or mix source (includes and
+/// libraries too; comments count, so a commented-out read doesn't warn). None when a
+/// source can't be assembled: that is reported elsewhere, and nothing can be judged.
+pub fn unused_audio(m: &Movie) -> Option<Vec<String>> {
+    if m.audio.is_empty() {
+        return Some(vec![]);
+    }
+    let d = Dialect::BASELINE;
+    let cues = m.cue_defines();
+    let header = audio_header(m);
+    let mut sources = vec![];
+    if let Some(p) = &m.music {
+        sources.push(music_source(d, m, &cues, p).ok()?);
+    }
+    for (i, shot) in m.shots.iter().enumerate() {
+        if shot.sound.is_some() {
+            sources.push(shot_sound_source(d, m, &cues, i).ok()?);
+        }
+    }
+    if let Some(p) = &m.mix {
+        sources.push(mix_source(d, m, &cues, p).ok()?);
+    }
+    let mut words = HashSet::new();
+    for src in &sources {
+        let text = src.text.replace(&header, "");
+        words.extend(
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|w| w.starts_with("audio_"))
+                .map(str::to_string),
+        );
+    }
+    Some(
+        m.audio
+            .iter()
+            .filter(|a| {
+                !words.contains(&format!("audio_{}", a.name))
+                    && !words.contains(&format!("audio_{}_frames", a.name))
+            })
+            .map(|a| a.name.clone())
+            .collect(),
+    )
+}
+
 const SAMPLE_INDEX: &str =
     "int s = iBlockOffset + int(gl_FragCoord.y) * iBlockWidth + int(gl_FragCoord.x);";
 
 /// The movie-level music shader (`mainSound`, movie time).
 pub fn music_source(d: Dialect, m: &Movie, cues: &str, path: &Path) -> anyhow::Result<Assembled> {
-    Ok(Builder::new(d, &format!("{COMMON}{GLSL_EASE}{cues}"), &m.root)
+    Ok(Builder::new(d, &format!("{COMMON}{GLSL_EASE}{}{cues}", audio_header(m)), &m.root)
         .libraries(&m.libraries)
         .file(path)?
         .footer(&format!(
@@ -124,7 +204,8 @@ pub fn shot_sound_source(d: Dialect, m: &Movie, cues: &str, i: usize) -> anyhow:
     let shot = &m.shots[i];
     let snd = shot.sound.as_ref().expect("shot has a sound");
     let mut header = format!(
-        "{COMMON}{GLSL_EASE}uniform float iShotStart;\nuniform float iShotDuration;\n{cues}"
+        "{COMMON}{GLSL_EASE}{}uniform float iShotStart;\nuniform float iShotDuration;\n{cues}",
+        audio_header(m)
     );
     let mut assign = String::new();
     for (name, a) in &shot.uniforms {
@@ -144,7 +225,11 @@ pub fn shot_sound_source(d: Dialect, m: &Movie, cues: &str, i: usize) -> anyhow:
 /// The final mix shader (`mainMix`, reading `music()` and `sfx()`).
 pub fn mix_source(d: Dialect, m: &Movie, cues: &str, path: &Path) -> anyhow::Result<Assembled> {
     Ok(
-        Builder::new(d, &format!("{COMMON}{GLSL_EASE}{cues}{}", mix_helpers()), &m.root)
+        Builder::new(
+            d,
+            &format!("{COMMON}{GLSL_EASE}{}{cues}{}", audio_header(m), mix_helpers()),
+            &m.root,
+        )
             .libraries(&m.libraries)
             .file(path)?
             .footer(&format!(
@@ -225,6 +310,8 @@ pub struct Soundtrack {
     /// Blocks queued on the GPU by `stream`, keyed like `chunks`.
     in_flight: HashMap<(u64, usize), InFlight>,
     stats: StreamStats,
+    /// `[audio]` files at the soundtrack rate (#32), by (file hash, rate).
+    resampled: HashMap<(String, u32), Arc<Vec<f32>>>,
 }
 
 impl Default for Soundtrack {
@@ -249,6 +336,7 @@ impl Soundtrack {
             rendered: vec![],
             in_flight: HashMap::new(),
             stats: StreamStats::default(),
+            resampled: HashMap::new(),
         }
     }
 
@@ -295,9 +383,8 @@ impl Soundtrack {
                 .as_ref()
                 .is_some_and(|p| (p.sr, p.total, p.wrap) != (sr, total, wrap))
         {
-            self.cancel_all(r);
+            self.release(r);
             *self = Self::with_chunk(self.chunk_size);
-            r.retain_audio(&[]);
         }
         result
     }
@@ -391,6 +478,7 @@ impl Soundtrack {
         if !errors.is_empty() {
             return Err(errors);
         }
+        self.set_audio_files(r, m, sr)?;
         // The sfx bus depends on each shot track and on the fades (transition timing).
         let mut sfx_parts = vec![hash(&cues)];
         for (i, t) in &shots {
@@ -446,6 +534,54 @@ impl Soundtrack {
         Ok(())
     }
 
+    /// Resample the film's `[audio]` files to `sr` (once per file and rate: kept
+    /// while the film uses them) and hand them to the renderer.
+    fn set_audio_files(
+        &mut self,
+        r: &mut Renderer,
+        m: &Movie,
+        sr: u32,
+    ) -> Result<(), Vec<ShaderError>> {
+        let err = |what: String, e: String| {
+            vec![ShaderError {
+                what,
+                messages: vec![e],
+            }]
+        };
+        let mut files = vec![];
+        for a in &m.audio {
+            let Some(p) = &a.pcm else {
+                return Err(err(
+                    format!("[audio] {}", a.name),
+                    "the file wasn't loaded".into(),
+                ));
+            };
+            let d = self
+                .resampled
+                .entry((p.hash.clone(), sr))
+                .or_insert_with(|| Arc::new(crate::audiofile::resample(&p.data, p.rate, sr)))
+                .clone();
+            files.push((a.name.clone(), hash(&format!("{} {sr}", p.hash)), d));
+        }
+        let frames: usize = files.iter().map(|(_, _, d)| d.len() / 2).sum();
+        if let Some(e) = too_many_frames(frames, sr) {
+            return Err(err("[audio]".into(), e));
+        }
+        let live: HashSet<(String, u32)> = m
+            .audio
+            .iter()
+            .filter_map(|a| a.pcm.as_ref().map(|p| (p.hash.clone(), sr)))
+            .collect();
+        let refs: Vec<(String, u64, &[f32])> = files
+            .iter()
+            .map(|(n, k, d)| (n.clone(), *k, d.as_slice()))
+            .collect();
+        r.set_audio_files(&refs)
+            .map_err(|e| err("[audio]".into(), e))?;
+        self.resampled.retain(|k, _| live.contains(k));
+        Ok(())
+    }
+
     /// The final output for chunk `c` (interleaved stereo, ≤ chunk_size frames), made
     /// now: waits for the GPU (headless use, or the chunk under a paused playhead).
     pub fn chunk(&mut self, r: &mut Renderer, c: usize) -> Result<Arc<Vec<f32>>, String> {
@@ -498,6 +634,16 @@ impl Soundtrack {
     /// Sound blocks queued on the GPU and not yet collected.
     pub fn in_flight(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// Let go of everything this soundtrack holds on the renderer (queued blocks,
+    /// sound programs, the audio file texture): before dropping it for a film with no
+    /// sound, or replacing it. One soundtrack drives a renderer's sound at a time.
+    pub fn release(&mut self, r: &mut Renderer) {
+        self.cancel_all(r);
+        r.retain_audio(&[]);
+        // An empty set never fails (nothing to fit).
+        let _ = r.set_audio_files(&[]);
     }
 
     /// Drop every queued block (before replacing this soundtrack).
@@ -919,6 +1065,18 @@ fn circular_segments(lo: i64, hi: i64, total: usize) -> Vec<(usize, usize)> {
     v
 }
 
+/// `[audio]` at the soundtrack rate must fit `MAX_FRAMES` too: an 8 kHz file is six
+/// times larger at 48 kHz than when it was checked at load.
+fn too_many_frames(frames: usize, sr: u32) -> Option<String> {
+    (frames > crate::audiofile::MAX_FRAMES).then(|| {
+        format!(
+            "{frames} sample frames in all at {sr} Hz, more than the {} limit; shorten or \
+             split the files",
+            crate::audiofile::MAX_FRAMES
+        )
+    })
+}
+
 fn rel(p: &Path, root: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
@@ -935,7 +1093,75 @@ fn hash(s: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::circular_segments;
+    use super::*;
+
+    #[test]
+    fn audio_limit_is_checked_at_the_soundtrack_rate() {
+        let max = crate::audiofile::MAX_FRAMES;
+        assert!(too_many_frames(max, 48000).is_none());
+        let e = too_many_frames(max + 1, 48000).unwrap();
+        assert!(e.contains("48000 Hz"), "{e}");
+    }
+
+    /// Two files whose names extend each other (`a`, `a_n`) get distinct uniforms; the
+    /// header is valid GLSL 330 and ES 3.00; a film without [audio] gets no header.
+    #[test]
+    fn audio_header_names_never_collide_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let wav = crate::audiofile::wav_bytes(8000, 1, &[0.25; 16]);
+        std::fs::write(d.join("a.wav"), &wav).unwrap();
+        std::fs::write(
+            d.join("s.glsl"),
+            "void mainImage(out vec4 c, in vec2 f) { c = vec4(1.0); }",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("music.glsl"),
+            "vec2 mainSound(int samp, float time) {\n  return audio_a(samp) + audio_a_n(samp) * float(audio_a_frames() + audio_a_n_frames());\n}\n",
+        )
+        .unwrap();
+        let toml = "[sound]\nmusic = \"music.glsl\"\n[[shot]]\nid = \"x\"\nscene = \"s.glsl\"\nduration = 1\n";
+        std::fs::write(
+            d.join("movie.toml"),
+            format!("{toml}[audio]\na = \"a.wav\"\na_n = \"a.wav\"\n"),
+        )
+        .unwrap();
+        let m = Movie::load(d).unwrap();
+        let h = audio_header(&m);
+        for u in [
+            "uniform sampler2D sg_audio;",
+            "uniform int sg_audiooff_a;",
+            "uniform int sg_audiolen_a;",
+            "uniform int sg_audiooff_a_n;",
+            "uniform int sg_audiolen_a_n;",
+        ] {
+            assert_eq!(h.matches(u).count(), 1, "{u} in\n{h}");
+        }
+        // No uniform is declared twice (the old `sg_audio_<name>_n` made a_n's sampler
+        // and a's length the same name).
+        let decls: Vec<&str> = h
+            .lines()
+            .filter(|l| l.starts_with("uniform "))
+            .map(|l| l.rsplit(' ').next().unwrap())
+            .collect();
+        let mut uniq = decls.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), decls.len(), "{decls:?}");
+        if crate::validate::AVAILABLE {
+            for dl in [Dialect::BASELINE, Dialect::WEB] {
+                let errors = crate::validate::validate_movie(&m, dl);
+                assert!(
+                    errors.is_empty(),
+                    "{dl}: {}",
+                    crate::gfx::join_errors(&errors)
+                );
+            }
+        }
+        std::fs::write(d.join("movie.toml"), toml).unwrap();
+        assert_eq!(audio_header(&Movie::load(d).unwrap()), "");
+    }
 
     #[test]
     fn circular_segments_wrap_around_the_period() {

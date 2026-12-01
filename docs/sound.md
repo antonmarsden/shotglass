@@ -2,7 +2,7 @@
 
 Music, per-shot sound and the mix pass, all synthesised on the GPU in GLSL.
 
-[README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Linear HDR](hdr.md) · [Motion blur](motion-blur.md) · [Sound](sound.md) · [Loop films](loop-films.md) · [The player](player.md) · [Player control channel](control.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
+[README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Linear HDR](hdr.md) · [Motion blur](motion-blur.md) · [Sound](sound.md) · [Audio files](audio-files.md) · [Loop films](loop-films.md) · [The player](player.md) · [Player control channel](control.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
 
 ## Sound
 
@@ -54,6 +54,9 @@ The mix can read up to `mix_lookback` seconds back (default 1) and 50 ms ahead.
 Reads outside that range return silence. For ready-made effects (multi-tap delay,
 reverb, smoothed ducking, a look-ahead limiter and soft clip), include shotglass-kit's
 `<sound/mix.glsl>`.
+
+Recorded sound comes in through [audio files](audio-files.md): `[audio]` in `movie.toml`,
+read in any of these shaders as `audio_<name>(samp)`.
 
 Sound is synthesised in chunks of about 0.7 s, just ahead of the playhead (see
 [Long films](player.md#long-films)). Each chunk of each track is cached by its source and
