@@ -373,7 +373,7 @@ fn dof_film() {
     );
 }
 
-/// Linear HDR (#184): tests/films/hdr, an 8×-white disc and a 0.8 disc at the same
+/// Linear HDR (#184): tests/films/hdr, a 4×-white disc and a 0.8 disc at the same
 /// speed under a 360° shutter in float working targets: the bright one streaks white,
 /// the dim one into grey.
 #[test]

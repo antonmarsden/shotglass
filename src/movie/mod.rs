@@ -2386,9 +2386,10 @@ impl Movie {
 
     /// Motion blur (#170): the shutter of frame `n` as offsets (seconds, ≤ 0) from the
     /// time it is rendered at, a pure function of (film, n). A trailing shutter, as a
-    /// film camera's: `samples` offsets evenly spread over the shutter/360 of a frame
-    /// that ends at the frame, offset k = `−(1 − (k + 1)/samples) × shutter/360 × frame`
-    /// (the last is 0). It never reaches back over a hard cut into the shot on screen (a
+    /// film camera's: the shutter/360 of a frame that ends at the frame, cut into
+    /// `samples` equal slices, one sample in the middle of each (so the mean sample
+    /// time is the interval's middle), offset k = `−(1 − (k + ½)/samples) × shutter/360
+    /// × frame`. It never reaches back over a hard cut into the shot on screen (a
     /// shot without `transition_in`) or before the film's start; a loop film's first
     /// frame reaches back over the seam. Without blur: `[0]`.
     pub fn blur_offsets(&self, n: u64) -> Vec<f64> {
@@ -2418,7 +2419,7 @@ impl Movie {
             _ => f64::INFINITY,
         };
         (0..count)
-            .map(|k| -((1.0 - (k as f64 + 1.0) / count as f64) * open).min(back))
+            .map(|k| -((1.0 - (k as f64 + 0.5) / count as f64) * open).min(back))
             .collect()
     }
 

@@ -3196,14 +3196,14 @@ fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
             assert!((x - y).abs() < 1e-5, "{a:?} vs {b:?}");
         }
     };
-    // Half a frame (0.05 s) ending at the frame's own time.
-    close(&m.blur_times(20), &[1.9625, 1.975, 1.9875, 2.0]);
+    // Half a frame (0.05 s) ending at the frame's own time, a sample mid each slice.
+    close(&m.blur_times(20), &[1.95625, 1.96875, 1.98125, 1.99375]);
     // Frame 0: never before the start.
     close(&m.blur_times(0), &[0.0; 4]);
     // Shot c starts at 8 with a hard cut: frame 80 doesn't reach into shot b.
     close(&m.blur_times(80), &[8.0; 4]);
     // Shot b starts at 4 with a transition: motion is continuous over its start.
-    close(&m.blur_times(40), &[3.9625, 3.975, 3.9875, 4.0]);
+    close(&m.blur_times(40), &[3.95625, 3.96875, 3.98125, 3.99375]);
     let mut plain = m.clone();
     plain.subframes = None;
     assert_eq!(plain.blur_times(20), vec![2.0]);
@@ -3221,8 +3221,8 @@ fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
         Path::new("."),
     )
     .unwrap();
-    close(&l.blur_times(0), &[0.95, 0.0]);
-    close(&l.blur_times(10), &[0.95, 0.0]);
+    close(&l.blur_times(0), &[0.925, 0.975]);
+    close(&l.blur_times(10), &[0.925, 0.975]);
     l.subframes = None;
     close(&l.blur_times(3), &[0.3]);
 }
@@ -3275,13 +3275,24 @@ fn blur_offsets_are_relative_and_clamped() {
     )
     .unwrap();
     let o = m.blur_offsets(20);
-    for (a, b) in o.iter().zip([-0.075, -0.05, -0.025, 0.0]) {
+    for (a, b) in o.iter().zip([-0.0875, -0.0625, -0.0375, -0.0125]) {
         assert!((a - b).abs() < 1e-9, "{o:?}");
     }
-    // One frame after the hard cut at 8 s: reaches back exactly to the cut, no further.
+    // Midpoints: the mean sample time is the middle of the shutter, for any count.
+    for n in [2, 3, 4, 7, 64] {
+        let m = fixture(
+            &format!("fps = 10\nsubframes = {n}\nshutter = 180\n{M}"),
+            Path::new("."),
+        )
+        .unwrap();
+        let o = m.blur_offsets(20);
+        let mean = o.iter().sum::<f64>() / o.len() as f64;
+        assert!((mean + 0.025).abs() < 1e-12, "{n}: {o:?}");
+    }
+    // One frame after the hard cut at 8 s: inside the frame since the cut, none before.
     let o = m.blur_offsets(81);
     assert!(o.iter().all(|x| (-0.1 - 1e-6..=0.0).contains(x)), "{o:?}");
-    assert!((o[0] + 0.075).abs() < 1e-6, "{o:?}");
+    assert!((o[0] + 0.0875).abs() < 1e-6, "{o:?}");
     let o = m.blur_offsets(80);
     assert!(o.iter().all(|&x| x == 0.0), "{o:?}");
 }
@@ -3313,14 +3324,14 @@ fn shots_override_the_shutter() {
     assert_eq!(m.blur_offsets(20), vec![0.0; 4]);
     // Shot b on its own: 360° = the whole frame.
     let o = m.blur_offsets(60);
-    assert!((o[0] + 0.075).abs() < 1e-6, "{o:?}");
+    assert!((o[0] + 0.0875).abs() < 1e-6, "{o:?}");
     // Halfway through the a → b transition (4.5 s): halfway between 0° and 360°.
     let o = m.blur_offsets(45);
-    assert!((o[0] + 0.0375).abs() < 1e-6, "{o:?}");
+    assert!((o[0] + 0.04375).abs() < 1e-6, "{o:?}");
     assert_eq!(o.len(), 4);
     // Shot c: the film's 180°.
     let o = m.blur_offsets(95);
-    assert!((o[0] + 0.0375).abs() < 1e-6, "{o:?}");
+    assert!((o[0] + 0.04375).abs() < 1e-6, "{o:?}");
     for bad in [
         "shutter = -1",
         "shutter = 361",
@@ -3351,11 +3362,11 @@ fn shots_override_the_subframe_count() {
     // The a → b transition: the larger count, the shutter interpolated (0 → 180).
     let o = m.blur_offsets(45);
     assert_eq!(o.len(), 8);
-    assert!((o[0] + 0.875 * 0.025).abs() < 1e-6, "{o:?}");
+    assert!((o[0] + 0.9375 * 0.025).abs() < 1e-6, "{o:?}");
     // Shot b on its own: 8 over half a frame.
     let o = m.blur_offsets(60);
     assert_eq!(o.len(), 8);
-    assert!((o[0] + 0.875 * 0.05).abs() < 1e-6, "{o:?}");
+    assert!((o[0] + 0.9375 * 0.05).abs() < 1e-6, "{o:?}");
     // Shot c: 2 sub-frames, the film's shutter (0): both at the frame's time.
     assert_eq!(m.blur_offsets(95), vec![0.0; 2]);
     // A film of 8 with a cheap shot of 1.

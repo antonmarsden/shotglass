@@ -1502,14 +1502,7 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let bm = movie(
         &bw,
-        "fps = 30
-subframes = 4
-shutter = 0
-[[shot]]
-id=\"a\"
-scene=\"bw.glsl\"
-duration=1
-",
+        "fps = 30\nsubframes = 4\nshutter = 0\n[[shot]]\nid=\"a\"\nscene=\"bw.glsl\"\nduration=1\n",
     )?;
     let mut wr = renderer(gl, &bm)?;
     wr.set_readback(true);
