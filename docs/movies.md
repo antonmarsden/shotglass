@@ -40,8 +40,8 @@ fps = 30                      # or 29.97, or "30000/1001"; frame stepping, iFram
 # glsl = "430"                # opt in to a later GLSL; see "Portable shaders" (default 330)
 # loop = true                 # play forever, Shadertoy-style; see "Loop films"
 # loop = "warm"               # ... and feedback buffers carry their state over the seam (0.1.10)
-# subframes = 8                # still/strip/export average 8 sub-frame renders; see docs/motion-blur.md (0.1.13)
-# shutter = 180                 # spread them over half a frame: motion blur (0 = none, default)
+# subframes = 16               # still/strip/export average 16 sub-frame renders; see docs/motion-blur.md (0.1.13)
+# shutter = 180                 # spread them over half a frame: motion blur (default; 0 = none)
 # shutter_offset = 0            # centred (default); -1 "trailing", 1 "leading", or between
 # shutter_curve = "box"         # "box" (default), "triangle" or weights open → close: [0, 1, 1, 0]
 # working = "linear-hdr"        # float working targets in linear light; see docs/hdr.md (0.1.13)

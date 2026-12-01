@@ -47,7 +47,7 @@ jitter gets exactly the unblurred frame. Comp shots can't set it.
 Per-layer blur (a title or HUD that stays sharp over a blurred scene) would need its own
 accumulation per layer; it's left for later.
 
-Film level: `shutter` in [0, 360] (0 since #174: sub-frames for the lens only), `subframes` 1..=64 (default 1), shutter default 0, `shutter_offset` in [-1, 1] or `"trailing"`/`"centre"`/`"center"`/`"leading"` (default 0, #186), `shutter_curve` (`"box"` default, `"triangle"`, 2–64 weights); one sub-frame everywhere
+Film level: `shutter` in [0, 360] (0 since #174: sub-frames for the lens only), `subframes` 1..=64 (default 1), shutter default 180 (as most renderers; it applies only with sub-frames, so the error for a shutter without them fires only on an explicit one), `shutter_offset` in [-1, 1] or `"trailing"`/`"centre"`/`"center"`/`"leading"` (default 0, #186), `shutter_curve` (`"box"` default, `"triangle"`, 2–64 weights); one sub-frame everywhere
 resolves to no blur, so such a film takes exactly the old path. Comp files can't set
 it: comps are sampled with the film. Engine contract 0.1.13.
 

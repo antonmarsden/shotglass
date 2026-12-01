@@ -3,12 +3,15 @@
 [README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Linear HDR](hdr.md) · [Motion blur](motion-blur.md) · [Sound](sound.md) · [Loop films](loop-films.md) · [The player](player.md) · [Player control channel](control.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
 
 A film can render every frame as the average of several sub-frames (needs
-`shotglass = "0.1.13"`); with a shutter, that is motion blur:
+`shotglass = "0.1.13"`), spread over a 180° shutter by default: motion blur.
+One line turns it on:
 
 ```toml
-subframes = 8     # renders averaged per frame
-shutter = 180     # spread over half a frame: motion blur
+subframes = 16    # renders averaged per frame, over half a frame (shutter = 180)
 ```
+
+Motion blur is off by default (`subframes = 1`), as in Blender, Arnold, RenderMan,
+Karma and After Effects, and 180° is their default shutter too.
 
 Each frame is then the **average of the whole frame rendered `subframes` times**
 inside a shutter interval: scenes, layers, comps, transitions and keyframed values
@@ -18,8 +21,8 @@ shader. It is the engine's temporal supersampling; blur written inside a shader
 
 | field | meaning |
 |---|---|
-| `subframes` | renders averaged per frame, 1 to 64 (default 1: none). Cost is `subframes` × a frame. 8 is usually smooth; fast motion over a wide shutter may want 16–32. |
-| `shutter` | how long the sub-frames spread in time, as a shutter angle in degrees, 0 to 360 (default 0). 180 = open for half a frame (the classic film look); 360 = the whole frame; 0 = all at the frame's own time: no motion blur, for [sub-frame](#sub-frames) effects such as depth of field. A shutter needs `subframes` of 2 or more. |
+| `subframes` | renders averaged per frame, 1 to 64 (default 1: none). Cost is `subframes` × a frame. 16 is a good start (After Effects' default); slow motion is often smooth at 8, while fast motion over a wide shutter may want 32–64. Ghosting (separate copies instead of a streak) means things move more than a pixel or two between sub-frames: raise it. |
+| `shutter` | how long the sub-frames spread in time, as a shutter angle in degrees, 0 to 360 (default 180: open for half a frame, the classic film look); 360 = the whole frame; 0 = all at the frame's own time: no motion blur, for [sub-frame](#sub-frames) effects such as depth of field. Setting a shutter needs `subframes` of 2 or more; the default applies only once there are sub-frames. |
 | `shutter_offset` | where the shutter sits relative to the frame's time, from -1 to 1 (as Houdini's Shutter Offset), or a word: `"trailing"` (-1: it closes at the frame's time, like a film camera's; the streak ends where the object is), `"centre"`/`"center"` (0, the default: **centred** on the frame, as in most renderers), `"leading"` (1: it opens at the frame's time). Values in between move it part of the way. |
 | `shutter_curve` | how much each moment of the shutter counts: `"box"` (default: all equally), `"triangle"` (opening and closing gradually, which softens the steps between sub-frames in a streak), or a list of 2 to 64 weights from open to close, linear in between (`[0, 1, 1, 0]`: a soft open and close; `[0.2, 1]`: a streak that fades out behind the object). Weights are normalised. |
 

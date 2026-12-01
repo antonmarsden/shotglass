@@ -164,13 +164,19 @@ pub const MAX_SUBFRAMES: u32 = 64;
 pub struct Subframes {
     /// The film's count, 1..=`MAX_SUBFRAMES` (a shot may override it).
     pub count: u32,
-    /// The film's shutter in degrees, 0..=360 (a shot may override it).
+    /// The film's shutter in degrees, 0..=360, default `DEFAULT_SHUTTER` (a shot may
+    /// override it).
     pub shutter: f32,
     /// The film's `shutter_offset` (#186), -1..=1 (a shot may override it).
     pub offset: f32,
     /// The film's `shutter_curve` (#186) (a shot may override it).
     pub curve: ShutterCurve,
 }
+
+/// The default `shutter` in degrees: half a frame, the classic film look (and the default
+/// in Blender, Arnold, RenderMan, Karma and After Effects). It only matters once
+/// `subframes` > 1.
+pub const DEFAULT_SHUTTER: f32 = 180.0;
 
 /// The default `shutter_offset` (#186): a centred shutter.
 pub const DEFAULT_SHUTTER_OFFSET: f32 = 0.0;
@@ -2261,7 +2267,7 @@ impl Movie {
             .shutter
             .map(|s| check_shutter("", s))
             .transpose()?
-            .unwrap_or(0.0);
+            .unwrap_or(DEFAULT_SHUTTER);
         let film_offset = f
             .shutter_offset
             .as_ref()
@@ -2323,9 +2329,10 @@ impl Movie {
         });
         if subframes.is_none() {
             let shot_shutter = shots.iter().find(|s| s.shutter.is_some_and(|a| a > 0.0));
-            if film_shutter > 0.0 || shot_shutter.is_some() {
+            let film_set = f.shutter.is_some_and(|a| a > 0.0);
+            if film_set || shot_shutter.is_some() {
                 let what = match shot_shutter {
-                    Some(s) if film_shutter == 0.0 => format!("shot \"{}\": ", s.id),
+                    Some(s) if !film_set => format!("shot \"{}\": ", s.id),
                     _ => String::new(),
                 };
                 bail!(

@@ -3134,10 +3134,22 @@ fn subframes_and_shutter_are_parsed_and_validated() {
     );
     // One sub-frame everywhere is the old path.
     assert_eq!(film("subframes = 1").unwrap().subframes, None);
-    // No shutter: 0, all sub-frames at the frame's time (lens only, #174).
+    // No shutter: 180°, the classic film look, centred on the frame.
     let m = film("subframes = 4").unwrap();
-    assert_eq!(m.subframes.as_ref().unwrap().shutter, 0.0);
-    assert_eq!(m.blur_offsets(10), vec![0.0; 4]);
+    assert_eq!(m.subframes.as_ref().unwrap().shutter, 180.0);
+    assert_eq!(
+        m.blur_offsets(10),
+        film(
+            "subframes = 4
+shutter = 180"
+        )
+        .unwrap()
+        .blur_offsets(10)
+    );
+    assert_ne!(m.blur_offsets(10), vec![0.0; 4]);
+    // The default needs no sub-frames: a film without them is the old path.
+    assert_eq!(fixture(M, Path::new(".")).unwrap().subframes, None);
+    // A closed shutter stays available: all sub-frames at the frame's time (#174).
     assert_eq!(
         film("subframes = 4\nshutter = 0").unwrap().blur_offsets(10),
         vec![0.0; 4]
@@ -3351,9 +3363,11 @@ fn shots_override_the_shutter() {
 
 #[test]
 fn shots_override_the_subframe_count() {
-    // The film renders one sub-frame; shot b asks for 8 with a shutter, shot c for 2.
+    // The film renders one sub-frame with a closed shutter; shot b asks for 8 with a
+    // shutter, shot c for 2.
     let m = override_film(
-        "shutter_offset = -1",
+        "shutter = 0
+shutter_offset = -1",
         ["", "subframes = 8\nshutter = 180", "subframes = 2"],
     )
     .unwrap();
@@ -3378,6 +3392,11 @@ fn shots_override_the_subframe_count() {
     assert!((o[0] + 0.9375 * 0.05).abs() < 1e-6, "{o:?}");
     // Shot c: 2 sub-frames, the film's shutter (0): both at the frame's time.
     assert_eq!(m.blur_offsets(95), vec![0.0; 2]);
+    // Without a film shutter, shot c gets the default 180°: two times over half a frame.
+    let m = override_film("shutter_offset = -1", ["", "", "subframes = 2"]).unwrap();
+    assert_eq!(m.subframes.as_ref().unwrap().shutter, 180.0);
+    let o = m.blur_offsets(95);
+    assert!((o[0] + 0.75 * 0.05).abs() < 1e-6, "{o:?}");
     // A film of 8 with a cheap shot of 1.
     let m = override_film(
         "subframes = 8\nshutter = 180\nshutter_offset = -1",
