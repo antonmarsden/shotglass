@@ -2,8 +2,7 @@
 //! `iSubframeLens` and `iSubframePixel`.
 //!
 //! - Lens: the N-point Hammersley set, near-optimal for a known 2-D count, with point
-//!   k·p mod N for sub-frame k (a rank-1 lattice with shutter time, as
-//!   `iSubframeJitter.xy`) and a toroidal shift per frame. (An Owen-scrambled Sobol set
+//!   k·p mod N for sub-frame k (a rank-1 lattice with shutter time) and a toroidal shift per frame. (An Owen-scrambled Sobol set
 //!   was tried first: its progressive and high-dimensional strengths don't apply to a
 //!   fixed 2-D count, and the `dof` film had 7–15% more error with it.)
 //! - Pixel: a 2-D Sobol set with hash-based Owen scrambling (Burley, "Practical
@@ -88,9 +87,21 @@ fn owen_sobol2(seed: u32, stream: u32, k: u32) -> [f32; 2] {
     ]
 }
 
+/// The stride that shuffles which Hammersley point a sub-frame gets: coprime to `n`
+/// (so every point is used once), the nearest such to n/φ (well spread in time).
+fn hammersley_stride(n: u32) -> u32 {
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let target = (n as f64 / std::f64::consts::GOLDEN_RATIO).round().max(1.0) as u32;
+    (0..n)
+        .flat_map(|d| [target + d, target.saturating_sub(d)])
+        .find(|&p| p >= 1 && p < n.max(2) && gcd(p, n) == 1)
+        .unwrap_or(1)
+}
+
 /// Lens point of sub-frame k of n: the n-point Hammersley set (x = (i + ½)/n, y = the
-/// radical inverse of i + ½/n), point i = k·p mod n with p coprime to n near n/φ (as
-/// `iSubframeJitter`), so the lens isn't a ramp in shutter time: (k/n, x) is a rank-1
+/// radical inverse of i + ½/n), point i = k·p mod n with p coprime to n near n/φ, so the lens isn't a ramp in shutter time: (k/n, x) is a rank-1
 /// lattice. Randomised per frame without losing its strata: a toroidal shift of x
 /// (keeps the columns of 1/n and the lattice in time; an XOR shift would scramble the
 /// lattice, measurably worse on the `dof` film's blurred frames) and of y (rows of
@@ -98,7 +109,7 @@ fn owen_sobol2(seed: u32, stream: u32, k: u32) -> [f32; 2] {
 fn hammersley_lens(seed: u32, k: u32, n: u32) -> [f32; 2] {
     let s = combine(seed, LENS);
     let (sx, sy) = (combine(s, 0x20), combine(s, 0x21));
-    let i = (k as u64 * crate::gfx::hammersley_stride(n) as u64 % n as u64) as u32;
+    let i = (k as u64 * hammersley_stride(n) as u64 % n as u64) as u32;
     let half = (1u64 << 31) / n as u64; // ½/n as a 32-bit fraction (exact for 2^m)
     let y = i.reverse_bits().wrapping_add(half as u32).wrapping_add(sy);
     // x = (i + ½)/n as a 32-bit fraction.

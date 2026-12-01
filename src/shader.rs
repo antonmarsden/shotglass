@@ -733,7 +733,22 @@ pub fn remap_log(log: &str, files: &[String]) -> Vec<String> {
             }
             None => l.to_string(),
         })
+        .map(explain_removed)
         .collect()
+}
+
+/// Engine uniforms that were removed (pre-1.0, no shims), with what replaces them.
+const REMOVED_UNIFORMS: [(&str, &str); 1] = [(
+    "iSubframeJitter",
+    "use iSubframeLens (vec2, the lens set that was .xy) and iSubframePixel (vec2, a per-pixel sample)",
+)];
+
+/// A compile message about a removed engine uniform says what replaced it.
+fn explain_removed(msg: String) -> String {
+    match REMOVED_UNIFORMS.iter().find(|(name, _)| msg.contains(name)) {
+        Some((name, instead)) => format!("{msg} ({name} was removed in #193: {instead})"),
+        None => msg,
+    }
 }
 
 /// Understands the common driver formats:
@@ -894,6 +909,14 @@ mod tests {
         assert_eq!(
             remap_log("some other text", &files),
             vec!["some other text"]
+        );
+        // A removed engine uniform names what replaced it (#193).
+        let e = remap_log("1:4(9): error: `iSubframeJitter' undeclared", &files);
+        assert!(
+            e[0].starts_with("scenes/a.glsl:4: error: `iSubframeJitter' undeclared")
+                && e[0].contains("iSubframeLens")
+                && e[0].contains("iSubframePixel"),
+            "{e:?}"
         );
     }
 

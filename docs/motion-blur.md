@@ -99,19 +99,14 @@ working targets are #75). A frame of one sample takes the plain path, unchanged.
 
 Each sample's shaders can tell which sample they are drawing, so depth of field, soft
 shadows or antialiasing can use the same samples instead of looping in the shader:
-`iSubframe` (0 … `iSubframeCount` − 1), `iSubframeCount`, and `iSubframeJitter`, four
-values in [0, 1), the same every run. `.xy` is a stratified 2-D set over the frame's
-sub-frames, for a lens position or a point on an area light; `.zw` is free. The
-contract is these properties (values in [0, 1), the same for a given sub-frame and
-count, well spread, 0.5 with one sub-frame), not the exact values: a later engine may
-use a better sequence, which changes pictures that read the jitter but is not a
-breaking change. Code that needs a particular sequence can compute its own from
-`iSubframe` and `iSubframeCount`. With `shutter = 0` the samples are all at the frame's time: depth of field with a
+`iSubframe` (0 … `iSubframeCount` − 1), `iSubframeCount`, and the sample sets below,
+`iSubframeLens` and `iSubframePixel`. Code that needs a particular sequence can
+compute its own from `iSubframe` and `iSubframeCount`. With `shutter = 0` the samples are all at the frame's time: depth of field with a
 moving camera and no motion blur. With one sub-frame (`subframes = 1`, the player) they are
-0, 1 and 0.5, so a lens is a pinhole;
+0, 1 and (0.5, 0.5), so a lens is a pinhole;
 feedback buffers always see that. Library code that should also work on older engines:
 
-**Sample sets (#187).** Two more per-sub-frame points, each a `vec2` in [0, 1)²:
+**Sample sets (#187).** Two per-sub-frame points, each a `vec2` in [0, 1)²:
 `iSubframeLens`, for a lens position (or a point on an area light), and
 `iSubframePixel`, for a position inside the pixel. Their contract is these properties
 (checked by the selftest), not the exact values:
@@ -130,8 +125,11 @@ feedback buffers always see that. Library code that should also work on older en
 - (0.5, 0.5) with one sub-frame, and in feedback buffers.
 
 Today the lens set is a randomly shifted Hammersley set, near-optimal for a known 2-D
-count, and the pixel set an Owen-scrambled Sobol set; either may change.
-`iSubframeJitter` stays as it was. **Pixel reconstruction is the shader's job:** the
+count, and the pixel set an Owen-scrambled Sobol set; either may change. The pixel
+sample isn't only for antialiasing: grain, dithering or anything else that wants a
+well-spread point per sub-frame can use it. (`iSubframeJitter`, a `vec4` from #174, was
+removed in #193: its `.xy` was the lens set and `.zw` a weaker pixel set. A shader that
+still reads it fails `check` with a message naming its replacements.) **Pixel reconstruction is the shader's job:** the
 engine never moves a sub-frame in screen space. Box filtering over one pixel is
 `fragCoord + iSubframePixel - 0.5`; a wider or weighted filter maps the point through
 its inverse CDF. Use the per-pixel shift below for these too, with a different hash
