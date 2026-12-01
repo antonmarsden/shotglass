@@ -48,7 +48,14 @@ impl Renderer {
         }
         let r = self.render_plain(movie, w, h, info, blocking);
         if r.is_some() {
-            self.last_subframes = (1, 1);
+            // The film's count even with blur off, for the player's stats.
+            let full = match movie.subframes {
+                Some(_) => movie
+                    .blur_samples_at(film_frame(movie, info.t), info.t as f64)
+                    .len() as u32,
+                None => 1,
+            };
+            self.last_subframes = (1, full);
         }
         r
     }

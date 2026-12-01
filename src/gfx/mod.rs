@@ -608,7 +608,7 @@ pub struct Renderer {
     /// the film's count. Headless renders never set it.
     subframe_cap: Option<u32>,
     /// (sub-frames drawn, the film's count) for the last frame `render` finished
-    /// (#176); (1, 1) for a frame without blur.
+    /// (#176); (1, the count) with blur off, (1, 1) for a film without sub-frames.
     last_subframes: (u32, u32),
     /// The float target sub-frame samples accumulate in (#170); freed when unused.
     accum: Option<Target>,
@@ -1050,7 +1050,7 @@ impl Renderer {
     }
 
     /// (sub-frames drawn, the film's count) for the last frame `render` returned
-    /// (#176): (1, 1) without blur.
+    /// (#176): (1, the film's count) with blur off, (1, 1) for a film without sub-frames.
     pub fn last_subframes(&self) -> (u32, u32) {
         self.last_subframes
     }

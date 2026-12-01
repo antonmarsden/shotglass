@@ -1240,10 +1240,12 @@ impl Player {
             h,
             info.scale.to_bits(),
             self.generation,
-            if self.subframe_preview {
-                cap.unwrap_or(0) + 1
-            } else {
-                0
+            // Playing, a new cap waits for the next film frame (render once per frame);
+            // paused, the full count replaces a capped frame.
+            match (self.subframe_preview, playing) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => cap.unwrap_or(0) + 2,
             },
         );
         // Progressive scrub (#137): while dragging, buffers show the nearest ready
@@ -2663,7 +2665,7 @@ fn next_scale(scale: f32, avg_gpu_ms: f32, budget_ms: f32) -> Option<f32> {
 /// budget. None = keep it. Cost is taken as linear in the count (invariant layers make
 /// it less). Over 90% of the budget with more than one sub-frame: the largest halving
 /// that fits 80%, before the render scale drops (sub-frames go first). Back up one
-/// doubling at a time, only at full resolution (the scale comes back first) and only
+/// step of `full`'s halvings at a time, only at full resolution (the scale comes back first) and only
 /// when the doubled count is predicted under 60%: between 60% and 90% nothing moves,
 /// so the count can't flicker.
 pub(crate) fn next_subframes(
@@ -2682,8 +2684,14 @@ pub(crate) fn next_subframes(
         }
         return Some(c.max(1));
     }
-    if full_res && drawn < full && per * (drawn * 2) as f32 <= 0.6 * budget_ms {
-        return Some(drawn * 2);
+    // The next count up is the next step of frame n's own halvings (6: 1 → 3 → 6),
+    // not drawn × 2: a cap of 2 would leave 6 at 1 for ever.
+    let mut next = full;
+    while next / 2 > drawn {
+        next /= 2;
+    }
+    if full_res && drawn < full && per * next as f32 <= 0.6 * budget_ms {
+        return Some(next);
     }
     None
 }
@@ -2932,6 +2940,11 @@ mod tests {
         assert_eq!(next(2, 8, 8.0, 33.3, true), Some(4));
         assert_eq!(next(2, 8, 8.0, 33.3, false), None);
         assert_eq!(next(8, 8, 8.0, 33.3, true), None);
+        // A count that isn't a power of two climbs through its own halvings: 1 → 3 → 6.
+        assert_eq!(next(1, 6, 2.0, 33.3, true), Some(3));
+        assert_eq!(crate::movie::capped_count(6, 3), 3);
+        assert_eq!(next(3, 6, 6.0, 33.3, true), Some(6));
+        assert_eq!(next(6, 6, 40.0, 33.3, true), Some(3));
         // Hysteresis: between 60% and 90% nothing moves (doubling 4 at 14 ms predicts 28).
         assert_eq!(next(4, 8, 14.0, 33.3, true), None);
         assert_eq!(next(4, 8, 29.0, 33.3, true), None);
