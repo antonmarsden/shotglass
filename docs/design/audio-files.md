@@ -37,20 +37,29 @@ voice = "audio/line-01.flac"       # or { file = "audio/line-01.flac" }
 |---|---|---|
 | WAV (PCM 8–32 bit, float) | `hound` (pure Rust) | Apache-2.0 |
 | FLAC | `claxon` (pure Rust) | Apache-2.0 |
+| MP3 (and MP1/MP2) | `nanomp3` (pure Rust port of minimp3) | MIT OR Apache-2.0 |
 | Ogg Vorbis | `lewton` + `ogg` (pure Rust) | MIT OR Apache-2.0, BSD-3-Clause |
 | Ogg Opus | `ogg` demux + `libopus` decoder (`webm` feature) | BSD-3-Clause |
 
 - **Symphonia was considered and not used**: it is MPL-2.0 (file-level copyleft), and the
-  task asked for MIT/Apache/BSD. The four small crates cover the same royalty-free formats.
+  task asked for MIT/Apache/BSD. The small crates here cover the same formats.
 - **Opus** reuses the libopus the `webm` feature already links for export, so it adds no
   dependency. Without that feature an Opus file is refused with a message pointing at FLAC or
   Vorbis. Pre-skip is dropped and the end trimmed to the last granule position, so decoded
   length equals the encoded input's; the OpusHead output gain is applied.
-- **MP3 / AAC**: not supported. MP3's patents have expired, but it adds a decoder for a
-  format that a lossless or Opus conversion replaces, and AAC is still licensed. The decoder
-  spots ID3/ADTS headers and says how to convert (`ffmpeg -i in.mp3 out.flac`).
+- **MP3**: supported. Its patents expired in 2017 (Technicolor and Fraunhofer ended their
+  licensing programme that year), and much free sound-effect and music material comes as MP3.
+  `nanomp3` skips ID3/APE tags and trims the encoder delay and padding when the LAME/Lavc tag
+  gives them, so a LAME-encoded file decodes to exactly its input's length (unit test).
+  Without that tag the decoder delay (about 529 samples) stays at the start; the docs say to
+  re-encode or convert if exact timing matters. A stream that changes rate or channel count
+  part way is refused.
+- **AAC**: not supported. Some of its patents (HE-AAC's SBR and PS, at least) are probably
+  still in force and the Via LA pool still licenses decoders. ADTS streams are spotted and the
+  error says to convert to FLAC, Opus or WAV. AAC in MP4/M4A isn't recognised at all
+  ("not a WAV, FLAC, MP3, …").
 - AIFF is a possible addition later (PCM, no patent question); not in this slice.
-- Format is chosen from the file's magic bytes, never its extension.
+- Format is chosen from the file's contents (magic bytes; for MP3, `nanomp3::detect`: an ID3 tag or consecutive valid frames), never its extension.
 
 The decoders are listed by `shotglass licenses` for films with `[audio]`
 (`audiofile::DECODER_LICENCES`).

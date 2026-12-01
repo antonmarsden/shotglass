@@ -97,7 +97,7 @@ A shot can be a comp instead of a scene (`comp = "intro"`, with the comp declare
 Feedback buffers (`[[buffer]]`) keep state from one frame to the next (trails, echo,
 simulations) and are read by layers: see [Feedback buffers](buffers.md).
 
-Audio files (`[audio]`: WAV, FLAC, Ogg Vorbis, Ogg Opus) are read by sound shaders and
+Audio files (`[audio]`: WAV, FLAC, MP3, Ogg Vorbis, Ogg Opus) are read by sound shaders and
 the mix as `audio_<name>(samp)`: see [Audio files](audio-files.md).
 
 Keyframe times are in shot-local seconds. The eases are `linear`, `smooth`

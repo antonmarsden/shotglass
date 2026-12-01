@@ -24,10 +24,11 @@ Formats, all patent-free and royalty-free:
 |---|---|
 | WAV | 8/16/24/32-bit PCM, 32-bit float |
 | FLAC | any bit depth |
+| MP3 | also MP1/MP2; gapless when the file has a LAME tag (most encoders write one) |
 | Ogg Vorbis | |
 | Ogg Opus | with the `webm` build feature (on by default) |
 
-MP3 and AAC aren't read: convert them (`ffmpeg -i in.mp3 out.flac`). Files must be mono or
+AAC (`.m4a`, `.aac`) isn't read, because it is still patent-licensed: convert it (`ffmpeg -i in.m4a out.flac`). An MP3 without a LAME tag starts with about 12 ms of decoder delay (529 samples); if exact timing matters, convert it to FLAC with a tool that trims it. Files must be mono or
 stereo. Mono is played on both sides. Downmix surround files first.
 
 ## Reading samples in GLSL

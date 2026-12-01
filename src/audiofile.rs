@@ -1,8 +1,8 @@
 //! Audio files for sound shaders (#32): decoding and resampling, CPU side.
 //!
-//! Patent-free / royalty-free codecs only: WAV (PCM and float), FLAC, Ogg Vorbis, and
-//! Ogg Opus (through libopus, with the `webm` feature). Pure-Rust decoders (`hound`,
-//! `claxon`, `lewton`, `ogg`). Every file becomes interleaved stereo f32 at its own rate
+//! Patent-free / royalty-free codecs only: WAV (PCM and float), FLAC, MP3 (patents
+//! expired in 2017), Ogg Vorbis, and Ogg Opus (through libopus, with the `webm`
+//! feature). Pure-Rust decoders (`hound`, `claxon`, `nanomp3`, `lewton`, `ogg`). No AAC. Every file becomes interleaved stereo f32 at its own rate
 //! (`Pcm`) when the film loads; the soundtrack resamples it to its rate once
 //! (`resample`, a windowed sinc in f64: deterministic) and uploads it once.
 
@@ -19,11 +19,12 @@ pub const MAX_FILES: usize = 8;
 
 /// The decoders linked into this build for `[audio]`, with their licences
 /// (`shotglass licenses` lists them for films that have audio files). All
-/// royalty-free formats: no MP3, AAC or other patent-encumbered codecs.
+/// royalty-free formats: no AAC or other patent-encumbered codecs.
 pub const DECODER_LICENCES: &[(&str, &str)] = &[
     ("hound (WAV)", "Apache-2.0"),
     ("claxon (FLAC)", "Apache-2.0"),
     ("lewton (Vorbis)", "MIT OR Apache-2.0"),
+    ("nanomp3 (MP3)", "MIT OR Apache-2.0"),
     ("ogg", "BSD-3-Clause"),
     #[cfg(feature = "webm")]
     ("libopus (Opus)", "BSD-3-Clause"),
@@ -77,13 +78,15 @@ pub fn decode(bytes: &[u8]) -> Result<Pcm> {
         flac(bytes)?
     } else if head(b"OggS") {
         ogg(bytes)?
-    } else if head(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
+    } else if is_adts(bytes) {
         bail!(
-            "this looks like MP3 or AAC, which shotglass doesn't read (patent-free codecs \
-             only): convert it to FLAC, Ogg Vorbis, Ogg Opus or WAV"
+            "this looks like AAC, which shotglass doesn't read (it is still patent-licensed): \
+             convert it to FLAC, Ogg Opus or WAV"
         )
+    } else if nanomp3::detect(bytes) {
+        mp3(bytes)?
     } else {
-        bail!("not a WAV, FLAC, Ogg Vorbis or Ogg Opus file")
+        bail!("not a WAV, FLAC, MP3, Ogg Vorbis or Ogg Opus file")
     };
     if rate == 0 {
         bail!("the file says its sample rate is 0");
@@ -123,6 +126,24 @@ fn wav(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
         }
     };
     Ok((s.sample_rate, s.channels, data))
+}
+
+/// An AAC ADTS stream: MPEG sync with layer bits 00 (MPEG audio's are 01..11).
+fn is_adts(b: &[u8]) -> bool {
+    b.len() > 1 && b[0] == 0xFF && b[1] & 0xF6 == 0xF0
+}
+
+/// MP3 (and MP1/MP2): patents expired in 2017. Tags are skipped, and the encoder
+/// delay and padding trimmed when the stream says them (LAME/Lavc tag).
+fn mp3(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    let d = nanomp3::decode_all::<f32>(bytes);
+    if d.format_changed {
+        bail!("the MP3 changes sample rate or channel count part way through");
+    }
+    let Some(ch) = d.channels else {
+        bail!("no MP3 audio in the file");
+    };
+    Ok((d.sample_rate, ch.num() as u16, d.samples))
 }
 
 fn flac(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
@@ -366,7 +387,8 @@ mod tests {
     #[test]
     fn refuses_what_it_cant_read() {
         let e = |b: &[u8]| format!("{:#}", decode(b).unwrap_err());
-        assert!(e(b"ID3\x04rest").contains("MP3"), "{}", e(b"ID3\x04rest"));
+        assert!(e(b"\xFF\xF1\x50\x80rest").contains("AAC"));
+        assert!(e(b"ID3\x04\x00\x00\x00\x00\x00\x00").contains("no MP3 audio"));
         assert!(e(b"hello").contains("not a WAV"));
         // Half a WAV (a header cut short).
         let b = wav_bytes(8000, 1, &[0.1; 100]);
@@ -430,6 +452,27 @@ mod tests {
         assert!(
             rms(&diff) < 0.1 * rms(&wav.data),
             "Vorbis: {} vs {}",
+            rms(&diff),
+            rms(&wav.data)
+        );
+    }
+
+    #[test]
+    fn mp3_fixture_decodes_gapless() {
+        let wav = fixture("pluck.wav");
+        let mp3 = fixture("pluck.mp3");
+        assert_eq!((mp3.rate, mp3.channels), (22050, 1));
+        // The LAME tag's delay and padding are trimmed: the input's length exactly.
+        assert_eq!(mp3.frames(), 8820);
+        let diff: Vec<f32> = mp3
+            .data
+            .iter()
+            .zip(wav.data.iter())
+            .map(|(a, b)| a - b)
+            .collect();
+        assert!(
+            rms(&diff) < 0.1 * rms(&wav.data),
+            "MP3: {} vs {}",
             rms(&diff),
             rms(&wav.data)
         );
