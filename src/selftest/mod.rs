@@ -59,6 +59,10 @@ const CHECKS: &[Check] = &[
         run: motion_blur,
     },
     Check {
+        name: "motion blur: invariant layers draw once per frame (#185)",
+        run: invariant_layers,
+    },
+    Check {
         name: "linear-hdr: a value over 1 survives layer, comp, accumulation and output",
         run: linear_hdr,
     },

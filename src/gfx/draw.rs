@@ -28,6 +28,7 @@ impl Renderer {
                 self.gl.free_texture(a.tex);
             }
         }
+        self.free_blur_layers(true);
         self.render_at(movie, w, h, info, movie.at(info.t), blocking)
     }
 
@@ -68,6 +69,11 @@ impl Renderer {
         let weight = 1.0 / offsets.len() as f32;
         let flip = self.flip_output;
         let mut done = Some(());
+        // #185: the cache lives for this frame only (its decisions are per frame).
+        for b in &mut self.blur_layers {
+            b.key = None;
+            b.used = false;
+        }
         for (k, &o) in offsets.iter().enumerate() {
             let t = movie.wrap_precise(info.t as f64 + o);
             let sub = FrameInfo { t, ..*info };
@@ -129,6 +135,7 @@ impl Renderer {
             }
         }
         self.blur_offset = 0.0;
+        self.free_blur_layers(false);
         done?;
         // The resolve: the linear mean, sRGB-encoded into the RGBA8 output (flipped for
         // readback if asked).
@@ -147,6 +154,57 @@ impl Renderer {
             self.gl.bind_vertex_array(None);
         }
         self.out.as_ref().map(|t| t.tex)
+    }
+
+    /// Free the invariant-layer cache's targets (#185): all of them, or those this
+    /// frame didn't use (the GL object ledger: hold only what the film and size need).
+    fn free_blur_layers(&mut self, all: bool) {
+        for b in &mut self.blur_layers {
+            if all || !b.used {
+                b.key = None;
+                if let Some(t) = b.target.take() {
+                    unsafe {
+                        self.gl.free_framebuffer(t.fbo);
+                        self.gl.free_texture(t.tex);
+                    }
+                }
+            }
+        }
+        if all {
+            self.blur_layers.clear();
+        }
+    }
+
+    /// Whether a film layer's scene can't change across this frame's sub-frames
+    /// (#185), so it is drawn once and reused. Conservative, and a function of the
+    /// film, the frame and the layer's linked program only, never of timing: the
+    /// program reads no clock uniform (the driver drops unused ones), its animated
+    /// uniforms aren't read, and its channels are textures, text or footage (frame n's
+    /// on every sample), never another pass (`@input`, a layer, a comp, a buffer).
+    /// Cue defines and the textures are in the keys the cached draw is matched on.
+    fn layer_invariant(&self, k: &ShotKeys, uniforms: &[(String, crate::anim::Anim)]) -> bool {
+        if self.blur_force_invariant {
+            return true;
+        }
+        let Some(p) = self.prog(k.scene) else {
+            return false;
+        };
+        const CLOCKS: [&str; 9] = [
+            "iTime",
+            "iMovieTime",
+            "iShotTime",
+            "iShotProgress",
+            "iSubframe",
+            "iSubframeJitter",
+            "iDate",
+            "iChannelTime",
+            "iMouse",
+        ];
+        CLOCKS.iter().all(|u| p.loc(u).is_none())
+            && uniforms
+                .iter()
+                .all(|(name, a)| matches!(a, crate::anim::Anim::Const(_)) || p.loc(name).is_none())
+            && k.channels.iter().flatten().all(|c| !is_pass_key(c.tex))
     }
 
     /// Like `render`, but for an explicit timeline position (tests use this to
@@ -488,14 +546,37 @@ impl Renderer {
                         opacity: Some(layer.opacity_at(local)),
                         passes,
                     };
-                    let into = if read.contains(&j) {
-                        ensure_target(&self.gl, &mut self.seqs[s].held[j], lw, lh, self.hdr);
-                        Which::Held(j)
+                    // #185: a film layer invariant over a blurred frame draws once.
+                    let cache = self.blur_cache
+                        && self.subframe.1 > 1
+                        && p.seq == 0
+                        && p.step.is_none()
+                        && self.layer_invariant(&k, &layer.uniforms);
+                    if cache {
+                        if self.blur_layers.len() < m.layers.len() {
+                            self.blur_layers
+                                .resize_with(m.layers.len(), Default::default);
+                        }
+                        let hdr = self.hdr;
+                        let b = &mut self.blur_layers[j];
+                        b.used = true;
+                        let hit = b.key == Some((k, (lw, lh)));
+                        if !hit {
+                            ensure_target(&self.gl, &mut b.target, lw, lh, hdr);
+                            b.key = Some((k, (lw, lh)));
+                            self.draw_scene(k, &item, local, Which::Cached(j), lw, lh, &info, m);
+                        }
+                        Which::Cached(j)
                     } else {
-                        Which::Layer
-                    };
-                    self.draw_scene(k, &item, local, into, lw, lh, &info, m);
-                    into
+                        let into = if read.contains(&j) {
+                            ensure_target(&self.gl, &mut self.seqs[s].held[j], lw, lh, self.hdr);
+                            Which::Held(j)
+                        } else {
+                            Which::Layer
+                        };
+                        self.draw_scene(k, &item, local, into, lw, lh, &info, m);
+                        into
+                    }
                 }
             };
             if read.contains(&j) {
@@ -552,6 +633,7 @@ impl Renderer {
             Which::Ring(q, b, s) => self.folds[q].ring_target(b, s),
             Which::Out => self.out.as_ref().unwrap(),
             Which::Accum => self.accum.as_ref().unwrap(),
+            Which::Cached(j) => self.blur_layers[j].target.as_ref().unwrap(),
             Which::Linear => self.final_pic.as_ref().unwrap(),
             _ => {
                 let s = &self.seqs[self.cur];
@@ -568,7 +650,8 @@ impl Renderer {
                     | Which::Ring(..)
                     | Which::Out
                     | Which::Accum
-                    | Which::Linear => {
+                    | Which::Linear
+                    | Which::Cached(_) => {
                         unreachable!()
                     }
                 }
@@ -582,6 +665,7 @@ impl Renderer {
             Which::Ring(q, b, s) => self.folds[q].ring_target_mut(b, s),
             Which::Out => self.out.as_mut().unwrap(),
             Which::Accum => self.accum.as_mut().unwrap(),
+            Which::Cached(j) => self.blur_layers[j].target.as_mut().unwrap(),
             Which::Linear => self.final_pic.as_mut().unwrap(),
             _ => {
                 let s = &mut self.seqs[self.cur];
@@ -598,7 +682,8 @@ impl Renderer {
                     | Which::Ring(..)
                     | Which::Out
                     | Which::Accum
-                    | Which::Linear => {
+                    | Which::Linear
+                    | Which::Cached(_) => {
                         unreachable!()
                     }
                 }
@@ -619,6 +704,7 @@ impl Renderer {
         movie: &Movie,
     ) {
         let gl = self.gl.clone();
+        self.scene_draws += 1;
         let t = self.target_mut(into);
         t.used = (sw, sh);
         let fbo = t.fbo;

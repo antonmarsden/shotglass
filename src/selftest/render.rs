@@ -1113,6 +1113,142 @@ const BLUR_BUFFER_MOVIE: &str = "fps = 30\nsubframes = 4\nshutter = 360\n\
      format=\"rgba32f\"\nchannels=[\"@prev\"]\n\
      [[layer]]\nid=\"show\"\nscene=\"show.glsl\"\nchannels=[\"@cnt\"]\n";
 
+const INVARIANT_MOVIE: &str = "fps = 30
+subframes = 4
+shutter = 360
+     [[shot]]
+id=\"a\"
+scene=\"bar.glsl\"
+duration=1
+     [[layer]]
+id=\"still\"
+scene=\"still.glsl\"
+uniforms.uTint = [0.2, 0.9, 0.4]
+     opacity = { keys = [[0.0, 0.2], [1.0, 1.0]] }
+     [[layer]]
+id=\"move\"
+scene=\"hbar.glsl\"
+     [[layer]]
+id=\"reader\"
+scene=\"reader.glsl\"
+channels=[\"@still\"]
+     [[layer]]
+id=\"anim\"
+scene=\"anim.glsl\"
+uniforms.uAmp = { keys = [[0.0, 0.0], [1.0, 1.0]] }
+";
+
+/// Invariant passes (#185): with sub-frames, a layer whose scene can't change within
+/// the frame (no clock, constant uniforms, no pass inputs) is drawn once and reused;
+/// its opacity still follows each sample. Frames are identical with the cache off, in
+/// both working spaces; forcing time-varying layers to count as invariant changes
+/// them (the check sees a wrong decision).
+pub(super) fn invariant_layers(gl: &Gl, dir: &Path) -> Result<String> {
+    write(
+        dir,
+        &[
+            (
+                "bar.glsl",
+                &scene(
+                    "float x = fract(iTime * 1.7);
+  float on = step(abs(uv.x - x), 0.08);
+  fragColor = vec4(on, 0.2 + 0.6 * uv.y, 0.3, 1.0);",
+                ),
+            ),
+            (
+                "still.glsl",
+                &scene(
+                    "float a = 0.6 * step(0.5, fract(uv.x * 6.0));
+  fragColor = vec4(uTint * a, a);",
+                ),
+            ),
+            (
+                "hbar.glsl",
+                &scene(
+                    "float y = fract(iTime * 1.3);
+  float a = 0.5 * step(abs(uv.y - y), 0.1);
+  fragColor = vec4(a, a * 0.5, 0.0, a);",
+                ),
+            ),
+            (
+                "reader.glsl",
+                &scene(
+                    "vec4 c = texture(iChannel0, uv.yx);
+  fragColor = vec4(c.bgr * 0.5, c.a * 0.5);",
+                ),
+            ),
+            (
+                "anim.glsl",
+                &scene(
+                    "float a = 0.3 * step(uAmp, uv.x);
+  fragColor = vec4(0.0, 0.0, a, a);",
+                ),
+            ),
+        ],
+    )?;
+    let mut out = vec![];
+    for working in [
+        "",
+        "working = \"linear-hdr\"
+",
+    ] {
+        let m = movie(dir, &format!("{working}{INVARIANT_MOVIE}"))?;
+        let mode = if working.is_empty() {
+            "srgb"
+        } else {
+            "linear-hdr"
+        };
+        let mut r = renderer(gl, &m)?;
+        r.set_readback(true);
+        r.set_motion_blur(true);
+        let samples = m.blur_offsets(12).len();
+        let grab = |r: &mut Renderer, n: u64| -> Result<(Frame, usize)> {
+            let before = r.scene_draws;
+            r.render(&m, W, H, &FrameInfo::frame(&m, n), true)
+                .ok_or_else(|| anyhow!("nothing rendered"))?;
+            let f = r.read_output().ok_or_else(|| anyhow!("no output"))?;
+            Ok((f, r.scene_draws - before))
+        };
+        // Warm up (compiles, uploads), then frames with the cache on and off.
+        grab(&mut r, 12)?;
+        let mut draws = (0, 0);
+        for n in [12u64, 13, 20] {
+            r.set_blur_cache(true);
+            let (on, d_on) = grab(&mut r, n)?;
+            r.set_blur_cache(false);
+            let (off, d_off) = grab(&mut r, n)?;
+            expect_same(
+                &format!("{mode} frame {n}: cache on vs off"),
+                &on,
+                &off,
+                0,
+                0.0,
+            )?;
+            draws = (d_on, d_off);
+            // Shot + 4 layers per sample without the cache; the still layer once with it.
+            if d_off != 5 * samples || d_on != 4 * samples + 1 {
+                bail!(
+                    "{mode} frame {n}: {d_on} scene draws with the cache, {d_off} without;                      want {} and {}",
+                    4 * samples + 1,
+                    5 * samples
+                );
+            }
+        }
+        // Mutation check: count the moving layers as invariant and the frame changes.
+        r.set_blur_cache(true);
+        r.set_blur_force_invariant(true);
+        let (wrong, _) = grab(&mut r, 12)?;
+        r.set_blur_force_invariant(false);
+        r.set_blur_cache(false);
+        let (right, _) = grab(&mut r, 12)?;
+        if diff(&wrong, &right, 8).1 < 0.001 {
+            bail!("{mode}: forcing time-varying layers invariant changed nothing");
+        }
+        out.push(format!("{mode}: {} vs {} draws", draws.0, draws.1));
+    }
+    Ok(out.join(", "))
+}
+
 /// Motion blur (#170): a blurred frame is the mean of the whole frame (scene, layer)
 /// drawn at each of `blur_times(n)` with frame n's iFrame; the frame after a hard cut
 /// is sharp; buffers step once per frame and every sample reads frame n's state; with

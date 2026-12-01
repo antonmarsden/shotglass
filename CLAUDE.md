@@ -287,6 +287,11 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   plans frame n (iFrame, footage, buffer state; comps via `blur_offset`); buffers step once per frame
   and read `@picture` sharp. A shot's `shutter` / `subframes` override the film's for the
   whole frame (`Movie::shutter_at`, interpolated over a transition; `subframes_at`, the larger over one; shutter 0 = all sub-frames at the frame's time, #174). The player never sets it. One sub-frame everywhere is None (`Movie::subframes`), and a one-sub-frame frame takes the old path.
+  Invariant layers (#185): within a blurred frame, a film layer whose linked program reads no
+  clock uniform, no animated uniform and no pass (`@…`) is drawn once (`Which::Cached`, keyed by
+  its `ShotKeys` and size, per frame only) and its opacity still composited per sample; the
+  decision depends on (movie, n, program) only. `set_blur_cache(false)` draws everything;
+  selftest "motion blur: invariant layers…" compares both and counts `scene_draws`.
   Selftest "motion blur …"; design in `docs/design/motion-blur.md`.
 - **Every GL object is created and deleted through `gfx::Tracked`** (glow handles are plain
   numbers: dropping one from a `Vec` leaks it silently). Selftest "GL objects: …" cycles a
