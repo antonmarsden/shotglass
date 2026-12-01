@@ -71,6 +71,10 @@ const CHECKS: &[Check] = &[
         run: subframe_preview,
     },
     Check {
+        name: "motion blur: a frozen outgoing shot samples as at the transition start (#202)",
+        run: freeze_samples,
+    },
+    Check {
         name: "linear-hdr: a value over 1 survives layer, comp, accumulation and output",
         run: linear_hdr,
     },

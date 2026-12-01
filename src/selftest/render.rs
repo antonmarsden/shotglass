@@ -2245,3 +2245,58 @@ pub(super) fn subframe_preview(gl: &Gl, dir: &Path) -> Result<String> {
     }
     Ok(format!("caps while adapting: {path:?}"))
 }
+
+/// #202: a frozen outgoing shot's sample state (iSubframe, iSubframeLens/Pixel) is the
+/// transition start's, so a frame drawn on its own matches one drawn after an earlier
+/// frame of the transition filled the freeze cache.
+pub(super) fn freeze_samples(gl: &Gl, dir: &Path) -> Result<String> {
+    write(
+        dir,
+        &[
+            (
+                "a.glsl",
+                &scene(
+                    "fragColor = vec4(iSubframeLens, iSubframePixel.x * 0.5 + float(iSubframe) * 0.125, 1.0);",
+                ),
+            ),
+            ("b.glsl", &scene("fragColor = vec4(0.0, 0.0, 1.0, 1.0);")),
+            (
+                "hold.glsl",
+                "vec4 transition(vec2 uv) { return getFromColor(uv); }\n",
+            ),
+        ],
+    )?;
+    let m = movie(
+        dir,
+        "fps = 10\nsubframes = 4\nshutter = 0\n\
+         [[shot]]\nid=\"a\"\nscene=\"a.glsl\"\nduration=1\n\
+         [[shot]]\nid=\"b\"\nscene=\"b.glsl\"\nduration=1\n\
+         transition = { type = \"hold.glsl\", duration = 0.8, freeze = true }\n",
+    )?;
+    let frame = |r: &mut crate::gfx::Renderer, n: u64| -> Result<Frame> {
+        r.render(&m, W, H, &FrameInfo::frame(&m, n), true)
+            .ok_or_else(|| anyhow!("nothing rendered at frame {n}"))?;
+        r.read_output().ok_or_else(|| anyhow!("no output"))
+    };
+    let fresh = || -> Result<crate::gfx::Renderer> {
+        let mut r = renderer(gl, &m)?;
+        r.set_readback(true);
+        r.set_motion_blur(true);
+        Ok(r)
+    };
+    // The transition runs 0.2..1.0 s: frames 3 and 5 are both inside it.
+    let mut warm = fresh()?;
+    frame(&mut warm, 3)?;
+    let after = frame(&mut warm, 5)?;
+    let alone = frame(&mut fresh()?, 5)?;
+    expect_same(
+        "frame 5 after frame 3 vs on its own",
+        &after,
+        &alone,
+        0,
+        0.0,
+    )?;
+    let first = frame(&mut fresh()?, 3)?;
+    expect_same("frame 3 vs frame 5 (frozen)", &first, &alone, 0, 0.0)?;
+    Ok("frozen frames 3 and 5 match, cold and cached".into())
+}
