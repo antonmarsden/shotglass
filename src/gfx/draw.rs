@@ -14,13 +14,17 @@ impl Renderer {
         info: &FrameInfo,
         blocking: bool,
     ) -> Option<glow::Texture> {
-        if self.motion_blur
-            && movie.subframes.is_some()
-            && movie.blur_offsets(film_frame(movie, info.t)).len() > 1
-        {
-            let r = self.render_blurred(movie, w, h, info, blocking);
-            self.audit("render");
-            return r;
+        if self.motion_blur && movie.subframes.is_some() {
+            // The shutter is placed around the time asked for (`frame_time(n)` for a
+            // film frame; a still between frames keeps its own time, as without blur).
+            // One schedule (#204) decides the path and drives the sub-frames.
+            let n = film_frame(movie, info.t);
+            let samples = movie.blur_samples_at(n, info.t as f64);
+            if samples.len() > 1 {
+                let r = self.render_blurred(movie, w, h, info, n, &samples, blocking);
+                self.audit("render");
+                return r;
+            }
         }
         if let Some(a) = self.accum.take() {
             unsafe {
@@ -33,19 +37,23 @@ impl Renderer {
     }
 
     /// Motion blur (#170): film frame n (the one on screen at `info.t`) as the mean of
-    /// the whole frame drawn at `info.t` + each of `Movie::blur_offsets(n)`, decoded to
+    /// the whole frame drawn at `info.t` + each offset of `samples`
+    /// (`Movie::blur_samples_at(n, info.t)`), decoded to
     /// linear light and summed with each sample's weight (#186) in an RGBA32F target (#179), then
     /// encoded back to sRGB into the output. None (never a single sample passed off as
     /// the mean) unless both linear passes are ready. Every sample
     /// renders frame n: iFrame, buffer state and footage frames are frame n's (comps:
     /// the comp frame at the frame's own time); iTime, the timeline, layers, comps and
     /// transitions follow the sample's time.
+    #[allow(clippy::too_many_arguments)]
     fn render_blurred(
         &mut self,
         movie: &Movie,
         w: i32,
         h: i32,
         info: &FrameInfo,
+        n: u64,
+        samples: &[(f64, f64)],
         blocking: bool,
     ) -> Option<glow::Texture> {
         let (w, h) = (w.max(1), h.max(1));
@@ -62,12 +70,8 @@ impl Renderer {
         if self.prog(to_linear).is_none() || self.prog(from_linear).is_none() {
             return None;
         }
-        let n = film_frame(movie, info.t);
-        // The shutter is placed around the time asked for (`frame_time(n)` for a film
-        // frame; a still between frames keeps its own time, as without blur). Samples
-        // after it (#186: centred or leading) still render frame n.
-        let samples = movie.blur_samples_at(n, info.t as f64);
-        self.subframe_seed = crate::sampling::frame_seed(&movie.title, n as i64);
+        // Samples after the frame's time (#186: centred or leading) still render frame n.
+        let seed = crate::sampling::frame_seed(&movie.title, n as i64);
         let flip = self.flip_output;
         let mut done = Some(());
         // #185: the cache lives for this frame only (its decisions are per frame).
@@ -81,15 +85,15 @@ impl Renderer {
             let sub = FrameInfo { t, ..*info };
             // Wrapped, as comp times are derived from the (wrapped) sample time: a comp
             // then finds the comp frame of the frame's own time, over a loop's seam too.
-            self.blur_offset = t - info.t;
-            self.subframe = (k as i32, samples.len() as i32);
+            let offset = t - info.t;
+            self.subframe = SubSample::new(seed, k as i32, samples.len() as i32);
             // Samples are drawn upright and the resolve flips once, as a frame would.
             self.flip_output = false;
             self.skip_output = self.hdr;
-            let r = self.render_at_inner(movie, w, h, &sub, movie.at(t), n, blocking);
+            let r = self.render_at_inner(movie, w, h, &sub, movie.at(t), n, offset, blocking);
             self.skip_output = false;
             self.flip_output = flip;
-            self.subframe = (0, 1);
+            self.subframe = SubSample::NEUTRAL;
             if r.is_none() {
                 done = None;
                 break;
@@ -136,7 +140,6 @@ impl Renderer {
                 self.gl.blend_color(0.0, 0.0, 0.0, 0.0);
             }
         }
-        self.blur_offset = 0.0;
         self.free_blur_layers(false);
         done?;
         // The resolve: the linear mean, sRGB-encoded into the RGBA8 output (flipped for
@@ -222,7 +225,7 @@ impl Renderer {
         blocking: bool,
     ) -> Option<glow::Texture> {
         let n = film_frame(movie, info.t);
-        let r = self.render_at_inner(movie, w, h, info, at, n, blocking);
+        let r = self.render_at_inner(movie, w, h, info, at, n, 0.0, blocking);
         self.audit("render_at");
         r
     }
@@ -236,6 +239,7 @@ impl Renderer {
         info: &FrameInfo,
         at: At,
         n: u64,
+        offset: f32,
         blocking: bool,
     ) -> Option<glow::Texture> {
         let copy = self.copy?;
@@ -283,7 +287,12 @@ impl Renderer {
             movie,
             0,
             at,
-            (info.t, info.frame, n),
+            SeqClock {
+                t: info.t,
+                frame: info.frame,
+                n,
+                offset,
+            },
             (w, h),
             (sw, sh),
             blocking,
@@ -551,7 +560,7 @@ impl Renderer {
                     };
                     // #185: a film layer invariant over a blurred frame draws once.
                     let cache = self.blur_cache
-                        && self.subframe.1 > 1
+                        && self.subframe.n > 1
                         && p.seq == 0
                         && p.step.is_none()
                         && self.layer_invariant(&k, &layer.uniforms);
@@ -757,15 +766,14 @@ impl Renderer {
                 gl.uniform_1_i32(Some(l), info.frame);
             }
             // Sub-frames (#174): neutral (0, 1, 0.5) outside motion blur and in buffers.
-            let (sk, sn) = self.subframe;
+            let SubSample { k, n, lens, pixel } = self.subframe;
             if let Some(l) = p.loc("iSubframe") {
-                gl.uniform_1_i32(Some(l), sk);
+                gl.uniform_1_i32(Some(l), k);
             }
             if let Some(l) = p.loc("iSubframeCount") {
-                gl.uniform_1_i32(Some(l), sn);
+                gl.uniform_1_i32(Some(l), n);
             }
             // Sample sets (#187): (0.5, 0.5) with one sub-frame, as above.
-            let (lens, pixel) = crate::sampling::subframe_samples(self.subframe_seed, sk, sn);
             if let Some(l) = p.loc("iSubframeLens") {
                 gl.uniform_2_f32(Some(l), lens[0], lens[1]);
             }
