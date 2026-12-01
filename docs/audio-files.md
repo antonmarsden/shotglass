@@ -52,10 +52,14 @@ Play a line at a cue:
 
 ```glsl
 vec2 mainSound(int samp, float time) {
-  int at = int(CUE_HALL_START * iSampleRate);
+  int at = int(floor(CUE_HALL_START * iSampleRate + 0.5));   // round, never truncate
   return audio_voice(samp - at) * 0.9;
 }
 ```
+
+Work out file positions from `samp` in whole samples, rounding a start time once, not
+from `time`: float time can put a read one sample off on some GPUs, and on a sharp attack
+that is clearly audible in a comparison.
 
 In a shot sound, `samp` is still the film's sample index, so use `iShotStart`:
 `audio_hit(samp - int(floor(iShotStart * iSampleRate + 0.5)))`. Because the read is a lookup,
