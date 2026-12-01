@@ -2,7 +2,7 @@
 
 What a shot can bind to `iChannel0..7`: images, image sequences (footage) and laid-out text, plus getting fonts.
 
-[README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Sound](sound.md) · [Loop films](loop-films.md) · [The player](player.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
+[README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Linear HDR](hdr.md) · [Motion blur](motion-blur.md) · [Sound](sound.md) · [Loop films](loop-films.md) · [The player](player.md) · [Player control channel](control.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
 
 ## Textures
 
@@ -348,6 +348,8 @@ inter_italic = "<inter/Inter-Italic[opsz,wght].ttf>"
   purpose, `SHOTGLASS_LIB_INTER` points at a local copy, and `freeze`/`bundle` copy in
   exactly the font files a film uses, with their licence. Commit `shotglass.lock`;
   there's no need to commit font files.
+- Families come from the google/fonts repository on GitHub; set `SHOTGLASS_GOOGLE_FONTS`
+  to another git URL (a mirror) to fetch them from there.
 - Entries are named after the family, plus the weight and `_italic` for other styles;
   `fonts add` prints a variable font's axes, for `variations`. Rename entries as you like.
 - Licences come from where Google Fonts keeps the family: nearly all SIL OFL 1.1, a few

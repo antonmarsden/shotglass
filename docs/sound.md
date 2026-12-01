@@ -2,7 +2,7 @@
 
 Music, per-shot sound and the mix pass, all synthesised on the GPU in GLSL.
 
-[README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Sound](sound.md) · [Loop films](loop-films.md) · [The player](player.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
+[README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Linear HDR](hdr.md) · [Motion blur](motion-blur.md) · [Sound](sound.md) · [Loop films](loop-films.md) · [The player](player.md) · [Player control channel](control.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
 
 ## Sound
 
@@ -27,7 +27,8 @@ vec2 mainSound(int samp, float time) {
 
 **Shot sounds** (`sound = "sfx/candle.glsl"` on a shot) use the same signature, but
 `time` is shot-local (like `iTime`) and the shot's uniforms are available, evaluated
-at that time. A candle's sound that multiplies by the `uLight` its scene uses dies
+at that time, as are `iShotStart` and `iShotDuration` (the shot's start in film time and
+its length, seconds). A candle's sound that multiplies by the `uLight` its scene uses dies
 exactly when the flame does. Shot sounds move with their shot when you retime the
 edit. During a transition the outgoing and incoming sounds crossfade, using the
 transition's ease and equal-power gains. `sound_lead` starts a sound before its

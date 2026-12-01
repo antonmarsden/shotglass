@@ -2,7 +2,7 @@
 
 Every `shotglass` command and its options, and exporting a film to video (WebM built in, other formats with ffmpeg).
 
-[README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Sound](sound.md) · [Loop films](loop-films.md) · [The player](player.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
+[README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Linear HDR](hdr.md) · [Motion blur](motion-blur.md) · [Sound](sound.md) · [Loop films](loop-films.md) · [The player](player.md) · [Player control channel](control.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
 
 ## Command line
 
@@ -189,10 +189,9 @@ WebM writer do the rest. It needs ffmpeg and ffprobe (see [Installing ffmpeg](#i
   conformed file, not the source, is the film's input: commit it.
 - The source's matrix and range are kept (tagged in the file) when SVT-AV1 can tag them;
   RGB sources and unusual tags are converted to BT.709, limited range. HDR is refused.
-- The first audio track is kept, as Opus at 48 kHz stereo, aligned to the first frame.
+- The first audio track is kept (a clip's; an image sequence has none), as Opus at 48 kHz stereo, aligned to the first frame.
   Films don't play clip sound yet (#32); it's kept so the clip needn't be conformed again.
 - An AV1 WebM shotglass can already read is left alone ("nothing to do"), or copied to `-o`.
-- Audio is dropped.
 
 ## Exporting assembled shaders
 
