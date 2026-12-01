@@ -45,6 +45,9 @@ soundtrack rate (the output device's rate when playing, often 48 or 44.1 kHz; `w
 film loads, so sample `k` of the file lines up with sample `k` of the soundtrack whatever its
 original rate.
 
+`shotglass check` (and the player, in its terminal) warns about a file no sound shader reads,
+like an unused texture. A read inside a comment counts, and so does one in an included file.
+
 Play a line at a cue:
 
 ```glsl

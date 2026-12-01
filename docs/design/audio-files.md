@@ -93,6 +93,16 @@ The decoders are listed by `shotglass licenses` for films with `[audio]`
   sound programs, so new track keys, so no stale chunk is ever reused. Files that don't
   change keep their chunks.
 
+## Unused files
+
+`sound::unused_audio` warns, as `[textures]` does, about an entry no sound shader reads:
+`audio_<name>` or `audio_<name>_frames` must appear as a word in an assembled music,
+shot sound or mix source (includes and libraries included, the generated header left
+out). It is a text scan, so a read in a comment counts (no false warning for a line
+commented out for a moment), and a name built with `##` in a macro isn't seen. If a
+source can't be assembled, nothing is judged (the missing file is reported anyway).
+`check --strict` fails on it like any warning.
+
 ## Channel layouts
 
 Mono is copied to both channels; stereo is kept. More channels are refused ("downmix it

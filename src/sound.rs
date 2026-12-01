@@ -139,6 +139,51 @@ vec2 audio_{n}(int samp) {{ return sg_audio_fetch(sg_audiooff_{n}, sg_audiolen_{
     s
 }
 
+/// `[audio]` entries no sound shader reads (#32), for a warning like `[textures]`'
+/// "isn't used". A file counts as read when `audio_<name>` or `audio_<name>_frames`
+/// appears as a word in an assembled music, shot sound or mix source (includes and
+/// libraries too; comments count, so a commented-out read doesn't warn). None when a
+/// source can't be assembled: that is reported elsewhere, and nothing can be judged.
+pub fn unused_audio(m: &Movie) -> Option<Vec<String>> {
+    if m.audio.is_empty() {
+        return Some(vec![]);
+    }
+    let d = Dialect::BASELINE;
+    let cues = m.cue_defines();
+    let header = audio_header(m);
+    let mut sources = vec![];
+    if let Some(p) = &m.music {
+        sources.push(music_source(d, m, &cues, p).ok()?);
+    }
+    for (i, shot) in m.shots.iter().enumerate() {
+        if shot.sound.is_some() {
+            sources.push(shot_sound_source(d, m, &cues, i).ok()?);
+        }
+    }
+    if let Some(p) = &m.mix {
+        sources.push(mix_source(d, m, &cues, p).ok()?);
+    }
+    let mut words = HashSet::new();
+    for src in &sources {
+        let text = src.text.replace(&header, "");
+        words.extend(
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|w| w.starts_with("audio_"))
+                .map(str::to_string),
+        );
+    }
+    Some(
+        m.audio
+            .iter()
+            .filter(|a| {
+                !words.contains(&format!("audio_{}", a.name))
+                    && !words.contains(&format!("audio_{}_frames", a.name))
+            })
+            .map(|a| a.name.clone())
+            .collect(),
+    )
+}
+
 const SAMPLE_INDEX: &str =
     "int s = iBlockOffset + int(gl_FragCoord.y) * iBlockWidth + int(gl_FragCoord.x);";
 

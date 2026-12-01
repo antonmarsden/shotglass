@@ -1618,6 +1618,17 @@ impl Movie {
     /// version (the player keeps the last working one), and so does going over
     /// `audiofile::MAX_FRAMES` in all.
     fn load_audio(&mut self) -> Result<()> {
+        self.load_audio_files()?;
+        for name in crate::sound::unused_audio(self).unwrap_or_default() {
+            self.warnings.push(format!(
+                "[audio] {name} isn't read by any sound shader (call audio_{name}(samp) in \
+                 music, a shot sound or the mix, or remove it)"
+            ));
+        }
+        Ok(())
+    }
+
+    fn load_audio_files(&mut self) -> Result<()> {
         let mut total = 0usize;
         for a in &mut self.audio {
             let pcm = crate::audiofile::load(&a.path)
