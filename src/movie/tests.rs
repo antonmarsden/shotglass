@@ -3156,15 +3156,8 @@ fn subframes_and_shutter_are_parsed_and_validated() {
 
 #[test]
 fn working_space_and_output_are_parsed_and_validated() {
-    let film = |b: &str| {
-        fixture(
-            &format!(
-                "{b}
-{M}"
-            ),
-            Path::new("."),
-        )
-    };
+    let film = |b: &str| fixture(&format!("{b}\n{M}"), Path::new("."));
+    let hdr = |o: &str| film(&format!("working = \"linear-hdr\"\noutput = \"{o}\""));
     let m = fixture(M, Path::new(".")).unwrap();
     assert!(!m.linear_hdr);
     assert_eq!(m.output, None);
@@ -3172,37 +3165,21 @@ fn working_space_and_output_are_parsed_and_validated() {
     let m = film("working = \"linear-hdr\"").unwrap();
     assert!(m.linear_hdr);
     assert_eq!(m.output, None);
-    let m = film(
-        "working = \"linear-hdr\"
-output = \"fx/out.glsl\"",
-    )
-    .unwrap();
+    let m = hdr("fx/out.glsl").unwrap();
     assert_eq!(m.output.as_deref(), Some("fx/out.glsl"));
+    // Live reload watches a film-file output transform.
     assert!(
         m.referenced_files()
             .contains(&Path::new("./fx/out.glsl").to_path_buf())
     );
-    for (bad, says) in [
-        ("working = \"hdr\"", "linear-hdr"),
-        ("output = \"fx/out.glsl\"", "linear-hdr"),
-        (
-            "working = \"linear-hdr\"
-output = \"agx\"",
-            "library",
-        ),
-        (
-            "working = \"linear-hdr\"
-output = \"kit/tonemap/agx\"",
-            "[libraries]",
-        ),
-        (
-            "working = \"linear-hdr\"
-output = \"../out.glsl\"",
-            "output",
-        ),
+    for (e, says) in [
+        (err(film("working = \"hdr\"")), "linear-hdr"),
+        (err(film("output = \"fx/out.glsl\"")), "linear-hdr"),
+        (err(hdr("agx")), "library"),
+        (err(hdr("kit/tonemap/agx")), "[libraries]"),
+        (err(hdr("../out.glsl")), "output"),
     ] {
-        let e = err(film(bad));
-        assert!(e.contains(says), "{bad}: {e}");
+        assert!(e.contains(says), "{e}");
     }
 }
 
