@@ -14,14 +14,54 @@ impl Renderer {
         info: &FrameInfo,
         blocking: bool,
     ) -> Option<glow::Texture> {
-        if self.motion_blur
-            && movie.subframes.is_some()
-            && movie.blur_offsets(film_frame(movie, info.t)).len() > 1
-        {
-            let r = self.render_blurred(movie, w, h, info, blocking);
-            self.audit("render");
+        if self.motion_blur && movie.subframes.is_some() {
+            let n = film_frame(movie, info.t);
+            let full = movie.blur_samples_at(n, info.t as f64);
+            let count = full.len() as u32;
+            let samples = match self.subframe_cap {
+                Some(cap) if cap < count => movie.blur_samples_capped(n, info.t as f64, cap),
+                _ => full,
+            };
+            let drawn = samples.len() as u32;
+            if drawn > 1 {
+                let gl = self.gl.clone();
+                if let Some(t) = &mut self.timer {
+                    t.begin_frame(&gl);
+                }
+                let r = self.render_blurred(movie, w, h, info, &samples, blocking);
+                if let Some(t) = &mut self.timer {
+                    t.end_frame(&gl, r.is_some().then_some(drawn));
+                }
+                if r.is_some() {
+                    self.last_subframes = (drawn, count);
+                }
+                self.audit("render");
+                return r;
+            }
+            // One sub-frame (the film's, or the preview's cap): drawn as a frame
+            // without blur, at the frame's time.
+            let r = self.render_plain(movie, w, h, info, blocking);
+            if r.is_some() {
+                self.last_subframes = (1, count);
+            }
             return r;
         }
+        let r = self.render_plain(movie, w, h, info, blocking);
+        if r.is_some() {
+            self.last_subframes = (1, 1);
+        }
+        r
+    }
+
+    /// A frame drawn once (no sub-frames): frees motion blur's targets.
+    fn render_plain(
+        &mut self,
+        movie: &Movie,
+        w: i32,
+        h: i32,
+        info: &FrameInfo,
+        blocking: bool,
+    ) -> Option<glow::Texture> {
         if let Some(a) = self.accum.take() {
             unsafe {
                 self.gl.free_framebuffer(a.fbo);
@@ -46,6 +86,7 @@ impl Renderer {
         w: i32,
         h: i32,
         info: &FrameInfo,
+        samples: &[(f64, f64)],
         blocking: bool,
     ) -> Option<glow::Texture> {
         let (w, h) = (w.max(1), h.max(1));
@@ -66,7 +107,6 @@ impl Renderer {
         // The shutter is placed around the time asked for (`frame_time(n)` for a film
         // frame; a still between frames keeps its own time, as without blur). Samples
         // after it (#186: centred or leading) still render frame n.
-        let samples = movie.blur_samples_at(n, info.t as f64);
         self.subframe_seed = crate::sampling::frame_seed(&movie.title, n as i64);
         let flip = self.flip_output;
         let mut done = Some(());

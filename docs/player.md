@@ -21,6 +21,7 @@ Play films and load libraries from sources you trust.
 | L | loop the shot or transition under the playhead (or double-click the timeline) |
 | 1 2 3 | speed ¼×, ½×, 1× |
 | Q | cycle render scale: auto, 100%, 50% |
+| B | sub-frame preview on / off: motion blur and lens sub-frames ([Motion blur](motion-blur.md#where-it-applies)) |
 | M | mute |
 | R | reload now |
 | H / Tab | hide the side panel |
@@ -40,7 +41,9 @@ To scrub, click or drag on the timeline. Hatched blocks are transitions;
   is above 90% of a film frame, and climbs back as soon as there's room.
   Slow frames caused by compiling or sound synthesis don't count. When you
   pause, it renders at full quality. To fix the scale, use
-  `play --scale 1.0` (or press Q).
+  `play --scale 1.0` (or press Q). With the sub-frame preview on (B), the
+  sub-frame count gives way before the resolution and comes back after it
+  ([Motion blur](motion-blur.md#where-it-applies)).
 - **Shaders compile ahead of the playhead**, on driver threads where the GPU
   supports `KHR_parallel_shader_compile`, and get one tiny warm-up draw each. While
   playing, the player never waits for a compile: if a shot isn't ready, the previous

@@ -23,6 +23,21 @@ Rejected alternative: **averaging the last N rendered frames** (frame blending).
 motion it shows strobing copies, not streaks, since the in-between times are never
 rendered. It's a separate effect (#75 lists frame blending for footage).
 
+## The player's preview (#176)
+
+The player draws sub-frames only with its preview on (B), and then at an adaptive
+count: frame n's count halved until it is at most a cap (`Movie::blur_samples_capped`:
+same window, offset, curve and resampling; the sample sets of the count drawn), the cap
+a power of two chosen from GPU time like the render scale. Order: **fewer sub-frames
+first, then lower resolution**, and back in the reverse order (sub-frames are a
+nicety, resolution is the picture). Hysteresis: halve above 90% of the budget to fit
+80%, double only when predicted under 60%. A blurred frame is timed as one
+`GL_TIME_ELAPSED` query around all its sub-frames (the auto scale's budget covers the
+whole frame); strip counts use the time per sub-frame. Paused and idle, the full
+count. Rejected: a fixed preview count (wastes the 3060's headroom on light films,
+stalls on heavy ones), and lowering resolution first (the whole picture goes soft to
+keep a nicety; with fewer sub-frames everything but the streak stays as exported).
+
 ## Answers to the open questions
 
 ### The field
