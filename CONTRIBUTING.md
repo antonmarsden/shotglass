@@ -134,6 +134,39 @@ None of the machines has a real GPU:
 | Windows | Mesa llvmpipe ([mesa-dist-win](https://github.com/pal1000/mesa-dist-win)) | the selftest's video export (no ffmpeg; PNG + WAV export still checked) |
 | macOS | Apple Software Renderer (OpenGL 4.1; the runners have no GPU) | none of the golden tests (they compare against the same llvmpipe references; this renderer's built-in `sin`/`cos` are ~5e-4 off, so the demo computes its camera rotation itself; it blends mipmaps a little differently, so the textures film `tests/films/channels` allows a mean difference of 0.4/255 instead of 0.25). The selftest's "sound matches exactly" comparisons (chunked, banded, streamed, exported) are reported, not failed: this renderer's sound differs by about 1e-5 with the size of the block drawn (`INEXACT_SOUND_RENDERERS` in `selftest/support.rs`); everything else in those checks still runs. Also the video export, as on Windows. |
 
+### Testing on macOS (Apple Software Renderer)
+
+The macOS runners have no GPU, so CI renders with the Apple Software Renderer, and it
+behaves differently from llvmpipe and real GPUs in ways that matter for exact
+comparisons. You can't reproduce it on Linux or Windows: test a hypothesis by pushing
+a branch and starting the job by hand (`gh workflow run ci.yml --ref <branch>`, about
+15 minutes). A temporary selftest check that returns its measurements in its `Ok`
+note is the quickest probe (its line shows in the job log); take it out before merging.
+
+Known behaviour:
+
+- **Built-in `sin`/`cos` are about 5e-4 off** (see "Golden images" below).
+- **Mipmaps blend slightly differently** (the channels film's golden tolerance).
+- **Sound differs by about 1e-5 with the block size**, so exact sound comparisons are
+  noted, not failed (`INEXACT_SOUND_RENDERERS`).
+- **Scissored strips were left partly undrawn**, so slow frames use viewport strips.
+- **2×2 pixel quads are grouped from the viewport origin.** A strip that started on an
+  odd row changed `dFdy`/`fwidth` and texture LOD, so the picture depended on the
+  timer-driven strip count. Strip edges are on even rows now; the strip selftest uses
+  derivatives to pin it.
+- **Multi-pass state differs by 1/255 depending on what was drawn before (unexplained).**
+  A buffer fold reached by stepping through earlier frames can differ from a fresh
+  render of the same frame by one level on a fraction of a percent of pixels; video
+  played vs sought shows the same. The counts change from run to run, and the same film
+  in the same process sometimes differs and sometimes doesn't. So the selftest's exact
+  comparisons of buffer states and video frames are noted there, not failed
+  (`expect_fold`). Ruled out so far: dithering (`GL_DITHER` off changed nothing), the
+  renderer being non-deterministic for a single draw (the same frame drawn repeatedly
+  is exact), a pass sampling its own target (none does), and a target's undrawn
+  texels being read (clearing new targets changed nothing on NVIDIA). Untested leads:
+  how the renderer reuses memory for textures created after others were freed, and the
+  paths that copy targets (checkpoint blits, readbacks).
+
 ### Kit canary
 
 The tests above never use shotglass-kit: the demo keeps its own shared GLSL

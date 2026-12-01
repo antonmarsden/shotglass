@@ -160,7 +160,9 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   a tolerance over cross-platform hashes.
 - **Slow frames are drawn in viewport strips, never scissored ones** (the Apple Software
   Renderer leaves parts of scissored strips undrawn: stale rows from the previous frame).
-  Selftest "slow frames drawn in strips" pins the count with `set_tiles(Some(n))`.
+  Selftest "slow frames drawn in strips" pins the count with `set_tiles(Some(n))`. Strip edges are on even rows: an odd
+  origin regroups 2×2 quads there, so `dFdy`/`fwidth` and texture LOD changed with the
+  (timer-driven) strip count.
 - **Don't trust built-in `sin`/`cos` where an error is magnified** (the Apple Software
   Renderer's are ~5e-4 off): the demo's `rot()` uses `sincosPrecise` (common.glsl), or
   its zoomed close-up camera lands on different floor/wall points than on llvmpipe.
@@ -273,8 +275,9 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   inactive anchor (`@<anchor>` unbound), warm loops, comps, scratch sets across resizes, and
   edits below vs above the anchor.
   Buffer steps never draw in strips (the strip count follows the GPU timer). On the Apple
-  Software Renderer folds reached by different paths differ by 1/255 (cause unknown, not
-  strips) and float state compounds it, so the selftest's buffer comparisons
+  Software Renderer folds reached by different paths differ by 1/255 (cause unknown, not dither,
+  strips or feedback loops; varies run to run: "Testing on macOS" in CONTRIBUTING.md)
+  and float state compounds it, so the selftest's buffer comparisons
   (`expect_fold`) note mismatches there instead of failing, as for sound. Phase 2
   (#137): approximate frames (progressive scrub, `preview_lookback`) exist only while
   the player sets `set_scrub_preview`; lookback states are never checkpointed or stepped

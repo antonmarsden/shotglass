@@ -843,13 +843,24 @@ impl Renderer {
             // for sound blocks: gl_FragCoord stays window-relative, so the picture is
             // the same. Not a scissor: the Apple Software Renderer left parts of
             // scissored strips undrawn (stale rows from the previous frame).
-            let tiles = self.tiles.clamp(1, sh.max(1) as u32) as i32;
+            // Strip edges sit on even rows: a renderer that pairs pixels into 2×2
+            // quads from the viewport origin (the Apple Software Renderer) would
+            // otherwise pair different rows, changing dFdy/fwidth and texture LOD,
+            // so the picture would depend on the (timer-driven) strip count.
+            let tiles = self.tiles.clamp(1, (sh / 2).max(1) as u32) as i32;
             if tiles == 1 {
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
             } else {
+                let edge = |i: i32| {
+                    if i == tiles {
+                        sh
+                    } else {
+                        (sh * i / tiles) & !1
+                    }
+                };
                 for i in 0..tiles {
-                    let y0 = sh * i / tiles;
-                    let y1 = sh * (i + 1) / tiles;
+                    let y0 = edge(i);
+                    let y1 = edge(i + 1);
                     gl.viewport(0, y0, sw, y1 - y0);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                     gl.flush();
