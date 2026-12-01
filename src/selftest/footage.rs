@@ -703,3 +703,39 @@ pub(super) fn footage_unpack_state(gl: &Gl, dir: &Path) -> Result<String> {
     }
     result.map(|_| format!("{} bands", r.texture_bands))
 }
+
+/// Motion blur (#201): a footage decode failure in any shutter sample is reported, even
+/// when a later sample has no footage (a layer ending mid-shutter), and the next frame
+/// starts clear.
+pub(super) fn footage_broken_blurred(gl: &Gl, dir: &Path) -> Result<String> {
+    sequence(dir, "f/b_", 10, 4, 2)?;
+    for k in 1..10 {
+        let path = dir.join(format!("f/b_{k:02}.png"));
+        let bytes = std::fs::read(&path)?;
+        std::fs::write(&path, &bytes[..bytes.len() / 2])?;
+    }
+    write(
+        dir,
+        &[
+            ("s.glsl", &footage_scene()),
+            ("flat.glsl", &scene("fragColor = vec4(0.2, 0.3, 0.4, 1.0);")),
+        ],
+    )?;
+    let toml = "fps = 10\nsubframes = 4\nshutter = 360\n\
+                [[shot]]\nid=\"a\"\nscene=\"flat.glsl\"\nduration=1\n\
+                [[layer]]\nid=\"l\"\nscene=\"s.glsl\"\nfrom=0.3\nto=0.52\n\
+                channels = [{ frames = \"f/b_##.png\", in_frame = 1 }]\n";
+    let m = movie(dir, toml)?;
+    let mut r = renderer(gl, &m)?;
+    r.set_readback(true);
+    r.set_motion_blur(true);
+    for (n, want) in [(4u64, true), (5, true), (8, false)] {
+        r.render(&m, W, H, &FrameInfo::frame(&m, n), true)
+            .ok_or_else(|| anyhow!("frame {n}: nothing rendered"))?;
+        let got = r.footage_failure().is_some();
+        if got != want {
+            bail!("frame {n}: footage failure reported = {got}, wanted {want}");
+        }
+    }
+    Ok(String::new())
+}

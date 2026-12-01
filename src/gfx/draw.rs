@@ -49,6 +49,9 @@ impl Renderer {
         blocking: bool,
     ) -> Option<glow::Texture> {
         let (w, h) = (w.max(1), h.max(1));
+        // Each frame starts clear; the first sample's footage failure is kept (#201).
+        self.footage_failure = None;
+        let mut failure: Option<String> = None;
         // `composite_into` skips a program that isn't ready: the output would be the last
         // sample. Both passes compile in `set_movie`, so this only fails with them.
         // linear-hdr (#184): samples are linear already (copied in from the float
@@ -90,6 +93,10 @@ impl Renderer {
             self.skip_output = false;
             self.flip_output = flip;
             self.subframe = (0, 1);
+            // A later sample without footage must not clear an earlier one's failure.
+            if failure.is_none() {
+                failure = self.footage_failure.take();
+            }
             if r.is_none() {
                 done = None;
                 break;
@@ -138,6 +145,7 @@ impl Renderer {
         }
         self.blur_offset = 0.0;
         self.free_blur_layers(false);
+        self.footage_failure = failure;
         done?;
         // The resolve: the linear mean, sRGB-encoded into the RGBA8 output (flipped for
         // readback if asked).

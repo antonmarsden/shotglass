@@ -243,6 +243,10 @@ const CHECKS: &[Check] = &[
         run: footage_broken,
     },
     Check {
+        name: "footage: a broken frame in an early shutter sample is reported (#201)",
+        run: footage_broken_blurred,
+    },
+    Check {
         name: "footage: frames a buffer reads are prefetched (no stalls while playing)",
         run: footage_buffer_prefetch,
     },
