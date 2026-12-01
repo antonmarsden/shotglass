@@ -1962,3 +1962,130 @@ pub(super) fn subframe_uniforms(gl: &Gl, dir: &Path) -> Result<String> {
         crate::gfx::subframe_jitter(1, 4)
     ))
 }
+
+/// Sub-frame sample sets (#187): `sampling::subframe_samples` has the contract's
+/// properties (stratified per dimension and in 2-D, also over stretches of the shutter;
+/// lens, pixel and time decorrelated; deterministic, per film and frame); a blurred
+/// frame is the mean of the `iSubframeLens` / `iSubframePixel` each sub-frame saw for
+/// its film and frame (a layer reading only them too: never cached as invariant), the
+/// same run to run and different the next frame; a buffer and one sample
+/// sees (0.5, 0.5).
+pub(super) fn subframe_samples(gl: &Gl, dir: &Path) -> Result<String> {
+    crate::sampling::properties(crate::sampling::subframe_samples)
+        .map_err(|e| anyhow!("sample-set property: {e}"))?;
+    write(
+        dir,
+        &[
+            (
+                "s.glsl",
+                &scene(
+                    "fragColor = uv.x < 0.5 ? vec4(iSubframeLens, iSubframePixel.x, 1.0)\n    : vec4(iSubframePixel.y, 0.0, 0.0, 1.0);",
+                ),
+            ),
+            // A layer reading only the sample sets (no clock, no pass): not invariant
+            // (#185), so drawn per sample; bottom left, its own lens point.
+            (
+                "l.glsl",
+                &scene(
+                    "fragColor = uv.y > 0.25 || uv.x > 0.5 ? vec4(0.0)\n    : vec4(iSubframeLens.yx, iSubframePixel.y, 1.0);",
+                ),
+            ),
+            // Bottom right: what the buffer saw (one sample: 0.5).
+            (
+                "m.glsl",
+                &scene(
+                    "fragColor = uv.y > 0.25 || uv.x < 0.5 ? vec4(0.0)\n    : vec4(texture(iChannel0, vec2(0.5)).rgb, 1.0);",
+                ),
+            ),
+            (
+                "b.glsl",
+                &scene("fragColor = vec4(iSubframeLens, iSubframePixel.x, 1.0);"),
+            ),
+        ],
+    )?;
+    let samples = 8;
+    let m = movie(
+        dir,
+        &format!(
+            "title = \"samples\"\nfps = 30\nsubframes = {samples}\nshutter = 180\n\
+             [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
+             [[buffer]]\nid=\"seen\"\nscene=\"b.glsl\"\nsize=[4, 4]\nformat=\"rgba32f\"\n\
+             [[layer]]\nid=\"lens\"\nscene=\"l.glsl\"\n\
+             [[layer]]\nid=\"show\"\nscene=\"m.glsl\"\nchannels=[\"@seen\"]\n"
+        ),
+    )?;
+    let grab = |blur: bool, n: u64| -> Result<Frame> {
+        let mut r = renderer(gl, &m)?;
+        r.set_readback(true);
+        r.set_motion_blur(blur);
+        r.render(&m, W, H, &FrameInfo::frame(&m, n), true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+        r.read_output().ok_or_else(|| anyhow!("no output"))
+    };
+    let px = |f: &Frame| -> [f32; 4] {
+        let (a, b) = (
+            f[(W as usize / 4, H as usize / 2)],
+            f[(W as usize * 3 / 4, H as usize / 2)],
+        );
+        [a[0], a[1], a[2], b[0]].map(|v| v as f32)
+    };
+    let low = |f: &Frame, x: usize| -> [f32; 3] {
+        let p = f[(x, H as usize * 7 / 8)];
+        [p[0], p[1], p[2]].map(|v| v as f32)
+    };
+    let (layer_x, buf_x) = (W as usize / 4, W as usize * 3 / 4);
+    let want = |n: u64| -> [f32; 4] {
+        let seed = crate::sampling::frame_seed("samples", n as i64);
+        let mut mean = [0f64; 4];
+        for k in 0..samples {
+            let (l, p) = crate::sampling::subframe_samples(seed, k, samples);
+            for (a, v) in mean.iter_mut().zip([l[0], l[1], p[0], p[1]]) {
+                let q = (v * 255.0).round() as u8;
+                *a += srgb_to_linear(q) / samples as f64;
+            }
+        }
+        mean.map(|l| linear_to_srgb(l) as f32)
+    };
+    let close = |g: [f32; 4], w: [f32; 4]| g.iter().zip(&w).all(|(g, w)| (g - w).abs() <= 1.0);
+    let n = 7;
+    let blurred = grab(true, n)?;
+    if !close(px(&blurred), want(n)) {
+        bail!(
+            "frame {n}: got {:?}, want the mean of the sub-frames' samples {:?}",
+            px(&blurred),
+            want(n)
+        );
+    }
+    // The layer sees each sample's points (lens.y, lens.x, pixel.y): its mean, not
+    // sample 0's, so it wasn't cached as invariant.
+    let w = want(n);
+    let layer_want = [w[1], w[0], w[3]];
+    let got = low(&blurred, layer_x);
+    if got
+        .iter()
+        .zip(&layer_want)
+        .any(|(g, w)| (g - w).abs() > 1.0)
+    {
+        bail!("layer in frame {n}: got {got:?}, want the mean {layer_want:?}");
+    }
+    // The buffer steps once per frame: one sample, (0.5, 0.5).
+    let got = low(&blurred, buf_x);
+    if got.iter().any(|g| (g - 128.0).abs() > 1.0) {
+        bail!("buffer saw {got:?}, want (0.5, 0.5, 0.5)");
+    }
+    let next = grab(true, n + 1)?;
+    if !close(px(&next), want(n + 1)) || want(n) == want(n + 1) {
+        bail!(
+            "frame {}: got {:?}, want {:?} (not frame {n}'s)",
+            n + 1,
+            px(&next),
+            want(n + 1)
+        );
+    }
+    expect_same("sample sets run to run", &blurred, &grab(true, n)?, 0, 0.0)?;
+    let sharp = px(&grab(false, n)?);
+    if !close(sharp, [128.0; 4]) {
+        bail!("one sample: got {sharp:?}, want (0.5, 0.5)");
+    }
+    Ok(String::new())
+}

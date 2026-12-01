@@ -3059,6 +3059,8 @@ pub const HEADER_UNIFORMS: &[&str] = &[
     "iSubframe",
     "iSubframeCount",
     "iSubframeJitter",
+    "iSubframeLens",
+    "iSubframePixel",
 ];
 
 /// Why `name` can't be a film's uniform: not a GLSL name, or one the engine declares.

@@ -3578,6 +3578,8 @@ fn uniforms_cannot_reuse_engine_names() {
     for (extra, what) in [
         ("uniforms.iSubframe = 1\n", "iSubframe"),
         ("uniforms.iSubframeJitter = 0.5\n", "iSubframeJitter"),
+        ("uniforms.iSubframeLens = 0.5\n", "iSubframeLens"),
+        ("uniforms.iSubframePixel = 0.5\n", "iSubframePixel"),
         ("uniforms.iTime = 1\n", "iTime"),
         (
             "[[layer]]\nid = \"l\"\nscene = \"a.glsl\"\nuniforms.iSubframeCount = 2\n",

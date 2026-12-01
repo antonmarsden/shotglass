@@ -222,19 +222,61 @@ blur *and* DoF, not N × M):
   and the lens are separate settings. Before #174 a closed shutter meant one sample.
   Films that don't read them render exactly as before: the uniforms
   are inactive and the passes are unchanged (same goldens).
-- **Reserved names:** `iSubframe`, `iSubframeCount`, `iSubframeJitter` and
-  `SG_HAS_SUBFRAME` are the engine's; a film's `uniforms.*` entry of one of these names
+- **Reserved names:** `iSubframe`, `iSubframeCount`, `iSubframeJitter`,
+  `iSubframeLens`, `iSubframePixel` (#187) and `SG_HAS_SUBFRAME` are the engine's; a film's `uniforms.*` entry of one of these names
   (or any other scene-header name, `movie::HEADER_UNIFORMS`) is refused at load, and a
   shader declaring one itself no longer compiles. Contract addition in shotglass 0.1.13 (with motion blur).
   Kit code that wants to run on older engines tests `#ifdef SG_HAS_SUBFRAME` and keeps
   its own sample loop otherwise.
+
+### Sample sets (#187)
+
+`iSubframeLens` and `iSubframePixel` (`vec2`, `sampling::subframe_samples`) are seeded
+by `sampling::frame_seed(title, n)` and keyed by (k, N): deterministic per frame,
+different between frames and between films with different titles (an untitled film
+is "Untitled"). The contract is the properties
+`sampling::properties` checks (the selftest runs it, unit tests mutate it): values in
+[0, 1), centred with one sub-frame, stratified, decorrelated (lens vs pixel and each
+vs time, as mean correlations over frames, plus a shift-invariant check that
+consecutive sub-frames take far-apart points on each axis), and stable per (film,
+frame).
+
+- **Lens:** the N-point Hammersley set, point k·p mod N for sub-frame k (as
+  `iSubframeJitter.xy`: a rank-1 lattice with shutter time), with a toroidal shift of
+  both coordinates per frame. A toroidal shift keeps the N columns and the lattice; an
+  XOR shift of x scrambles the lattice, and on the `dof` film's blurred frames that
+  cost 3–7%.
+- **Pixel:** a 2-D Sobol set with Burley's hash-based Owen scrambling, its index
+  shuffled by a nested uniform scramble under its own seed. Sub-frame k takes shuffled
+  index k, so every aligned stretch of 2^j sub-frames is a (0, j, 2)-net on its own.
+- **Why not Owen-Sobol for the lens:** it was the first design. Its strengths
+  (progressive prefixes, many dimensions) don't help a fixed 2-D count, and on `dof`
+  it measured 7–15% more error than Hammersley. RMSE ×255 against a 512-sample
+  reference (the linear mean of eight differently seeded 64-sample renders), over 11
+  frames at 320×180, at 16 / 32 / 64 sub-frames, all with the same per-pixel shift:
+  `iSubframeJitter.xy` 1.16 / 0.73 / 0.46, Owen-Sobol 1.37 / 0.81 / 0.53 (with
+  per-pixel Owen or XOR scrambling instead of the shift, about 1.18 / 0.73 / 0.49),
+  shifted Hammersley `iSubframeLens` 1.16 / 0.73 / 0.46. With a pixel jitter as well,
+  `iSubframePixel` measured 1.41 / 0.94 / 0.68 against `iSubframeJitter.zw`'s (R2,
+  which forms one lattice with the lens and time) 1.37 / 0.92 / 0.63, and a randomly
+  permuted Hammersley pixel set 1.39 / 0.95 / 0.67. A film that prefers the old
+  coupling can still read `.zw`.
+- **Pixel reconstruction** is the shader's job: the engine never offsets a sub-frame
+  in screen space, and every sub-frame has the same weight in the accumulation (or
+  the shutter curve's weight, #186). A shader box-filters with
+  `fragCoord + iSubframePixel - 0.5`, or warps the point through a filter's inverse
+  CDF.
+- Engine shutter times stay evenly spaced. A stratified-jitter option for them
+  (`jitter = "stratified"`) is a follow-up on #187, now that #186 has rewritten the
+  sample planning.
 
 ## Invariant passes (#185)
 
 With `subframes = N` every pass would draw N times. A film layer whose scene can't
 change within the frame is drawn at the first sample and reused by the rest: its
 linked program reads no clock (`iTime`, `iMovieTime`, `iShotTime`, `iShotProgress`,
-`iSubframe`, `iSubframeJitter`, `iDate`, `iChannelTime`, `iMouse`; the driver drops
+`iSubframe`, `iSubframeJitter`, `iSubframeLens`, `iSubframePixel`, `iDate`,
+`iChannelTime`, `iMouse`; the driver drops
 unused uniforms), none of its animated uniforms, and no other pass (`@input`,
 `@picture`, a layer, a comp, a buffer). Cue defines and textures are in the program
 and texture keys the reuse is matched on. Its opacity is still applied per sample by
@@ -248,7 +290,11 @@ layers inside comps.
 - Selftest "sub-frame uniforms…": a blurred frame is the mean of what each sub-frame
   wrote (k, N, `subframe_jitter(k)`), and a layer's too; identical run to run; the same
   with `shutter = 0`; neutral without blur; a buffer sees one sample. Golden
-  `tests/films/dof`: a thin lens with a moving camera, blurred and with a closed shutter.
+  `tests/films/dof`: a thin lens on `iSubframeLens` with a moving camera, blurred and
+  with a closed shutter.
+- Selftest "sub-frame sample sets…" (#187): `sampling::properties`, and a blurred frame
+  is the mean of each sub-frame's `iSubframeLens` / `iSubframePixel` for its film and
+  frame, the same run to run, different the next frame, (0.5, 0.5) without blur.
 - Unit tests: parsing, validation, `subframes = 1` → the old path, per-shot counts, `blur_times` (trailing,
   hard cuts, transitions, loop seam); `blur_samples` (#186): offsets (centred default,
   trailing, leading, per shot and over a transition), curves (box, triangle, keys,

@@ -20,6 +20,7 @@ mod movie;
 mod msdf;
 mod project;
 mod quality;
+mod sampling;
 mod selftest;
 mod shader;
 mod shader_export;

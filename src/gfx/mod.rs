@@ -119,7 +119,7 @@ pub(crate) fn subframe_jitter(k: i32, n: i32) -> [f32; 4] {
 
 /// The stride that shuffles which Hammersley point a sub-frame gets: coprime to `n`
 /// (so every point is used once), the nearest such to n/φ (well spread in time).
-fn hammersley_stride(n: u32) -> u32 {
+pub(crate) fn hammersley_stride(n: u32) -> u32 {
     fn gcd(a: u32, b: u32) -> u32 {
         if b == 0 { a } else { gcd(b, a % b) }
     }
@@ -157,6 +157,8 @@ uniform float iShotProgress;
 uniform int iSubframe;
 uniform int iSubframeCount;
 uniform vec4 iSubframeJitter;
+uniform vec2 iSubframeLens;
+uniform vec2 iSubframePixel;
 #define SG_HAS_SUBFRAME
 out vec4 shotglass_out;
 ";
@@ -657,6 +659,8 @@ pub struct Renderer {
     /// The sub-frame being drawn (#174): (`iSubframe`, `iSubframeCount`); (0, 1) outside
     /// motion blur and while buffers step.
     subframe: (i32, i32),
+    /// The sample-set seed of the frame being blurred (#187): `sampling::frame_seed`.
+    subframe_seed: u32,
     generation: u64,
     timer: Option<GpuTimer>,
     /// Portability warnings from assembling the current movie's shaders.
@@ -1009,6 +1013,7 @@ impl Renderer {
                 blur_force_invariant: false,
                 blur_offset: 0.0,
                 subframe: (0, 1),
+                subframe_seed: 0,
                 generation: 0,
                 timer,
                 textures: HashMap::new(),
