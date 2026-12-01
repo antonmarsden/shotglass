@@ -19,3 +19,7 @@
 *.OTF binary
 *.ttc binary
 *.TTC binary
+*.flac binary
+*.mp3 binary
+*.ogg binary
+*.opus binary
