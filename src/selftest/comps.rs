@@ -468,5 +468,46 @@ pub(super) fn comps_freeze(gl: &Gl, dir: &Path) -> Result<String> {
             bail!("frozen shot at {t}: {p:?}, wanted iFrame 30 and the comp's green");
         }
     }
-    Ok("iFrame 30 at 1.2 s and 1.6 s".into())
+    // #203: a frozen outgoing comp shot keeps the transition start's comp frame for
+    // every shutter sample: black on even comp iFrame, red on odd, so a shutter that
+    // shifted the reference frame would change the picture.
+    write(
+        dir,
+        &[
+            (
+                "p.glsl",
+                &scene("fragColor = vec4(float(iFrame % 2), 0.0, 0.0, 1.0);"),
+            ),
+            (
+                "p.toml",
+                "[[shot]]\nid=\"x\"\nscene=\"p.glsl\"\nduration=1.1\n",
+            ),
+        ],
+    )?;
+    let mut shots = vec![];
+    for shutter in [360, 0] {
+        let m = movie(
+            dir,
+            &format!(
+                "shotglass = \"0.1.7\"\nfps = 10\nsubframes = 4\nshutter = {shutter}\n\
+                 [comps]\np = \"p.toml\"\n\
+                 [[shot]]\nid=\"a\"\ncomp=\"p\"\nduration=1.1\n\
+                 [[shot]]\nid=\"b\"\nscene=\"b.glsl\"\nduration=1\n\
+                 transition = {{ type = \"hold.glsl\", duration = 0.8, freeze = true }}\n"
+            ),
+        )?;
+        let mut r = renderer(gl, &m)?;
+        r.set_readback(true);
+        r.set_motion_blur(true);
+        if r.render(&m, W, H, &info(0.6, 1.0), true).is_none() {
+            bail!("nothing rendered at 0.6 (shutter {shutter})");
+        }
+        let f = r.read_output().ok_or_else(|| anyhow!("no output"))?;
+        shots.push(px(&f, 80, 45));
+    }
+    // The transition starts at 0.3 s: comp frame 3, red.
+    if shots.iter().any(|p| p[0] != 255) {
+        bail!("frozen comp shot under shutter 360 / 0: {shots:?}, wanted comp iFrame 3 (red)");
+    }
+    Ok("iFrame 30 at 1.2 s and 1.6 s; frozen comp shot unchanged by the shutter".into())
 }

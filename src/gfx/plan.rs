@@ -43,8 +43,8 @@ impl Renderer {
         // The film frame on screen picks each footage channel's source frame (#70); in a
         // comp, the comp's own frame. A frozen transition's outgoing shot shows the
         // frame where the transition starts.
-        let needed: Vec<(usize, u64, f32)> = match at {
-            At::Shot { shot, local } => vec![(shot, n, local)],
+        let needed: Vec<(usize, u64, f32, bool)> = match at {
+            At::Shot { shot, local } => vec![(shot, n, local, false)],
             At::Transition {
                 from,
                 to,
@@ -61,17 +61,24 @@ impl Renderer {
                 } else {
                     (n, from_local)
                 };
-                vec![(from, from_n, from_local), (to, n, to_local)]
+                vec![(from, from_n, from_local, freeze), (to, n, to_local, false)]
             }
         };
         let mut shots = vec![];
         let mut chans = vec![];
-        for &(i, n, local) in &needed {
+        for &(i, n, local, frozen) in &needed {
             let k = self.usable(base + i, blocking, n)?;
             let shot = &m.shots[i];
+            // A frozen outgoing shot is pinned at the transition start for every
+            // sample: its frame time is that pinned time too, never shutter-shifted (#203).
+            let frame_time = if frozen {
+                local
+            } else {
+                frame_local(local, offset)
+            };
             let itime = ItemTimes {
                 sample: shot.scene_time(local),
-                frame: shot.scene_time(frame_local(local, offset)),
+                frame: shot.scene_time(frame_time),
             };
             let inst = match shot.comp {
                 // Resolved at full size, as a film's picture is into the output: a comp
