@@ -641,6 +641,14 @@ pub struct Renderer {
     motion_blur: bool,
     /// The float target sub-frame samples accumulate in (#170); freed when unused.
     accum: Option<Target>,
+    /// Invariant layer scenes (#185), per film layer: drawn at a blurred frame's first
+    /// sample and reused by the others. (keys, size) of this frame's draw, the target,
+    /// and whether this frame used it (unused ones are freed at the frame's end).
+    blur_layers: Vec<BlurLayer>,
+    /// Reuse invariant layer scenes across a frame's sub-frames (#185; on by default).
+    blur_cache: bool,
+    /// Tests only (#185 mutation check): count every eligible layer as invariant.
+    blur_force_invariant: bool,
     /// The sub-sample's time minus the frame's (#170): comps derive their comp frame
     /// (footage, buffers) from the frame's time, as the film does.
     blur_offset: f32,
@@ -658,6 +666,8 @@ pub struct Renderer {
     decoder: Option<Decoder>,
     /// Textures loaded on the spot (`usable` with `blocking`): playback must do none.
     pub blocking_texture_loads: usize,
+    /// Scene passes drawn (shots and layers, every sequence), for tests (#185).
+    pub scene_draws: usize,
     /// Bands of rows uploaded (tests: an upload is spread over frames).
     pub texture_bands: usize,
     /// Resident texture memory before `pump` evicts unused textures.
@@ -992,6 +1002,9 @@ impl Renderer {
                 out_flipped: false,
                 motion_blur: false,
                 accum: None,
+                blur_layers: vec![],
+                blur_cache: true,
+                blur_force_invariant: false,
                 blur_offset: 0.0,
                 subframe: (0, 1),
                 generation: 0,
@@ -1000,6 +1013,7 @@ impl Renderer {
                 samplers,
                 decoder: None,
                 blocking_texture_loads: 0,
+                scene_draws: 0,
                 texture_bands: 0,
                 texture_budget: crate::texture::BUDGET,
                 upload_budget: UPLOAD_BUDGET,
@@ -1048,6 +1062,17 @@ impl Renderer {
     /// (the default, and the player), every film renders as if it had no blur.
     pub fn set_motion_blur(&mut self, on: bool) {
         self.motion_blur = on;
+    }
+
+    /// Reuse layer scenes that can't change within a blurred frame (#185; default on).
+    /// Off draws every pass for every sub-frame; the frames are the same either way.
+    pub fn set_blur_cache(&mut self, on: bool) {
+        self.blur_cache = on;
+    }
+
+    /// Tests (#185): treat every eligible layer as invariant, time-varying or not.
+    pub fn set_blur_force_invariant(&mut self, on: bool) {
+        self.blur_force_invariant = on;
     }
 
     /// Force audio blocks to be drawn in flushed bands, or not (tests).
@@ -2139,6 +2164,11 @@ impl Drop for Renderer {
             }
             let mut all: Vec<Option<Target>> =
                 vec![self.out.take(), self.accum.take(), self.final_pic.take()];
+            all.extend(
+                std::mem::take(&mut self.blur_layers)
+                    .into_iter()
+                    .map(|b| b.target),
+            );
             for s in std::mem::take(&mut self.seqs) {
                 all.extend(seq_targets(s).into_iter().map(Some));
             }
@@ -2199,6 +2229,16 @@ enum Which {
     Accum,
     /// A `linear-hdr` film's finished picture (#184), before the output transform.
     Linear,
+    /// A film layer's invariant scene, reused across a frame's sub-frames (#185).
+    Cached(usize),
+}
+
+/// One film layer's cached scene (#185).
+#[derive(Default)]
+struct BlurLayer {
+    key: Option<(ShotKeys, (i32, i32))>,
+    target: Option<Target>,
+    used: bool,
 }
 
 /// One sequence's scratch targets (#74: the film's, and each comp's).

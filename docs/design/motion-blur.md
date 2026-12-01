@@ -213,6 +213,20 @@ blur *and* DoF, not N × M):
   Kit code that wants to run on older engines tests `#ifdef SG_HAS_SUBFRAME` and keeps
   its own sample loop otherwise.
 
+## Invariant passes (#185)
+
+With `subframes = N` every pass would draw N times. A film layer whose scene can't
+change within the frame is drawn at the first sample and reused by the rest: its
+linked program reads no clock (`iTime`, `iMovieTime`, `iShotTime`, `iShotProgress`,
+`iSubframe`, `iSubframeJitter`, `iDate`, `iChannelTime`, `iMouse`; the driver drops
+unused uniforms), none of its animated uniforms, and no other pass (`@input`,
+`@picture`, a layer, a comp, a buffer). Cue defines and textures are in the program
+and texture keys the reuse is matched on. Its opacity is still applied per sample by
+the composite. The decision depends on the film, the frame and the program, never on
+timing, and the cache lives for one frame, so frames are the same with it off
+(`Renderer::set_blur_cache(false)`). Not yet: shots, comps held over the window, and
+layers inside comps.
+
 ## Tests
 
 - Selftest "sub-frame uniforms…": a blurred frame is the mean of what each sub-frame
