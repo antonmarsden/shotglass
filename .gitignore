@@ -5,3 +5,4 @@ strip.png
 !tests/golden/*.wav
 !tests/audio/*.wav
 !tests/films/*/audio/*.wav
+/.claude/worktrees/
