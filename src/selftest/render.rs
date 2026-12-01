@@ -2092,3 +2092,156 @@ pub(super) fn subframe_samples(gl: &Gl, dir: &Path) -> Result<String> {
     }
     Ok(String::new())
 }
+
+/// The player's sub-frame preview (#176): the cap halves a frame's count (one sub-frame
+/// is the unblurred frame), a cap at or over the count and no cap are the film's frame
+/// bit for bit (headless renders never set one), caps never touch a buffer's fold, and
+/// with the GPU budget forced low the player's controller brings the count down to one
+/// while playing without blocking, then back up to the film's count with room.
+pub(super) fn subframe_preview(gl: &Gl, dir: &Path) -> Result<String> {
+    write(
+        dir,
+        &[
+            (
+                "bar.glsl",
+                &scene(
+                    "float x = fract(iTime * 1.7);\n  float on = step(abs(uv.x - x), 0.08);\n  fragColor = vec4(on, 0.2 + 0.6 * uv.y, fract(float(iFrame) * 0.13), 1.0);",
+                ),
+            ),
+            (
+                "flat.glsl",
+                &scene("fragColor = vec4(0.3, uv.x, 0.6, 1.0);"),
+            ),
+            (
+                "hbar.glsl",
+                &scene(
+                    "float y = fract(iTime * 1.3);\n  float a = 0.5 * step(abs(uv.y - y), 0.1);\n  fragColor = vec4(a, a * 0.5, 0.0, a);",
+                ),
+            ),
+            (
+                "cnt.glsl",
+                &scene(
+                    "fragColor = texelFetch(iChannel0, ivec2(fragCoord), 0) + vec4(1.0 / 64.0);",
+                ),
+            ),
+            ("zero.glsl", &scene("fragColor = vec4(0.0);")),
+            (
+                "show.glsl",
+                &scene("fragColor = vec4(texture(iChannel0, uv).rgb, 1.0);"),
+            ),
+        ],
+    )?;
+    let m = movie(dir, &BLUR_MOVIE.replace("subframes = 5", "subframes = 8"))?;
+    let grab = |r: &mut Renderer, n: u64, cap: Option<u32>| -> Result<Frame> {
+        r.set_subframe_cap(cap);
+        r.render(&m, W, H, &FrameInfo::frame(&m, n), true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+        r.read_output().ok_or_else(|| anyhow!("no output"))
+    };
+    let fresh = |m: &Movie| -> Result<Renderer> {
+        let mut r = renderer(gl, m)?;
+        r.set_readback(true);
+        r.set_motion_blur(true);
+        Ok(r)
+    };
+    let mut reference = fresh(&m)?;
+    let mut r = fresh(&m)?;
+    for n in [3u64, 10] {
+        let film = grab(&mut reference, n, None)?;
+        for (cap, drawn) in [(Some(4), 4), (Some(3), 2), (Some(2), 2)] {
+            grab(&mut r, n, cap)?;
+            if r.last_subframes() != (drawn, 8) {
+                bail!(
+                    "frame {n}, cap {cap:?}: drew {:?}, not ({drawn}, 8)",
+                    r.last_subframes()
+                );
+            }
+        }
+        let one = grab(&mut r, n, Some(1))?;
+        if r.last_subframes() != (1, 8) {
+            bail!("frame {n}, cap 1: drew {:?}", r.last_subframes());
+        }
+        r.set_motion_blur(false);
+        let sharp = grab(&mut r, n, None)?;
+        r.set_motion_blur(true);
+        if one.data() != sharp.data() {
+            bail!("frame {n}: one sub-frame isn't the unblurred frame");
+        }
+        for cap in [Some(8), Some(64), None] {
+            if grab(&mut r, n, cap)?.data() != film.data() || r.last_subframes() != (8, 8) {
+                bail!(
+                    "frame {n}, cap {cap:?}: not the film's frame ({:?})",
+                    r.last_subframes()
+                );
+            }
+        }
+    }
+    // Caps never touch the fold: frames drawn with one sub-frame, then the film's count.
+    let mb = movie(dir, BLUR_BUFFER_MOVIE)?;
+    let mut a = fresh(&mb)?;
+    let mut b = fresh(&mb)?;
+    for n in 0..6u64 {
+        b.set_subframe_cap(Some(1 + (n % 2) as u32));
+        b.render(&mb, W, H, &FrameInfo::frame(&mb, n), true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+    }
+    b.set_subframe_cap(None);
+    let want = {
+        a.render(&mb, W, H, &FrameInfo::frame(&mb, 6), true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+        a.read_output().ok_or_else(|| anyhow!("no output"))?
+    };
+    b.render(&mb, W, H, &FrameInfo::frame(&mb, 6), true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    if b.read_output().ok_or_else(|| anyhow!("no output"))?.data() != want.data() {
+        bail!("a buffer's state changed with the preview's cap");
+    }
+    // The controller, playing (never blocking) as the player does.
+    let mut p = renderer(gl, &m)?;
+    if !p.has_gpu_timer() {
+        return Ok("no GPU timer: the preview draws one sub-frame while playing".into());
+    }
+    p.set_motion_blur(true);
+    p.render(&m, W, H, &FrameInfo::frame(&m, 0), true)
+        .ok_or_else(|| anyhow!("nothing rendered"))?;
+    let (loads, catchups) = (p.blocking_texture_loads, p.blocking_catchups);
+    let mut cap = crate::movie::MAX_SUBFRAMES;
+    let mut path = vec![];
+    for (budget, want) in [(0.001f32, 1u32), (1.0e6, 8)] {
+        let mut recent: Vec<f32> = vec![];
+        let mut reached = false;
+        for i in 0..400u64 {
+            let n = i % m.frame_count();
+            let info = FrameInfo::frame(&m, n);
+            p.pump(&m, info.t, false);
+            p.set_subframe_cap(Some(cap));
+            let _ = p.render(&m, W, H, &info, false);
+            if let Some(g) = p.gpu_ms() {
+                recent.push(g);
+            }
+            if recent.len() >= 8 {
+                let avg = recent.iter().rev().take(8).sum::<f32>() / 8.0;
+                let (drawn, full) = p.last_subframes();
+                if let Some(c) = crate::app::next_subframes(drawn, full, avg, budget, true) {
+                    cap = c;
+                    path.push(c);
+                    recent.clear();
+                }
+            }
+            if p.last_subframes().0 == want {
+                reached = true;
+                break;
+            }
+        }
+        if !reached {
+            bail!(
+                "budget {budget} ms: the count never reached {want} (caps {path:?}, last {:?})",
+                p.last_subframes()
+            );
+        }
+    }
+    if p.blocking_texture_loads != loads || p.blocking_catchups != catchups {
+        bail!("the preview blocked while playing");
+    }
+    Ok(format!("caps while adapting: {path:?}"))
+}

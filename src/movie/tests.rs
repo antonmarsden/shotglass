@@ -3573,6 +3573,32 @@ shutter_curve = [1, 0]",
 }
 
 #[test]
+fn capped_blur_samples_halve_the_count() {
+    // #176: the player's preview halves the count down to the cap, keeping the window.
+    assert_eq!(
+        [64, 6, 5, 1, 0].map(|c| capped_count(c, 4)),
+        [4, 3, 2, 1, 1]
+    );
+    assert_eq!(capped_count(8, 0), 1);
+    let m = override_film(
+        "subframes = 8
+shutter = 180",
+        ["", "", ""],
+    )
+    .unwrap();
+    let at = m.frame_time_precise(20);
+    assert_eq!(m.blur_samples_capped(20, at, 64), m.blur_samples(20));
+    let two = m.blur_samples_capped(20, at, 3);
+    assert_eq!(two.len(), 2);
+    let full = m.blur_samples(20);
+    // The same window: two midpoints of the halves of the eight samples' span.
+    let span = full[7].0 - full[0].0 + (full[1].0 - full[0].0);
+    assert!((two[1].0 - two[0].0 - span / 2.0).abs() < 1e-9);
+    assert!((two.iter().map(|s| s.1).sum::<f64>() - 1.0).abs() < 1e-12);
+    assert_eq!(m.blur_samples_capped(20, at, 1), vec![(0.0, 1.0)]);
+}
+
+#[test]
 fn uniforms_cannot_reuse_engine_names() {
     let shot = "[[shot]]\nid = \"s\"\nscene = \"a.glsl\"\nduration = 1\n";
     for (extra, what) in [

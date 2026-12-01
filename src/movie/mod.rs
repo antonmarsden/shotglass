@@ -255,6 +255,15 @@ fn check_shutter_curve(what: &str, v: &toml::Value) -> Result<ShutterCurve> {
     }
 }
 
+/// A sub-frame count halved until it is at most `cap` (#176), never below 1.
+pub fn capped_count(count: u32, cap: u32) -> u32 {
+    let mut c = count.max(1);
+    while c > cap.max(1) {
+        c /= 2;
+    }
+    c.max(1)
+}
+
 /// `subframes = n` (`what` names the film or shot in the error).
 fn check_subframes(what: &str, n: u32) -> Result<u32> {
     if n == 0 || n > MAX_SUBFRAMES {
@@ -2525,12 +2534,19 @@ impl Movie {
     /// #186): the settings are frame n's, the window is placed around `at` and clipped
     /// to the shot on screen there, so a look-ahead shutter never crosses the next cut.
     pub fn blur_samples_at(&self, n: u64, at: f64) -> Vec<(f64, f64)> {
+        self.blur_samples_capped(n, at, u32::MAX)
+    }
+
+    /// The player's preview (#176): `blur_samples_at` with frame n's count halved
+    /// until it is at most `cap` (never below 1), the shutter, offset, curve and
+    /// cut resampling unchanged. `cap >= the count` is exactly `blur_samples_at`.
+    pub fn blur_samples_capped(&self, n: u64, at: f64, cap: u32) -> Vec<(f64, f64)> {
         let n = self.wrap_frame(n);
         let Some(b) = &self.subframes else {
             return vec![(0.0, 1.0)];
         };
         let t = self.frame_time(n);
-        let count = self.subframes_at(t, b);
+        let count = capped_count(self.subframes_at(t, b), cap);
         let equal = vec![(0.0, 1.0 / count as f64); count as usize];
         let t0 = at;
         let dt = self.fps_den as f64 / self.fps_num as f64;

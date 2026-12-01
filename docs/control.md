@@ -67,6 +67,7 @@ a new protocol version.
 | `wait` | `seconds`, or `until` + `timeout` (s, default 30) | `until`: `"ready"` (shaders compiled, textures loaded, buffers caught up and the exact frame drawn), `"reloaded"` (the next reload that works), `"frame"` with `frame: n` (the playhead reaches n, or a loop film wraps), `"end"`. |
 | `hide_layer` / `solo_layer` | `layer` (its id) | The player's layer mute and solo. Only the preview changes, never an export. |
 | `show_all` | | Clears mutes and solo. |
+| `subframes` | `on` (bool) and/or `cap` (1–64) | The sub-frame preview (B, [Motion blur](motion-blur.md#where-it-applies)): turns it on or off and/or sets the adaptive cap, which keeps adapting from there while playing. Only the preview changes, never an export. |
 | `screenshot` | `path` | Draws the frame under the playhead and saves it as a PNG: the film's picture at the current render scale, without the UI. The reply gives `w`, `h`, `t` and `frame`. |
 | `stats` | `reset` (bool) | Replies with the stats below. `reset` starts the counters and samples from zero again after this reply. |
 | `reload` | | Forces a live reload. Scripts can also edit the film's files and then `wait` for `"reloaded"`. |
@@ -92,6 +93,8 @@ State and samples: `renderer` (the GL renderer string, so you don't compare a
 llvmpipe report with a real GPU's by mistake), `film`, `t`, `frame`, `playing`,
 `ready`, `compile` / `textures` (`ready`/`loaded` of `total`), `render_scale`,
 `scale_mode`, `scale_history` (`[seconds, scale]` at each auto scale change),
+`subframes` (`preview` on or off, `drawn` and `film`: the last frame's sub-frames drawn and
+the film's count there, `cap`: the adaptive cap),
 `gpu_ms` and `frame_ms` (`p50`/`p95`/`max`/`n` while playing), `time_to_exact_ms`
 (from a scrub's release until the exact frame is up), `sound_buffered_s`, `audio`,
 `reloads`, `compile_failures`, `gpu_lost`.

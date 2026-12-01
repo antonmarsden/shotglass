@@ -387,7 +387,7 @@ struct Player {
     reloads: u32,
     status: Option<(String, Instant)>,
     tex: Option<(glow::Texture, egui::TextureId)>,
-    rendered_key: Option<(u32, i32, i32, i32, u32, u64)>,
+    rendered_key: Option<(u32, i32, i32, i32, u32, u64, u32)>,
     /// The clock is held while buffers catch up after a seek during playback (#134).
     catchup_paused: bool,
     /// Paused, the background fill is taking buffer checkpoints (#137).
@@ -397,6 +397,13 @@ struct Player {
     generation: u64,
     scale_mode: ScaleMode,
     auto_scale: f32,
+    /// Sub-frame preview (#176): show motion blur and lens sub-frames while playing.
+    /// Preview only (like muted layers): export, still and strip use the film's count.
+    subframe_preview: bool,
+    /// The adaptive cap on sub-frames per frame while playing (#176): a power of two
+    /// (64 = the film's count, `MAX_SUBFRAMES`), lowered first when frames go over the
+    /// GPU budget, raised last; see `next_subframes`.
+    subframe_cap: u32,
     perf: Perf,
     loop_region: Option<(f32, f32)>,
     /// "repeat movie": on by default for `loop = true` films, which then loop
@@ -497,6 +504,8 @@ impl Player {
             generation: 0,
             scale_mode: scale.map_or(ScaleMode::Auto, ScaleMode::Fixed),
             auto_scale: 1.0,
+            subframe_preview: false,
+            subframe_cap: crate::movie::MAX_SUBFRAMES,
             perf: Perf {
                 last: None,
                 frame_ms: VecDeque::new(),
@@ -889,6 +898,10 @@ impl Player {
         if k(none, Key::R) {
             self.reload();
         }
+        if k(none, Key::B) {
+            self.subframe_preview = !self.subframe_preview;
+            self.rendered_key = None;
+        }
         if k(none, Key::Q) {
             self.scale_mode = match self.scale_mode {
                 ScaleMode::Auto => ScaleMode::Fixed(1.0),
@@ -991,6 +1004,20 @@ impl Player {
         }
     }
 
+    /// The sub-frame cap handed to the renderer (#176): None (the film's count) when
+    /// paused and idle, as the render scale goes back to full; the adaptive cap while
+    /// playing or scrubbing; one sub-frame without a GPU timer to adapt by.
+    fn effective_subframes(&self) -> Option<u32> {
+        let idle = !self.clock.playing() && self.last_input.elapsed() > Duration::from_millis(250);
+        if idle {
+            None
+        } else if self.renderer.has_gpu_timer() {
+            Some(self.subframe_cap)
+        } else {
+            Some(1)
+        }
+    }
+
     fn effective_scale(&self) -> f32 {
         match self.scale_mode {
             ScaleMode::Fixed(s) => s,
@@ -1072,7 +1099,8 @@ impl Player {
                 }
             }
         }
-        if self.scale_mode != ScaleMode::Auto {
+        let adapting = self.scale_mode == ScaleMode::Auto || self.subframes_adapt();
+        if !adapting {
             return;
         }
         if self.perf.cooldown > 0 {
@@ -1082,6 +1110,10 @@ impl Player {
         // Each film frame may take up to one film-frame interval of GPU time
         // (but not less than a display refresh). Aim for 80% of it.
         let budget = frame_ms.max(vsync);
+        // Sub-frames (#176) give way first and come back last: see `next_subframes`.
+        if self.adapt_subframes(gpu, budget) || self.scale_mode != ScaleMode::Auto {
+            return;
+        }
         let scale = self.auto_scale;
         if self.renderer.has_gpu_timer() {
             // Only GPU time decides, averaged over recent frames so one spike
@@ -1118,6 +1150,39 @@ impl Player {
                 }
             }
         }
+    }
+
+    /// Whether the sub-frame preview (#176) has a count to adapt: on, a GPU timer, and
+    /// the last frame was a blurred film's.
+    fn subframes_adapt(&mut self) -> bool {
+        self.subframe_preview
+            && self.renderer.has_gpu_timer()
+            && self.renderer.last_subframes().1 > 1
+    }
+
+    /// Adapt the sub-frame cap to the GPU budget (#176), from the same averaged GPU time
+    /// as the auto scale. True if it changed (the scale then waits for fresh timings).
+    fn adapt_subframes(&mut self, gpu: Option<f32>, budget: f32) -> bool {
+        if !self.subframes_adapt() {
+            return false;
+        }
+        let recent: Vec<f32> = self.perf.gpu_recent.iter().rev().take(8).copied().collect();
+        if recent.len() < 8 || gpu.is_none() {
+            return false;
+        }
+        let avg = recent.iter().sum::<f32>() / recent.len() as f32;
+        let (drawn, full) = self.renderer.last_subframes();
+        let full_res = match self.scale_mode {
+            ScaleMode::Auto => self.auto_scale >= 1.0,
+            ScaleMode::Fixed(_) => true,
+        };
+        let Some(cap) = next_subframes(drawn, full, avg, budget, full_res) else {
+            return false;
+        };
+        self.subframe_cap = cap;
+        self.perf.gpu_recent.clear();
+        self.perf.cooldown = 10;
+        true
     }
 
     /// Has the GPU driver reset (a shader ran too long)? Asking is a driver round trip
@@ -1165,6 +1230,9 @@ impl Player {
         info.frame = index.min(i32::MAX as u64) as i32;
         let index = self.clock.loops() * m.loop_frames.unwrap_or(0) + index;
         info.scale = self.effective_scale();
+        let cap = self.effective_subframes();
+        self.renderer.set_motion_blur(self.subframe_preview);
+        self.renderer.set_subframe_cap(cap);
         let key = (
             info.t.to_bits(),
             info.frame,
@@ -1172,6 +1240,13 @@ impl Player {
             h,
             info.scale.to_bits(),
             self.generation,
+            // Playing, a new cap waits for the next film frame (render once per frame);
+            // paused, the full count replaces a capped frame.
+            match (self.subframe_preview, playing) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => cap.unwrap_or(0) + 2,
+            },
         );
         // Progressive scrub (#137): while dragging, buffers show the nearest ready
         // state; once the drag stops, the same frame is drawn again, exact.
@@ -1291,6 +1366,12 @@ impl Player {
                     .monospace()
                     .size(14.0),
             );
+            let (drawn, full) = self.renderer.last_subframes();
+            if self.subframe_preview && drawn < full {
+                ui.separator();
+                ui.label(RichText::new(format!("sub-frames {drawn}/{full}")).color(Color32::from_rgb(255, 190, 90)))
+                    .on_hover_text("the sub-frame preview draws fewer sub-frames than the film to fit the GPU budget: still and export use all of them");
+            }
             if !self.hidden_layers().is_empty() {
                 ui.separator();
                 ui.label(RichText::new("layers muted").color(Color32::from_rgb(255, 190, 90)))
@@ -1709,6 +1790,19 @@ impl Player {
                                 }
                             });
                     });
+                    let (drawn, full) = self.renderer.last_subframes();
+                    let tip = "Show motion blur and lens sub-frames while previewing (B). \
+                               While playing the count adapts to the GPU budget (halved before \
+                               the render scale drops); paused, the film's full count. Preview \
+                               only: still, strip and export always use the film's count.";
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.subframe_preview, "sub-frames").on_hover_text(tip).changed() {
+                            self.rendered_key = None;
+                        }
+                        if self.subframe_preview && full > 1 {
+                            ui.label(format!("{drawn} of {full}"));
+                        }
+                    });
                     let avg = |q: &VecDeque<f32>| {
                         if q.is_empty() {
                             None
@@ -2027,6 +2121,16 @@ impl Player {
                 self.apply_hidden();
                 Ok(Value::Null)
             }
+            Command::Subframes { on, cap } => {
+                if let Some(on) = on {
+                    self.subframe_preview = on;
+                }
+                if let Some(c) = cap {
+                    self.subframe_cap = c.clamp(1, crate::movie::MAX_SUBFRAMES);
+                }
+                self.rendered_key = None;
+                Ok(Value::Null)
+            }
             Command::ShowAll => {
                 self.layer_mute.clear();
                 self.layer_solo = None;
@@ -2246,6 +2350,12 @@ impl Player {
             "compile": { "ready": ready, "total": total },
             "textures": { "loaded": loaded, "total": textures },
             "render_scale": self.effective_scale(),
+            "subframes": {
+                "preview": self.subframe_preview,
+                "drawn": self.renderer.last_subframes().0,
+                "film": self.renderer.last_subframes().1,
+                "cap": self.subframe_cap,
+            },
             "scale_mode": match self.scale_mode {
                 ScaleMode::Auto => "auto".to_string(),
                 ScaleMode::Fixed(s) => s.to_string(),
@@ -2550,6 +2660,42 @@ fn next_scale(scale: f32, avg_gpu_ms: f32, budget_ms: f32) -> Option<f32> {
     }
 }
 
+/// The sub-frame preview's next cap (#176), given the last frame's sub-frames (`drawn`
+/// of the film's `full`), the average GPU time per frame (ms, all sub-frames) and the
+/// budget. None = keep it. Cost is taken as linear in the count (invariant layers make
+/// it less). Over 90% of the budget with more than one sub-frame: the largest halving
+/// that fits 80%, before the render scale drops (sub-frames go first). Back up one
+/// step of `full`'s halvings at a time, only at full resolution (the scale comes back first) and only
+/// when the doubled count is predicted under 60%: between 60% and 90% nothing moves,
+/// so the count can't flicker.
+pub(crate) fn next_subframes(
+    drawn: u32,
+    full: u32,
+    avg_gpu_ms: f32,
+    budget_ms: f32,
+    full_res: bool,
+) -> Option<u32> {
+    let drawn = drawn.max(1);
+    let per = avg_gpu_ms / drawn as f32;
+    if avg_gpu_ms > 0.9 * budget_ms && drawn > 1 {
+        let mut c = drawn / 2;
+        while c > 1 && per * c as f32 > 0.8 * budget_ms {
+            c /= 2;
+        }
+        return Some(c.max(1));
+    }
+    // The next count up is the next step of frame n's own halvings (6: 1 → 3 → 6),
+    // not drawn × 2: a cap of 2 would leave 6 at 1 for ever.
+    let mut next = full;
+    while next / 2 > drawn {
+        next /= 2;
+    }
+    if full_res && drawn < full && per * next as f32 <= 0.6 * budget_ms {
+        return Some(next);
+    }
+    None
+}
+
 fn uniforms(ui: &mut egui::Ui, s: &crate::movie::Shot, local: f32) {
     if s.uniforms.is_empty() {
         return;
@@ -2779,6 +2925,29 @@ mod tests {
         // The exact frame drawn: later repaints skip it.
         rendered = Some(7);
         assert!(super::skip_render(rendered, 7, false, false));
+    }
+
+    #[test]
+    fn subframes_go_first_and_come_back_last() {
+        use super::next_subframes as next;
+        // 8 of 8 at 40 ms for a 33 ms budget: down to the largest halving under 80%.
+        assert_eq!(next(8, 8, 40.0, 33.3, true), Some(4));
+        // 64 sub-frames at 10x the budget: straight down past several halvings.
+        assert_eq!(next(64, 64, 333.0, 33.3, true), Some(4));
+        // Already one: the render scale takes over.
+        assert_eq!(next(1, 8, 60.0, 33.3, false), None);
+        // Room: one doubling at a time, only at full resolution.
+        assert_eq!(next(2, 8, 8.0, 33.3, true), Some(4));
+        assert_eq!(next(2, 8, 8.0, 33.3, false), None);
+        assert_eq!(next(8, 8, 8.0, 33.3, true), None);
+        // A count that isn't a power of two climbs through its own halvings: 1 → 3 → 6.
+        assert_eq!(next(1, 6, 2.0, 33.3, true), Some(3));
+        assert_eq!(crate::movie::capped_count(6, 3), 3);
+        assert_eq!(next(3, 6, 6.0, 33.3, true), Some(6));
+        assert_eq!(next(6, 6, 40.0, 33.3, true), Some(3));
+        // Hysteresis: between 60% and 90% nothing moves (doubling 4 at 14 ms predicts 28).
+        assert_eq!(next(4, 8, 14.0, 33.3, true), None);
+        assert_eq!(next(4, 8, 29.0, 33.3, true), None);
     }
 
     #[test]
