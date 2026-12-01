@@ -71,6 +71,10 @@ const CHECKS: &[Check] = &[
         run: subframe_preview,
     },
     Check {
+        name: "motion blur: a frozen outgoing shot samples as at the transition start (#202)",
+        run: freeze_samples,
+    },
+    Check {
         name: "linear-hdr: a value over 1 survives layer, comp, accumulation and output",
         run: linear_hdr,
     },
@@ -247,6 +251,10 @@ const CHECKS: &[Check] = &[
         run: footage_broken,
     },
     Check {
+        name: "footage: a broken frame in an early shutter sample is reported (#201)",
+        run: footage_broken_blurred,
+    },
+    Check {
         name: "footage: frames a buffer reads are prefetched (no stalls while playing)",
         run: footage_buffer_prefetch,
     },
@@ -337,6 +345,10 @@ const CHECKS: &[Check] = &[
     Check {
         name: "sound shader errors report the file and line and respect fallback timing",
         run: sound_errors,
+    },
+    Check {
+        name: "audio files: sample k at the soundtrack rate in music, shot sounds and the mix; chunks, streaming, edits, broken files",
+        run: sound_audio_files,
     },
     Check {
         name: "export writes every frame and sample, matching still and wav",

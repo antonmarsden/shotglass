@@ -555,6 +555,10 @@ pub struct Renderer {
     audio_staging: Vec<GpuBuf>,
     /// Reused mix input textures (texture, rows), persistent path only.
     audio_inputs: [Option<(glow::Texture, usize)>; 2],
+    /// Audio files (#32) for sound shaders: (name, first sample, frames) in `audio_pack`,
+    /// one texture (with the key of its contents) bound on `AUDIO_FILE_UNIT` as `sg_audio`.
+    audio_files: Vec<(String, usize, usize)>,
+    audio_pack: Option<(u64, glow::Texture)>,
     /// GL 4.4 / ARB_buffer_storage: buffers can stay mapped (and are, unless turned off).
     can_persist: bool,
     persistent: bool,
@@ -750,6 +754,8 @@ impl Drop for AudioFence {
 struct AudioSubmit<'a> {
     gl: &'a glow::Context,
     input_tex: Vec<glow::Texture>,
+    /// The audio file texture is bound on `AUDIO_FILE_UNIT` (not owned).
+    file_unit: bool,
 }
 
 impl Drop for AudioSubmit<'_> {
@@ -761,6 +767,10 @@ impl Drop for AudioSubmit<'_> {
                 gl.active_texture(glow::TEXTURE0 + unit as u32);
                 gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.free_texture(tex);
+            }
+            if self.file_unit {
+                gl.active_texture(glow::TEXTURE0 + AUDIO_FILE_UNIT);
+                gl.bind_texture(glow::TEXTURE_2D, None);
             }
             gl.active_texture(glow::TEXTURE0);
             gl.use_program(None);
@@ -944,6 +954,8 @@ impl Renderer {
                 audio_pbos: vec![],
                 audio_staging: vec![],
                 audio_inputs: [None, None],
+                audio_files: vec![],
+                audio_pack: None,
                 can_persist,
                 persistent: can_persist,
                 audio_timing: AudioTiming::default(),
@@ -2122,6 +2134,9 @@ unsafe fn upload_track(
     }
 }
 
+/// The texture unit of the packed audio files in a sound pass (0 and 1 are the mix inputs).
+pub const AUDIO_FILE_UNIT: u32 = 2;
+
 /// Samples per row of a track texture (must match `sg_fetch` in sound.rs).
 pub const TRACK_WIDTH: usize = 4096;
 /// Most samples one `render_audio` call can produce.
@@ -2141,6 +2156,9 @@ impl Drop for Renderer {
             self.audio_staging.clear();
             for (t, _) in self.audio_inputs.iter().flatten() {
                 self.gl.free_texture(*t);
+            }
+            if let Some((_, t)) = self.audio_pack.take() {
+                self.gl.free_texture(t);
             }
             if let Some((fbo, tex)) = self.audio_target.take() {
                 self.gl.free_framebuffer(fbo);

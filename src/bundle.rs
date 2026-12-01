@@ -252,6 +252,12 @@ pub fn print_licences(movie: &Path) -> Result<()> {
             );
         }
     }
+    if !m.audio.is_empty() {
+        println!("\nbuilt into shotglass, used to read the film's [audio] files:");
+        for (name, licence) in crate::audiofile::DECODER_LICENCES {
+            println!("  {name}  {licence}");
+        }
+    }
     let encoders = crate::webm::ENCODER_LICENCES;
     if !encoders.is_empty() {
         println!(

@@ -100,6 +100,9 @@ impl Renderer {
         blocking: bool,
     ) -> Option<glow::Texture> {
         let (w, h) = (w.max(1), h.max(1));
+        // Each frame starts clear; the first sample's footage failure is kept (#201).
+        self.footage_failure = None;
+        let mut failure: Option<String> = None;
         // `composite_into` skips a program that isn't ready: the output would be the last
         // sample. Both passes compile in `set_movie`, so this only fails with them.
         // linear-hdr (#184): samples are linear already (copied in from the float
@@ -137,6 +140,10 @@ impl Renderer {
             self.skip_output = false;
             self.flip_output = flip;
             self.subframe = SubSample::NEUTRAL;
+            // A later sample without footage must not clear an earlier one's failure.
+            if failure.is_none() {
+                failure = self.footage_failure.take();
+            }
             if r.is_none() {
                 done = None;
                 break;
@@ -184,6 +191,7 @@ impl Renderer {
             }
         }
         self.free_blur_layers(false);
+        self.footage_failure = failure;
         done?;
         // The resolve: the linear mean, sRGB-encoded into the RGBA8 output (flipped for
         // readback if asked).
@@ -517,7 +525,19 @@ impl Renderer {
                             scale: info.scale,
                             ..FrameInfo::at(m, m.shots[to].start)
                         };
+                        // Sample state too (#202): the transition start's seed and its first
+                        // sub-frame, not the frame being drawn's, so a frozen picture doesn't
+                        // depend on which frame filled the cache.
+                        let saved = self.subframe;
+                        if saved.n > 1 {
+                            let seed = crate::sampling::frame_seed(
+                                &m.title,
+                                film_frame(m, m.shots[to].start) as i64,
+                            );
+                            self.subframe = SubSample::new(seed, 0, saved.n);
+                        }
                         self.draw_scene(k0, &item, freeze_local, Which::Freeze, sw, sh, &finfo, m);
+                        self.subframe = saved;
                         // A frame that reads a comp isn't kept: the comp may move.
                         self.seqs[s].freeze_key = p.chans[0].is_empty().then_some(key);
                     }

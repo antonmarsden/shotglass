@@ -631,7 +631,7 @@ impl Player {
     /// needs them (see `stream_sound`); compatible old chunks can play until then.
     fn update_sound(&mut self, m: &Movie) -> Option<String> {
         if !m.has_sound() {
-            self.soundtrack.cancel_all(&mut self.renderer);
+            self.soundtrack.release(&mut self.renderer);
             self.soundtrack = Soundtrack::new();
             self.clock.clear_chunks();
             return None;

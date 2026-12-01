@@ -313,3 +313,283 @@ pub(super) fn sound_errors(gl: &Gl, dir: &Path) -> Result<String> {
     }
     Ok(String::new())
 }
+
+/// A 0.3 s mono test signal at 22050 Hz: a chirp with a hashed wobble, so a wrong
+/// index or a wrong rate can't match by accident.
+fn audio_signal(seed: u32) -> Vec<f32> {
+    (0..6615u32)
+        .map(|i| {
+            let t = i as f64 / 22050.0;
+            let h = i
+                .wrapping_mul(2654435761)
+                .wrapping_add(seed.wrapping_mul(0x9E37_79B9))
+                >> 24;
+            ((std::f64::consts::TAU * (300.0 + 900.0 * t) * t).sin() * (0.3 + 0.05 * seed as f64)
+                + (h as f64 / 255.0 - 0.5) * 0.05) as f32
+        })
+        .collect()
+}
+
+/// `[audio]` (#32): `audio_<name>(k)` is sample k of the file resampled to the
+/// soundtrack rate, exactly, wherever it is read (music, a shot sound, the mix);
+/// chunk sizes and streaming agree bit for bit and never wait; an edited file is
+/// heard at once, a broken one refuses the version and the old sound plays on; the
+/// textures go when the film stops naming the files.
+pub(super) fn sound_audio_files(gl: &Gl, dir: &Path) -> Result<String> {
+    use crate::audiofile;
+    let sr = 48000u32;
+    let wav = |seed: u32| audiofile::wav_bytes(22050, 1, &audio_signal(seed));
+    std::fs::create_dir_all(dir.join("audio"))?;
+    std::fs::write(dir.join("audio/hit.wav"), wav(1))?;
+    // A second file, packed after the first: the mix reads it at a non-zero offset.
+    std::fs::write(dir.join("audio/tail.wav"), wav(7))?;
+    write(
+        dir,
+        &[
+            ("s.glsl", &scene("fragColor = vec4(0.0, 0.0, 0.0, 1.0);")),
+            (
+                "music.glsl",
+                "vec2 mainSound(int samp, float time) {\n  return audio_hit(samp - 4800) * vec2(1.0, 0.5);\n}\n",
+            ),
+            (
+                "hit.glsl",
+                "vec2 mainSound(int samp, float time) {\n  return audio_hit(samp - int(floor(iShotStart * iSampleRate + 0.5))).yx * vec2(0.25, 0.75);\n}\n",
+            ),
+            (
+                "mix.glsl",
+                "vec2 mainMix(int samp, float time) {\n  return music(samp) + sfx(samp) + 0.5 * audio_tail(samp - 2 * audio_tail_frames());\n}\n",
+            ),
+        ],
+    )?;
+    let toml = r#"
+[audio]
+hit = "audio/hit.wav"
+tail = "audio/tail.wav"
+
+[sound]
+music = "music.glsl"
+mix = "mix.glsl"
+mix_lookback = 0.2
+
+[[shot]]
+id = "a"
+scene = "s.glsl"
+duration = 0.7
+
+[[shot]]
+id = "b"
+scene = "s.glsl"
+duration = 0.6
+sound = "hit.glsl"
+"#;
+    let m = movie(dir, toml)?;
+    // What it must be: the file resampled on the CPU, read three times.
+    let expect = |seed: u32| -> Vec<f32> {
+        let pcm = audiofile::decode(&wav(seed)).unwrap();
+        let a = audiofile::resample(&pcm.data, 22050, sr);
+        let tail = audiofile::decode(&wav(7)).unwrap();
+        let t = audiofile::resample(&tail.data, 22050, sr);
+        let at_t = |k: i64, c: usize| -> f32 {
+            if k < 0 || k as usize >= t.len() / 2 {
+                0.0
+            } else {
+                t[k as usize * 2 + c]
+            }
+        };
+        let n = m.sound_samples(sr);
+        let at = |k: i64, c: usize| -> f32 {
+            if k < 0 || k as usize >= a.len() / 2 {
+                0.0
+            } else {
+                a[k as usize * 2 + c]
+            }
+        };
+        let shot_b = (0.7 * sr as f64).round() as i64;
+        (0..n as i64)
+            .flat_map(|s| {
+                let mut v = [at(s - 4800, 0), at(s - 4800, 1) * 0.5];
+                // The shot sound, with the cut's de-click ramps.
+                let g = m.sound_gain(1, s as f32 / sr as f32);
+                if g != 0.0 {
+                    v[0] += at(s - shot_b, 1) * 0.25 * g;
+                    v[1] += at(s - shot_b, 0) * 0.75 * g;
+                }
+                let tf = (t.len() / 2) as i64;
+                v[0] += 0.5 * at_t(s - 2 * tf, 0);
+                v[1] += 0.5 * at_t(s - 2 * tf, 1);
+                v.map(|x| x.clamp(-1.0, 1.0))
+            })
+            .collect()
+    };
+    let compare = |what: &str, got: &[f32], want: &[f32]| -> Result<()> {
+        if got.len() != want.len() {
+            bail!("{what}: {} samples, expected {}", got.len(), want.len());
+        }
+        let (i, d) = got
+            .iter()
+            .zip(want)
+            .map(|(a, b)| (a - b).abs())
+            .enumerate()
+            .fold((0, 0f32), |acc, x| if x.1 > acc.1 { x } else { acc });
+        if d > 2e-6 {
+            bail!(
+                "{what}: differs from the file by {d} at {:.4}s (channel {})",
+                (i / 2) as f32 / sr as f32,
+                i % 2
+            );
+        }
+        Ok(())
+    };
+    let want = expect(1);
+    if want.iter().all(|x| x.abs() < 1e-3) {
+        bail!("the fixture is silent");
+    }
+    let mut notes = vec![];
+    let whole = render_sound(gl, &m, crate::gfx::AUDIO_BLOCK)?;
+    compare("one chunk", &whole, &want)?;
+    for chunk in [32768, 7919] {
+        let parts = render_sound(gl, &m, chunk)?;
+        if parts
+            .iter()
+            .zip(&whole)
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            sound_mismatch(
+                gl,
+                &mut notes,
+                format!("chunk {chunk} differs from one chunk"),
+            )?;
+        }
+    }
+
+    // Streamed, as the player does: never waits, the same bits.
+    let base = GlObjects::live();
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(7919);
+    st.set_movie(&mut r, &m, sr).map_err(|e| anyhow!("{e:?}"))?;
+    let n = st.total_chunks();
+    let mut got: Vec<Option<Arc<Vec<f32>>>> = vec![None; n];
+    let start = Instant::now();
+    while got.iter().any(|c| c.is_none()) {
+        if start.elapsed().as_secs() > 60 {
+            bail!("streaming didn't finish in 60 s");
+        }
+        let wanted: Vec<usize> = (0..n).filter(|&c| got[c].is_none()).collect();
+        let deadline = Instant::now() + std::time::Duration::from_millis(4);
+        for (c, d) in st
+            .stream(&mut r, &wanted, 2, deadline)
+            .map_err(|e| anyhow!(e))?
+        {
+            got[c] = Some(d);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if r.blocking_audio_reads != 0 {
+        bail!(
+            "streaming waited for the GPU {} time(s)",
+            r.blocking_audio_reads
+        );
+    }
+    let streamed: Vec<f32> = got.into_iter().flat_map(|c| c.unwrap().to_vec()).collect();
+    if streamed
+        .iter()
+        .zip(&whole)
+        .any(|(a, b)| a.to_bits() != b.to_bits())
+    {
+        sound_mismatch(
+            gl,
+            &mut notes,
+            "streamed audio files differ from blocking".into(),
+        )?;
+    }
+
+    // An edited file: heard in the next version, with nothing stale from the cache.
+    let render = |st: &mut Soundtrack, r: &mut Renderer| -> Result<Vec<f32>> {
+        let mut out = vec![];
+        st.render_all(r, |d| out.extend_from_slice(d))
+            .map_err(|e| anyhow!(e))?;
+        Ok(out)
+    };
+    std::fs::write(dir.join("audio/hit.wav"), wav(2))?;
+    let m2 = Movie::load(dir)?;
+    st.set_movie(&mut r, &m2, sr)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    compare(
+        "after editing the file",
+        &render(&mut st, &mut r)?,
+        &expect(2),
+    )?;
+
+    // A half-saved file refuses the version; the soundtrack keeps the last one.
+    let good = wav(2);
+    std::fs::write(dir.join("audio/hit.wav"), &good[..30])?;
+    match Movie::load(dir) {
+        Ok(_) => bail!("a broken audio file was accepted"),
+        Err(e) if !format!("{e:#}").contains("[audio] hit") => {
+            bail!("a broken audio file's error doesn't name it: {e:#}")
+        }
+        Err(_) => {}
+    }
+    compare("after a broken edit", &render(&mut st, &mut r)?, &expect(2))?;
+    std::fs::write(dir.join("audio/hit.wav"), &good)?;
+
+    // A film that stops naming files frees their textures; dropping frees the rest.
+    // First with shaders still calling audio_hit: refused (no such function), and the
+    // texture stays for the version that plays on.
+    let textures = |g: &GlObjects| g.counts[0];
+    let with = textures(&GlObjects::live());
+    let no_audio = toml.replace(
+        "[audio]\nhit = \"audio/hit.wav\"\ntail = \"audio/tail.wav\"\n",
+        "",
+    );
+    let m3 = movie(dir, &no_audio)?;
+    if st.set_movie(&mut r, &m3, sr).is_ok() {
+        bail!("a shader calling audio_hit compiled in a film without [audio] hit");
+    }
+    if textures(&GlObjects::live()) != with {
+        bail!("a refused edit changed the audio textures");
+    }
+    for f in ["music.glsl", "hit.glsl"] {
+        write(
+            dir,
+            &[(
+                f,
+                "vec2 mainSound(int samp, float time) {\n  return vec2(0.0);\n}\n",
+            )],
+        )?;
+    }
+    write(
+        dir,
+        &[(
+            "mix.glsl",
+            "vec2 mainMix(int samp, float time) {\n  return music(samp) + sfx(samp);\n}\n",
+        )],
+    )?;
+    let m3 = Movie::load(dir)?;
+    st.set_movie(&mut r, &m3, sr)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let freed = with - textures(&GlObjects::live());
+    if freed != 1 {
+        bail!("dropping [audio] freed {freed} textures, expected 1");
+    }
+    // Releasing the soundtrack (the player does this for a film with no sound) frees
+    // the audio texture too.
+    st.set_movie(&mut r, &m2, sr)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let held = textures(&GlObjects::live());
+    st.release(&mut r);
+    let freed = held - textures(&GlObjects::live());
+    if freed != 1 {
+        bail!("releasing the soundtrack freed {freed} textures, expected 1 (the audio pack)");
+    }
+    drop(r);
+    let left = GlObjects::live().diff(&base);
+    if !left.is_empty() {
+        bail!("a dropped renderer left {left}");
+    }
+    notes.insert(
+        0,
+        format!("{} samples at {sr} Hz from a 22050 Hz WAV", want.len() / 2),
+    );
+    Ok(notes.join("; "))
+}

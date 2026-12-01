@@ -1,0 +1,2 @@
+# Engine contract: [audio] needs shotglass 0.1.13.
+shotglass = "0.1.13"

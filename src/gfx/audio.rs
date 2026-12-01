@@ -20,6 +20,72 @@ impl Renderer {
         Ok(k)
     }
 
+    /// The audio files (#32) sound passes read, as (name, content key, interleaved
+    /// stereo at the soundtrack rate). They are packed one after another into one RG32F
+    /// texture (`TRACK_WIDTH` samples per row), bound as `sg_audio` on
+    /// `AUDIO_FILE_UNIT` with each file's start and length in `sg_audiooff_<name>` /
+    /// `sg_audiolen_<name>`, so any number of files takes one texture unit. Uploaded
+    /// only when the set of files changes (at load: never on the playback path).
+    pub fn set_audio_files(
+        &mut self,
+        files: &[(String, u64, &[f32])],
+    ) -> std::result::Result<(), String> {
+        let r = self.set_audio_files_inner(files);
+        self.audit("set_audio_files");
+        r
+    }
+
+    fn set_audio_files_inner(
+        &mut self,
+        files: &[(String, u64, &[f32])],
+    ) -> std::result::Result<(), String> {
+        let mut layout = vec![];
+        let mut at = 0usize;
+        for (name, _, data) in files {
+            layout.push((name.clone(), at, data.len() / 2));
+            at += data.len() / 2;
+        }
+        let key = hash(&format!(
+            "{:?}",
+            files.iter().map(|f| f.1).collect::<Vec<_>>()
+        ));
+        if self.audio_pack.as_ref().is_some_and(|p| p.0 == key) {
+            self.audio_files = layout;
+            return Ok(());
+        }
+        // Refuse before touching anything, so a failed edit keeps what it had.
+        let rows = at.max(1).div_ceil(TRACK_WIDTH);
+        if rows > self.max_texture_size {
+            return Err(format!(
+                "[audio]: {at} samples in all need {rows} rows of {TRACK_WIDTH}, more than this \
+                 GPU's {} (shorten the files)",
+                self.max_texture_size
+            ));
+        }
+        let gl = self.gl.clone();
+        let tex = if files.is_empty() {
+            None
+        } else {
+            let mut packed = Vec::with_capacity(at * 2);
+            for (_, _, d) in files {
+                packed.extend_from_slice(d);
+            }
+            unsafe {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                gl.active_texture(glow::TEXTURE0);
+                let t = upload_track(&gl, &packed, self.max_texture_size);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                Some(t?)
+            }
+        };
+        if let Some((_, old)) = self.audio_pack.take() {
+            unsafe { gl.free_texture(old) };
+        }
+        self.audio_pack = tex.map(|t| (key, t));
+        self.audio_files = layout;
+        Ok(())
+    }
+
     /// Delete audio programs that aren't in `keep`.
     pub fn retain_audio(&mut self, keep: &[u64]) {
         let drop: Vec<u64> = self
@@ -125,7 +191,23 @@ impl Renderer {
             let mut bindings = AudioSubmit {
                 gl: &gl,
                 input_tex: vec![],
+                file_unit: false,
             };
+            if let (Some((_, tex)), Some(l)) = (self.audio_pack, prog.loc("sg_audio")) {
+                gl.active_texture(glow::TEXTURE0 + AUDIO_FILE_UNIT);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.uniform_1_i32(Some(l), AUDIO_FILE_UNIT as i32);
+                bindings.file_unit = true;
+                for (name, off, frames) in &self.audio_files {
+                    if let Some(l) = prog.loc(&format!("sg_audiooff_{name}")) {
+                        gl.uniform_1_i32(Some(l), *off as i32);
+                    }
+                    if let Some(l) = prog.loc(&format!("sg_audiolen_{name}")) {
+                        gl.uniform_1_i32(Some(l), *frames as i32);
+                    }
+                }
+            }
+            gl.active_texture(glow::TEXTURE0);
             let mut staging = None;
             let t_upload = std::time::Instant::now();
             if let Some((music, sfx, base)) = inputs {
