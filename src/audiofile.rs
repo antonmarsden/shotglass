@@ -60,11 +60,41 @@ impl Pcm {
     }
 }
 
-/// Decode an audio file (format by its contents, not its name).
+/// Decode an audio file (format by its contents, not its name). The player reloads
+/// the film on every edit, so decodes are cached by (path, size, mtime), one entry per
+/// path: an edit elsewhere doesn't decode the film's audio again.
 pub fn load(path: &Path) -> Result<Pcm> {
+    let stamp = |m: &std::fs::Metadata| (m.len(), m.modified().ok());
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    let key = stamp(&meta);
+    if let Some((k, p)) = cache().lock().unwrap().get(path)
+        && *k == key
+    {
+        DECODES_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(p.clone());
+    }
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    decode(&bytes).with_context(|| format!("decoding {}", path.display()))
+    let pcm = decode(&bytes).with_context(|| format!("decoding {}", path.display()))?;
+    // Stamped before reading: a write in between makes the next load decode again.
+    cache()
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), (key, pcm.clone()));
+    Ok(pcm)
 }
+
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Stamp, Pcm)>>
+{
+    static C: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Stamp, Pcm)>>,
+    > = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// Loads answered from the decode cache (tests).
+pub static DECODES_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Decode a file's bytes.
 pub fn decode(bytes: &[u8]) -> Result<Pcm> {
@@ -455,6 +485,58 @@ mod tests {
             rms(&diff),
             rms(&wav.data)
         );
+    }
+
+    #[test]
+    fn stereo_24_bit_wav_and_flac_keep_their_channels() {
+        // Left = the pluck, right = −0.5 × the pluck, 24-bit (ffmpeg from pluck.wav).
+        let wav = fixture("stereo24.wav");
+        let flac = fixture("stereo24.flac");
+        assert_eq!((wav.rate, wav.channels, wav.frames()), (22050, 2, 8820));
+        assert_eq!(
+            *flac.data, *wav.data,
+            "FLAC is lossless, channels interleaved alike"
+        );
+        let mono = fixture("pluck.wav");
+        for k in (0..8820).step_by(97) {
+            let (l, r, m) = (wav.data[2 * k], wav.data[2 * k + 1], mono.data[2 * k]);
+            assert!((l - m).abs() < 1e-4, "left at {k}: {l} vs {m}");
+            assert!(
+                (r + 0.5 * m).abs() < 1e-4,
+                "right at {k}: {r} vs {}",
+                -0.5 * m
+            );
+        }
+    }
+
+    #[test]
+    fn empty_files_decode_and_resample_to_nothing() {
+        let p = decode(&wav_bytes(44100, 2, &[])).unwrap();
+        assert_eq!(p.frames(), 0);
+        assert!(resample(&p.data, 44100, 48000).is_empty());
+    }
+
+    #[test]
+    fn loads_are_cached_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.wav");
+        std::fs::write(&f, wav_bytes(8000, 1, &[0.5; 10])).unwrap();
+        let a = load(&f).unwrap();
+        let before = DECODES_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let b = load(&f).unwrap();
+        assert!(DECODES_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) > before);
+        assert!(
+            Arc::ptr_eq(&a.data, &b.data),
+            "the second load decoded again"
+        );
+        // A different size is always a change, whatever the clock says.
+        std::fs::write(&f, wav_bytes(8000, 1, &[0.25; 12])).unwrap();
+        let c = load(&f).unwrap();
+        assert_eq!(c.frames(), 12);
+        assert_ne!(c.hash, a.hash);
+        // A broken file is never served from the cache.
+        std::fs::write(&f, b"RIFF....").unwrap();
+        assert!(load(&f).is_err());
     }
 
     #[test]

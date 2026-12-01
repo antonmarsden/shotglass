@@ -3631,6 +3631,8 @@ fn audio_files_parse_and_load() {
     assert!(err("x = 3").contains("a path"));
     let nine: String = (0..9).map(|i| format!("a{i} = \"a{i}.wav\"\n")).collect();
     assert!(err(&nine).contains("at most 8"));
+    assert!(err("x = \"a.wav\"\nx_frames = \"b.wav\"").contains("audio_x_frames"));
+    film("x = \"a.wav\"\nx_n = \"b.wav\"\ny_frames = \"c.wav\"").unwrap();
     // Without [audio], nothing changes.
     assert!(fixture(M, Path::new("/f")).unwrap().audio.is_empty());
 

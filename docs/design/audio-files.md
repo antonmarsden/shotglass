@@ -70,6 +70,8 @@ The decoders are listed by `shotglass licenses` for films with `[audio]`
   own rate (`Pcm`, held in an `Arc`), with a sha256 prefix of the bytes as its identity. Like
   text layout, this is done once per version, so a broken file is reported by `check` and
   refuses the edit.
+  Decodes are cached per path by (size, mtime), so a live reload after a shader edit
+  doesn't decode the film's audio again.
 - `Soundtrack::set_movie` resamples each file to the soundtrack rate, cached by
   (file hash, rate) for as long as the film uses it, and hands the result to
   `Renderer::set_audio_files`, which uploads each new one **once** as an RG32F texture
@@ -106,7 +108,7 @@ For each file, every sound pass of the film (music, shot sounds, mix) gets:
 
 ```glsl
 uniform sampler2D sg_audio_<name>;
-uniform int sg_audio_<name>_n;
+uniform int sg_audiolen_<name>;
 int audio_<name>_frames();         // length at the soundtrack rate
 vec2 audio_<name>(int samp);       // texelFetch; silence outside 0 .. frames - 1
 ```
@@ -131,7 +133,9 @@ longer than the period is fine; only the part the shaders read is heard.
 ## Memory limits
 
 - At most 32 Mi sample frames in all (`audiofile::MAX_FRAMES`: about 11.6 minutes at 48 kHz,
-  256 MB as stereo f32 on the CPU and the same again on the GPU at 48 kHz). Checked at load.
+  256 MB as stereo f32 on the CPU and the same again on the GPU). Checked at load at the
+  files' own rates, and again at the soundtrack rate after resampling (an 8 kHz file is six
+  times larger at 48 kHz).
 - A file's texture must fit `MAX_TEXTURE_SIZE` rows of 4096 samples (16384 rows on desktop
   GPUs: 67 M samples); checked before anything is uploaded, so a refused edit keeps the
   old textures.

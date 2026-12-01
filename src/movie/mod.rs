@@ -3160,6 +3160,14 @@ fn parse_audio(t: &BTreeMap<String, toml::Value>, root: &Path) -> Result<Vec<Aud
             );
         }
         library::check_rel_path(&file).map_err(|e| anyhow!("{what}: {e}"))?;
+        if let Some(base) = name.strip_suffix("_frames")
+            && t.contains_key(base)
+        {
+            bail!(
+                "{what}: audio_{name}() would be confused with audio_{base}_frames(); rename \
+                 one of them"
+            );
+        }
         v.push(AudioFile {
             name: name.clone(),
             path: root.join(&file),

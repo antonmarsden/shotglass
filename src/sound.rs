@@ -117,10 +117,10 @@ pub fn audio_header(m: &Movie) -> String {
         s += &format!(
             "// [audio] {n} = {hash}
 uniform sampler2D sg_audio_{n};
-uniform int sg_audio_{n}_n;
-int audio_{n}_frames() {{ return sg_audio_{n}_n; }}
+uniform int sg_audiolen_{n};
+int audio_{n}_frames() {{ return sg_audiolen_{n}; }}
 vec2 audio_{n}(int samp) {{
-  if (samp < 0 || samp >= sg_audio_{n}_n) return vec2(0.0);
+  if (samp < 0 || samp >= sg_audiolen_{n}) return vec2(0.0);
   return texelFetch(sg_audio_{n}, ivec2(samp % {w}, samp / {w}), 0).rg;
 }}
 ",
@@ -509,6 +509,10 @@ impl Soundtrack {
                 .or_insert_with(|| Arc::new(crate::audiofile::resample(&p.data, p.rate, sr)))
                 .clone();
             files.push((a.name.clone(), hash(&format!("{} {sr}", p.hash)), d));
+        }
+        let frames: usize = files.iter().map(|(_, _, d)| d.len() / 2).sum();
+        if let Some(e) = too_many_frames(frames, sr) {
+            return Err(err("[audio]".into(), e));
         }
         let live: HashSet<(String, u32)> = m
             .audio
@@ -998,6 +1002,18 @@ fn circular_segments(lo: i64, hi: i64, total: usize) -> Vec<(usize, usize)> {
     v
 }
 
+/// `[audio]` at the soundtrack rate must fit `MAX_FRAMES` too: an 8 kHz file is six
+/// times larger at 48 kHz than when it was checked at load.
+fn too_many_frames(frames: usize, sr: u32) -> Option<String> {
+    (frames > crate::audiofile::MAX_FRAMES).then(|| {
+        format!(
+            "{frames} sample frames in all at {sr} Hz, more than the {} limit; shorten or \
+             split the files",
+            crate::audiofile::MAX_FRAMES
+        )
+    })
+}
+
 fn rel(p: &Path, root: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
@@ -1014,7 +1030,74 @@ fn hash(s: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::circular_segments;
+    use super::*;
+
+    #[test]
+    fn audio_limit_is_checked_at_the_soundtrack_rate() {
+        let max = crate::audiofile::MAX_FRAMES;
+        assert!(too_many_frames(max, 48000).is_none());
+        let e = too_many_frames(max + 1, 48000).unwrap();
+        assert!(e.contains("48000 Hz"), "{e}");
+    }
+
+    /// Two files whose names extend each other (`a`, `a_n`) get distinct uniforms; the
+    /// header is valid GLSL 330 and ES 3.00; a film without [audio] gets no header.
+    #[test]
+    fn audio_header_names_never_collide_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let wav = crate::audiofile::wav_bytes(8000, 1, &[0.25; 16]);
+        std::fs::write(d.join("a.wav"), &wav).unwrap();
+        std::fs::write(
+            d.join("s.glsl"),
+            "void mainImage(out vec4 c, in vec2 f) { c = vec4(1.0); }",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("music.glsl"),
+            "vec2 mainSound(int samp, float time) {\n  return audio_a(samp) + audio_a_n(samp) * float(audio_a_frames() + audio_a_n_frames());\n}\n",
+        )
+        .unwrap();
+        let toml = "[sound]\nmusic = \"music.glsl\"\n[[shot]]\nid = \"x\"\nscene = \"s.glsl\"\nduration = 1\n";
+        std::fs::write(
+            d.join("movie.toml"),
+            format!("{toml}[audio]\na = \"a.wav\"\na_n = \"a.wav\"\n"),
+        )
+        .unwrap();
+        let m = Movie::load(d).unwrap();
+        let h = audio_header(&m);
+        for u in [
+            "uniform sampler2D sg_audio_a;",
+            "uniform int sg_audiolen_a;",
+            "uniform sampler2D sg_audio_a_n;",
+            "uniform int sg_audiolen_a_n;",
+        ] {
+            assert_eq!(h.matches(u).count(), 1, "{u} in\n{h}");
+        }
+        // No uniform is declared twice (the old `sg_audio_<name>_n` made a_n's sampler
+        // and a's length the same name).
+        let decls: Vec<&str> = h
+            .lines()
+            .filter(|l| l.starts_with("uniform "))
+            .map(|l| l.rsplit(' ').next().unwrap())
+            .collect();
+        let mut uniq = decls.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), decls.len(), "{decls:?}");
+        if crate::validate::AVAILABLE {
+            for dl in [Dialect::BASELINE, Dialect::WEB] {
+                let errors = crate::validate::validate_movie(&m, dl);
+                assert!(
+                    errors.is_empty(),
+                    "{dl}: {}",
+                    crate::gfx::join_errors(&errors)
+                );
+            }
+        }
+        std::fs::write(d.join("movie.toml"), toml).unwrap();
+        assert_eq!(audio_header(&Movie::load(d).unwrap()), "");
+    }
 
     #[test]
     fn circular_segments_wrap_around_the_period() {

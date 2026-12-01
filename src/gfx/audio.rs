@@ -23,7 +23,7 @@ impl Renderer {
     /// The audio files (#32) sound passes read, as (name, content key, interleaved
     /// stereo at the soundtrack rate). Uploads the ones not already on the GPU (once,
     /// at load: never on the playback path) and frees the rest. Each is bound as
-    /// `sg_audio_<name>` (frames in `sg_audio_<name>_n`) in every sound pass.
+    /// `sg_audio_<name>` (frames in `sg_audiolen_<name>`) in every sound pass.
     pub fn set_audio_files(
         &mut self,
         files: &[(String, u64, &[f32])],
@@ -201,7 +201,7 @@ impl Renderer {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
                 gl.uniform_1_i32(Some(l), unit as i32);
-                if let Some(l) = prog.loc(&format!("sg_audio_{name}_n")) {
+                if let Some(l) = prog.loc(&format!("sg_audiolen_{name}")) {
                     gl.uniform_1_i32(Some(l), *frames as i32);
                 }
                 bindings.file_units = k + 1;
