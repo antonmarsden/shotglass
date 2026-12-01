@@ -572,7 +572,16 @@ sound = "hit.glsl"
     if freed != 1 {
         bail!("dropping [audio] freed {freed} textures, expected 1");
     }
-    st.cancel_all(&mut r);
+    // Releasing the soundtrack (the player does this for a film with no sound) frees
+    // the audio texture too.
+    st.set_movie(&mut r, &m2, sr)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let held = textures(&GlObjects::live());
+    st.release(&mut r);
+    let freed = held - textures(&GlObjects::live());
+    if freed != 1 {
+        bail!("releasing the soundtrack freed {freed} textures, expected 1 (the audio pack)");
+    }
     drop(r);
     let left = GlObjects::live().diff(&base);
     if !left.is_empty() {

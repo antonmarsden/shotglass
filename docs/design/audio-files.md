@@ -73,7 +73,15 @@ The decoders are listed by `shotglass licenses` for films with `[audio]`
   text layout, this is done once per version, so a broken file is reported by `check` and
   refuses the edit.
   Decodes are cached per path by (size, mtime), so a live reload after a shader edit
-  doesn't decode the film's audio again.
+  doesn't decode the film's audio again. The cache holds at most twice `MAX_FRAMES`,
+  dropping the oldest files first, so files a session stopped using don't stay in memory.
+- A file longer than `MAX_FRAMES` is refused from its header (WAV, FLAC) or as soon as
+  decoding passes the limit (Vorbis, Opus), so it costs an error, not gigabytes.
+- Ogg files are trimmed to the last page's granule position (Vorbis pads its final packet;
+  Opus also drops pre-skip), so they decode to exactly the encoder's input length.
+- The player releases the audio texture with the soundtrack (`Soundtrack::release`) when
+  a film has no sound or the sample rate changes. One soundtrack drives a renderer's
+  sound at a time.
 - `Soundtrack::set_movie` resamples each file to the soundtrack rate, cached by
   (file hash, rate) for as long as the film uses it, and hands the result to
   `Renderer::set_audio_files`, which packs them one after another into **one** RG32F texture

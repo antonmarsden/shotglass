@@ -338,9 +338,8 @@ impl Soundtrack {
                 .as_ref()
                 .is_some_and(|p| (p.sr, p.total, p.wrap) != (sr, total, wrap))
         {
-            self.cancel_all(r);
+            self.release(r);
             *self = Self::with_chunk(self.chunk_size);
-            r.retain_audio(&[]);
         }
         result
     }
@@ -590,6 +589,16 @@ impl Soundtrack {
     /// Sound blocks queued on the GPU and not yet collected.
     pub fn in_flight(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// Let go of everything this soundtrack holds on the renderer (queued blocks,
+    /// sound programs, the audio file texture): before dropping it for a film with no
+    /// sound, or replacing it. One soundtrack drives a renderer's sound at a time.
+    pub fn release(&mut self, r: &mut Renderer) {
+        self.cancel_all(r);
+        r.retain_audio(&[]);
+        // An empty set never fails (nothing to fit).
+        let _ = r.set_audio_files(&[]);
     }
 
     /// Drop every queued block (before replacing this soundtrack).

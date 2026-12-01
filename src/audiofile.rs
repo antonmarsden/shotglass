@@ -69,7 +69,7 @@ pub fn load(path: &Path) -> Result<Pcm> {
     let stamp = |m: &std::fs::Metadata| (m.len(), m.modified().ok());
     let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
     let key = stamp(&meta);
-    if let Some((k, p)) = cache().lock().unwrap().get(path)
+    if let Some((k, p, _)) = cache().lock().unwrap().get(path)
         && *k == key
     {
         DECODES_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -78,22 +78,49 @@ pub fn load(path: &Path) -> Result<Pcm> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let pcm = decode(&bytes).with_context(|| format!("decoding {}", path.display()))?;
     // Stamped before reading: a write in between makes the next load decode again.
-    cache()
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), (key, pcm.clone()));
+    cache_insert(
+        &mut cache().lock().unwrap(),
+        path,
+        (key, pcm.clone()),
+        CACHE_FRAMES,
+    );
     Ok(pcm)
 }
 
 type Stamp = (u64, Option<std::time::SystemTime>);
 
-fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Stamp, Pcm)>>
-{
-    static C: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Stamp, Pcm)>>,
-    > = std::sync::OnceLock::new();
+/// path → (stamp, decoded file, insertion number).
+type Cache = std::collections::HashMap<std::path::PathBuf, (Stamp, Pcm, u64)>;
+
+fn cache() -> &'static std::sync::Mutex<Cache> {
+    static C: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
     C.get_or_init(Default::default)
 }
+
+/// The decode cache holds at most this many frames (twice what one film may use):
+/// files a session stopped using don't stay in memory for ever.
+const CACHE_FRAMES: usize = 2 * MAX_FRAMES;
+
+/// Insert, then drop other entries, oldest first, until the cache holds at most
+/// `cap` frames (the new entry always stays).
+fn cache_insert(c: &mut Cache, path: &Path, entry: (Stamp, Pcm), cap: usize) {
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    c.insert(path.to_path_buf(), (entry.0, entry.1, n));
+    let mut total: usize = c.values().map(|e| e.1.frames()).sum();
+    while total > cap {
+        let Some(old) = c
+            .iter()
+            .filter(|(p, _)| p.as_path() != path)
+            .min_by_key(|(_, e)| e.2)
+            .map(|(p, _)| p.clone())
+        else {
+            break;
+        };
+        total -= c.remove(&old).unwrap().1.frames();
+    }
+}
+
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Loads answered from the decode cache (tests).
 pub static DECODES_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -145,9 +172,22 @@ fn to_stereo(channels: u16, d: Vec<f32>) -> Result<Vec<f32>> {
     }
 }
 
+/// Refuse a file longer than `MAX_FRAMES` before (or while) decoding it, so a long
+/// file costs an error, not gigabytes of memory.
+fn check_length(frames: u64) -> Result<()> {
+    if frames > MAX_FRAMES as u64 {
+        bail!(
+            "{frames} sample frames or more, beyond the {MAX_FRAMES} a film's audio files may \
+             hold in all (about 11 minutes at 48 kHz); shorten or split it"
+        );
+    }
+    Ok(())
+}
+
 fn wav(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
     let r = hound::WavReader::new(std::io::Cursor::new(bytes))?;
     let s = r.spec();
+    check_length(r.duration() as u64)?;
     let data = match s.sample_format {
         hound::SampleFormat::Float => r.into_samples::<f32>().collect::<Result<Vec<_>, _>>()?,
         hound::SampleFormat::Int => {
@@ -181,6 +221,9 @@ fn mp3(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
 fn flac(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
     let mut r = claxon::FlacReader::new(std::io::Cursor::new(bytes))?;
     let info = r.streaminfo();
+    if let Some(n) = info.samples {
+        check_length(n)?;
+    }
     let scale = 1.0 / (1u64 << (info.bits_per_sample - 1)) as f64;
     let data = r
         .samples()
@@ -210,8 +253,15 @@ fn vorbis(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
     let rate = r.ident_hdr.audio_sample_rate;
     let channels = r.ident_hdr.audio_channels as u16;
     let mut data = vec![];
+    let c = channels.max(1) as usize;
     while let Some(p) = r.read_dec_packet_generic::<InterleavedSamples<f32>>()? {
         data.extend_from_slice(&p.samples);
+        check_length((data.len() / c) as u64)?;
+    }
+    // The last page's granule position is the stream's length: the final packet is
+    // padded past it (lewton doesn't trim that).
+    if let Some(end) = r.get_last_absgp() {
+        data.truncate((end as usize).min(data.len() / c) * c);
     }
     Ok((rate, channels, data))
 }
@@ -229,8 +279,15 @@ fn opus(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
     let channels = head[9] as u16;
     let pre_skip = u16::from_le_bytes([head[10], head[11]]) as usize;
     let gain_db = i16::from_le_bytes([head[16], head[17]]) as f64 / 256.0;
-    if head[18] != 0 || !(1..=2).contains(&channels) {
+    if !(1..=2).contains(&channels) {
         bail!("{channels} channels: only mono and stereo files are supported (downmix it first)");
+    }
+    if head[18] != 0 {
+        bail!(
+            "an Opus stream with channel mapping family {} (surround or ambisonics): only \
+             plain mono and stereo (family 0) are supported",
+            head[18]
+        );
     }
     pr.read_packet()?.ok_or_else(|| anyhow!("no OpusTags"))?;
     let ch = if channels == 1 {
@@ -245,6 +302,7 @@ fn opus(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
     while let Some(p) = pr.read_packet()? {
         let n = dec.decode_float(&p.data, &mut buf, false)?;
         data.extend_from_slice(&buf[..n * channels as usize]);
+        check_length((data.len() / channels as usize) as u64)?;
         if p.last_in_page() {
             last_granule = p.absgp_page();
         }
@@ -474,7 +532,8 @@ mod tests {
         assert_eq!(*flac.data, *wav.data, "FLAC is lossless");
         let ogg = fixture("pluck.ogg");
         assert_eq!((ogg.rate, ogg.channels), (22050, 1));
-        assert!(ogg.frames().abs_diff(8820) < 64, "{}", ogg.frames());
+        // Trimmed to the last granule position: exactly the input's length.
+        assert_eq!(ogg.frames(), 8820);
         let n = ogg.frames().min(8820) * 2;
         let diff: Vec<f32> = ogg.data[..n]
             .iter()
@@ -509,6 +568,72 @@ mod tests {
                 -0.5 * m
             );
         }
+    }
+
+    #[test]
+    fn a_long_file_is_refused_before_it_is_decoded() {
+        // A WAV header that says 2^31 bytes of 16-bit mono follow (2^30 frames), with
+        // only a few bytes there: refused for its length, not for being cut short,
+        // and without allocating gigabytes.
+        let mut b = wav_bytes(48000, 1, &[0.0; 4]);
+        let data = b.windows(4).position(|w| w == b"data").unwrap();
+        b[data + 4..data + 8].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        let e = format!("{:#}", decode(&b).unwrap_err());
+        assert!(e.contains("sample frames or more"), "{e}");
+        assert!(check_length(MAX_FRAMES as u64).is_ok());
+        assert!(check_length(MAX_FRAMES as u64 + 1).is_err());
+    }
+
+    #[test]
+    fn the_decode_cache_drops_the_oldest_files_over_its_cap() {
+        let pcm = |n: usize| Pcm {
+            rate: 8000,
+            data: Arc::new(vec![0.0; n * 2]),
+            channels: 1,
+            hash: String::new(),
+        };
+        let stamp: Stamp = (0, None);
+        let mut c = Cache::new();
+        for (name, n) in [("a", 40), ("b", 40), ("c", 40)] {
+            cache_insert(&mut c, Path::new(name), (stamp, pcm(n)), 100);
+        }
+        // a (the oldest) went; b and c fit in 100 frames.
+        let mut left: Vec<_> = c.keys().map(|p| p.to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, ["b", "c"]);
+        // Reloading b makes it the newest: c goes next.
+        cache_insert(&mut c, Path::new("b"), (stamp, pcm(40)), 100);
+        cache_insert(&mut c, Path::new("d"), (stamp, pcm(40)), 100);
+        let mut left: Vec<_> = c.keys().map(|p| p.to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, ["b", "d"]);
+        // A file bigger than the cap still stays (alone).
+        cache_insert(&mut c, Path::new("e"), (stamp, pcm(500)), 100);
+        assert_eq!(c.len(), 1);
+        assert!(c.contains_key(Path::new("e")));
+    }
+
+    #[cfg(feature = "webm")]
+    #[test]
+    fn opus_surround_mappings_are_refused_by_name() {
+        // An OpusHead for 2 channels with channel mapping family 1.
+        let mut head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x01".to_vec();
+        head.extend_from_slice(&[1, 1, 0, 1]); // stream count, coupled, mapping
+        let mut out = vec![];
+        {
+            let mut w = ogg::PacketWriter::new(&mut out);
+            w.write_packet(head, 1, ogg::PacketWriteEndInfo::EndPage, 0)
+                .unwrap();
+            w.write_packet(
+                b"OpusTags".to_vec(),
+                1,
+                ogg::PacketWriteEndInfo::EndStream,
+                0,
+            )
+            .unwrap();
+        }
+        let e = format!("{:#}", decode(&out).unwrap_err());
+        assert!(e.contains("mapping family 1"), "{e}");
     }
 
     #[test]
