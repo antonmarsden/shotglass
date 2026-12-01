@@ -9,6 +9,7 @@ fps = 30                  # or 29.97, or "30000/1001"
 # loop = "warm"           # ... with feedback buffers carried over the seam (0.1.10; docs/buffers.md)
 # subframes = 8     # export/still/strip average 8 renders (0.1.13; docs/motion-blur.md)
 # shutter = 180     # over half a frame: motion blur; a [[shot]] can set either
+# working = "linear-hdr"   # float, linear, unclamped working space (0.1.13; docs/hdr.md)
 
 [sound]
 music = "music.glsl"      # vec2 mainSound(int samp, float time); time = movie time

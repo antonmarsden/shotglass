@@ -81,6 +81,14 @@ pub(crate) fn movie_sources_with_provenance(m: &Movie, d: Dialect) -> Vec<Source
         "copy pass".into(),
         transition_source(d, "copy", &[], &cues, m),
     );
+    // The output transform (#184): the film's, or the engine's clamp + sRGB encode.
+    if m.linear_hdr {
+        let kind = m.output.as_deref().unwrap_or("from-linear");
+        frag(
+            format!("output transform ({kind})"),
+            transition_source(d, kind, &[], &cues, m),
+        );
+    }
     // The film, then each comp (#74) with its own cues; comp items are named
     // `comp "intro": shot "a" (…)`.
     let seqs = std::iter::once((String::new(), m, cues.clone())).chain(m.comps.iter().map(|c| {
@@ -645,6 +653,77 @@ mod tests {
         for d in all_dialects() {
             expect_clean(&m, d);
         }
+    }
+
+    /// The golden film for linear HDR (#184) has no libraries; its output transform is
+    /// the engine's default, which is checked too.
+    #[test]
+    fn hdr_film_passes_everywhere() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/films/hdr");
+        let m = Movie::load(&root).unwrap();
+        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+        assert!(m.linear_hdr && m.contract_warning().is_none());
+        let names: Vec<String> = movie_sources(&m, Dialect::BASELINE)
+            .into_iter()
+            .map(|s| s.what)
+            .collect();
+        assert!(
+            names.contains(&"output transform (from-linear)".to_string()),
+            "{names:?}"
+        );
+        for d in all_dialects() {
+            expect_clean(&m, d);
+        }
+    }
+
+    /// A library output transform (#184) is assembled and strictly checked like a
+    /// transition, so `check --web` and the library inventory (`licenses`, `freeze`) see it.
+    #[test]
+    fn library_output_transforms_are_checked() {
+        let root = dir("liboutput");
+        let lib = root.join("vendor/tone");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.join("library.toml"),
+            "name = \"me/tone\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lib.join("reinhard.glsl"),
+            "vec4 transition(vec2 uv) {\n  vec3 c = getFromColor(uv).rgb;\n  \
+             return vec4(c / (1.0 + c), 1.0);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lib.join("broken.glsl"),
+            "vec4 transition(vec2 uv) { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("scenes/a.glsl"), OK).unwrap();
+        let film = |kind: &str| {
+            crate::project::write_fixture(
+                &root,
+                &format!(
+                    "working = \"linear-hdr\"\noutput = \"{kind}\"\n\
+                     [libraries]\ntone = {{ path = \"vendor/tone\" }}\n\
+                     [[shot]]\nid = \"a\"\nscene = \"scenes/a.glsl\"\nduration = 1\n"
+                ),
+            )
+            .unwrap();
+            Movie::load(&root).unwrap()
+        };
+        let m = film("tone/reinhard");
+        for d in all_dialects() {
+            expect_clean(&m, d);
+        }
+        let errors = validate_movie(&film("tone/broken"), Dialect::BASELINE);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].what.contains("output transform (tone/broken)"),
+            "{}",
+            errors[0]
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// `<kit/…>` includes resolve through the film's `[libraries]`, and errors inside a

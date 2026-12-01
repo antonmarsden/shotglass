@@ -316,6 +316,8 @@ struct Target {
     tex: glow::Texture,
     alloc: (i32, i32),
     used: (i32, i32),
+    /// RGBA16F (#184: a `linear-hdr` working target) rather than RGBA8.
+    float: bool,
 }
 
 /// A program's compile state. Programs compile lazily, nearest the playhead first.
@@ -621,6 +623,13 @@ pub struct Renderer {
     over_matte: Option<u64>,
     /// Sub-frame accumulate and resolve passes (#179), for films with sub-frames.
     linear: Option<(u64, u64)>,
+    /// `working = "linear-hdr"` (#184): float working targets, and the output transform
+    /// pass (the film's `output`, or clamp + sRGB encode) from `final_pic` to `out`.
+    hdr: bool,
+    output: Option<u64>,
+    final_pic: Option<Target>,
+    /// Motion blur's samples stop at `final_pic` (the resolve applies the transform).
+    skip_output: bool,
     /// Layers left out of the picture (the player's mute/solo); export never sets it.
     hidden: std::collections::HashSet<String>,
     /// Draw the output upside down for readback (`set_readback`), and whether the
@@ -974,6 +983,10 @@ impl Renderer {
                 seq_base: vec![0],
                 over_matte: None,
                 linear: None,
+                hdr: false,
+                output: None,
+                final_pic: None,
+                skip_output: false,
                 hidden: Default::default(),
                 flip_output: false,
                 out_flipped: false,
@@ -1426,7 +1439,16 @@ impl Renderer {
         } else {
             None
         };
-        let linear = if seqs.iter().any(|(_, s, _)| s.subframes.is_some()) {
+        // #184: the output transform, for linear-hdr films (they accumulate sub-frames
+        // with the copy pass and resolve with this one).
+        let output = if movie.linear_hdr {
+            let kind = movie.output.as_deref().unwrap_or("from-linear");
+            let o = transition_source(dialect, kind, &[], &cues, movie);
+            add(self, "output transform".into(), o)
+        } else {
+            None
+        };
+        let linear = if !movie.linear_hdr && seqs.iter().any(|(_, s, _)| s.subframes.is_some()) {
             let a = transition_source(dialect, "to-linear", &[], &cues, movie);
             let a = add(self, "sub-frame accumulate".into(), a);
             let b = transition_source(dialect, "from-linear", &[], &cues, movie);
@@ -1563,6 +1585,11 @@ impl Renderer {
             self.compile_now(c);
         }
         self.linear = linear;
+        self.output = output;
+        self.hdr = movie.linear_hdr;
+        if let Some(o) = output {
+            self.compile_now(o);
+        }
         if let Some((a, b)) = linear {
             self.compile_now(a);
             self.compile_now(b);
@@ -1640,6 +1667,7 @@ impl Renderer {
             .chain(self.over)
             .chain(self.over_matte)
             .chain(self.linear.into_iter().flat_map(|(a, b)| [a, b]))
+            .chain(self.output)
         {
             if let Some(Entry {
                 state: State::Failed(m),
@@ -2109,7 +2137,8 @@ impl Drop for Renderer {
                 self.gl.free_framebuffer(fbo);
                 self.gl.free_texture(tex);
             }
-            let mut all: Vec<Option<Target>> = vec![self.out.take(), self.accum.take()];
+            let mut all: Vec<Option<Target>> =
+                vec![self.out.take(), self.accum.take(), self.final_pic.take()];
             for s in std::mem::take(&mut self.seqs) {
                 all.extend(seq_targets(s).into_iter().map(Some));
             }
@@ -2168,6 +2197,8 @@ enum Which {
     Out,
     /// The float target motion blur samples add up in (#170).
     Accum,
+    /// A `linear-hdr` film's finished picture (#184), before the output transform.
+    Linear,
 }
 
 /// One sequence's scratch targets (#74: the film's, and each comp's).
@@ -2279,8 +2310,12 @@ fn ensure_target<'a>(
     slot: &'a mut Option<Target>,
     w: i32,
     h: i32,
+    float: bool,
 ) -> &'a Target {
-    if slot.as_ref().is_some_and(|t| t.alloc == (w, h)) {
+    if slot
+        .as_ref()
+        .is_some_and(|t| t.alloc == (w, h) && t.float == float)
+    {
         return slot.as_ref().unwrap();
     }
     unsafe {
@@ -2293,12 +2328,16 @@ fn ensure_target<'a>(
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            glow::RGBA8 as i32,
+            if float { glow::RGBA16F } else { glow::RGBA8 } as i32,
             w,
             h,
             0,
             glow::RGBA,
-            glow::UNSIGNED_BYTE,
+            if float {
+                glow::HALF_FLOAT
+            } else {
+                glow::UNSIGNED_BYTE
+            },
             glow::PixelUnpackData::Slice(None),
         );
         gl.tex_parameter_i32(
@@ -2337,6 +2376,7 @@ fn ensure_target<'a>(
             tex,
             alloc: (w, h),
             used: (w, h),
+            float,
         });
     }
     slot.as_ref().unwrap()

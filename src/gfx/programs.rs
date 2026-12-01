@@ -193,6 +193,7 @@ impl Renderer {
             .chain(self.over)
             .chain(self.over_matte)
             .chain(self.linear.into_iter().flat_map(|(a, b)| [a, b]))
+            .chain(self.output)
             .collect();
         for k in self.wanted.iter().chain(self.fallback.values()) {
             keep.insert(k.scene);
@@ -269,6 +270,7 @@ impl Renderer {
                     && Some(*k) != self.over
                     && Some(*k) != self.over_matte
                     && !self.linear.is_some_and(|(a, b)| *k == a || *k == b)
+                    && Some(*k) != self.output
                     && !self
                         .fallback
                         .values()
@@ -453,7 +455,7 @@ impl Renderer {
     /// now, not on the first frame the shot appears.
     pub(super) fn warm_up(&mut self, p: &Program) {
         if self.seqs[0].a.is_none() {
-            ensure_target(&self.gl, &mut self.seqs[0].a, 8, 8);
+            ensure_target(&self.gl, &mut self.seqs[0].a, 8, 8, self.hdr);
         }
         let t = self.seqs[0].a.as_ref().unwrap();
         unsafe {

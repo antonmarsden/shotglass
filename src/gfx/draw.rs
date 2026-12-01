@@ -50,7 +50,14 @@ impl Renderer {
         let (w, h) = (w.max(1), h.max(1));
         // `composite_into` skips a program that isn't ready: the output would be the last
         // sample. Both passes compile in `set_movie`, so this only fails with them.
-        let (to_linear, from_linear) = self.linear?;
+        // linear-hdr (#184): samples are linear already (copied in from the float
+        // `final_pic`) and the output transform is the resolve.
+        let (to_linear, from_linear, sample) = if self.hdr {
+            (self.copy?, self.output?, Which::Linear)
+        } else {
+            let (a, b) = self.linear?;
+            (a, b, Which::Out)
+        };
         if self.prog(to_linear).is_none() || self.prog(from_linear).is_none() {
             return None;
         }
@@ -70,7 +77,9 @@ impl Renderer {
             self.subframe = (k as i32, offsets.len() as i32);
             // Samples are drawn upright and the resolve flips once, as a frame would.
             self.flip_output = false;
+            self.skip_output = self.hdr;
             let r = self.render_at_inner(movie, w, h, &sub, movie.at(t), n, blocking);
+            self.skip_output = false;
             self.flip_output = flip;
             self.subframe = (0, 1);
             if r.is_none() {
@@ -106,8 +115,8 @@ impl Renderer {
             }
             self.composite_into(
                 to_linear,
-                Which::Out,
-                Which::Out,
+                sample,
+                sample,
                 0.0,
                 (w, h),
                 Some(Which::Accum),
@@ -169,6 +178,20 @@ impl Renderer {
         blocking: bool,
     ) -> Option<glow::Texture> {
         let copy = self.copy?;
+        // #184: a linear-hdr frame shows only through its output transform.
+        let output = if self.hdr {
+            let o = self.output?;
+            self.prog(o)?;
+            Some(o)
+        } else {
+            if let Some(t) = self.final_pic.take() {
+                unsafe {
+                    self.gl.free_framebuffer(t.fbo);
+                    self.gl.free_texture(t.tex);
+                }
+            }
+            None
+        };
         let (w, h) = (w.max(1), h.max(1));
         let sw = ((w as f32 * info.scale).round() as i32).clamp(1, w);
         let sh = ((h as f32 * info.scale).round() as i32).clamp(1, h);
@@ -247,16 +270,29 @@ impl Renderer {
         if let Some(timer) = &mut self.timer {
             timer.begin(&self.gl);
         }
-        ensure_target(&self.gl, &mut self.out, w, h);
+        ensure_target(&self.gl, &mut self.out, w, h, false);
         if self.inst.len() < insts.len() {
             self.inst.resize_with(insts.len(), || None);
         }
         // Comp instances first (each is complete before anything reads it), then the film.
         for (i, (k, p)) in insts.iter().enumerate() {
-            ensure_target(&self.gl, &mut self.inst[i], k.dest.0, k.dest.1);
+            ensure_target(&self.gl, &mut self.inst[i], k.dest.0, k.dest.1, self.hdr);
             self.draw_seq(movie, p, copy, Some(Which::Inst(i)), k.dest);
         }
-        self.draw_seq(movie, &root, copy, None, (w, h));
+        match output {
+            // #184: the finished picture stays linear in a float target; the output
+            // transform maps it into `out` (motion blur's samples stop before it).
+            Some(o) => {
+                ensure_target(&self.gl, &mut self.final_pic, w, h, true);
+                self.draw_seq(movie, &root, copy, Some(Which::Linear), (w, h));
+                if !self.skip_output {
+                    self.composite_into(o, Which::Linear, Which::Linear, 0.0, (w, h), None, None);
+                }
+            }
+            None => {
+                self.draw_seq(movie, &root, copy, None, (w, h));
+            }
+        }
         self.cur = 0;
         if let Some(timer) = &mut self.timer {
             timer.end(&self.gl);
@@ -303,8 +339,8 @@ impl Renderer {
             scale: sw as f32 / w as f32,
         };
         let s = self.cur;
-        ensure_target(&self.gl, &mut self.seqs[s].a, w, h);
-        ensure_target(&self.gl, &mut self.seqs[s].b, w, h);
+        ensure_target(&self.gl, &mut self.seqs[s].a, w, h, self.hdr);
+        ensure_target(&self.gl, &mut self.seqs[s].b, w, h, self.hdr);
         // With layers, the picture track goes into a working picture first.
         let over = p.over;
         let pic_dest = if over.is_some() {
@@ -315,10 +351,10 @@ impl Renderer {
         let pic_size = if over.is_some() { (w, h) } else { dsize };
         if over.is_some() {
             let t = &mut self.seqs[s];
-            ensure_target(&self.gl, &mut t.picture, w, h);
-            ensure_target(&self.gl, &mut t.work[0], w, h);
-            ensure_target(&self.gl, &mut t.work[1], w, h);
-            ensure_target(&self.gl, &mut t.layer, w, h);
+            ensure_target(&self.gl, &mut t.picture, w, h, self.hdr);
+            ensure_target(&self.gl, &mut t.work[0], w, h, self.hdr);
+            ensure_target(&self.gl, &mut t.work[1], w, h, self.hdr);
+            ensure_target(&self.gl, &mut t.layer, w, h, self.hdr);
             t.held.resize_with(m.layers.len(), || None);
         }
         match p.at {
@@ -358,7 +394,7 @@ impl Renderer {
                             .as_ref()
                             .is_none_or(|f| f.alloc != (w, h))
                     {
-                        ensure_target(&self.gl, &mut self.seqs[s].freeze, w, h);
+                        ensure_target(&self.gl, &mut self.seqs[s].freeze, w, h, self.hdr);
                         let freeze_local = m.shots[to].start - m.shots[from].start;
                         let mut item = Item::shot(&m.shots[from], freeze_local);
                         item.passes = self.inst_passes(&p.chans[0]);
@@ -453,7 +489,7 @@ impl Renderer {
                         passes,
                     };
                     let into = if read.contains(&j) {
-                        ensure_target(&self.gl, &mut self.seqs[s].held[j], lw, lh);
+                        ensure_target(&self.gl, &mut self.seqs[s].held[j], lw, lh, self.hdr);
                         Which::Held(j)
                     } else {
                         Which::Layer
@@ -516,6 +552,7 @@ impl Renderer {
             Which::Ring(q, b, s) => self.folds[q].ring_target(b, s),
             Which::Out => self.out.as_ref().unwrap(),
             Which::Accum => self.accum.as_ref().unwrap(),
+            Which::Linear => self.final_pic.as_ref().unwrap(),
             _ => {
                 let s = &self.seqs[self.cur];
                 match w {
@@ -527,7 +564,11 @@ impl Renderer {
                     Which::Picture => s.picture.as_ref().unwrap(),
                     Which::Held(j) => s.held[j].as_ref().unwrap(),
                     Which::Input => s.input.as_ref().unwrap(),
-                    Which::Inst(_) | Which::Ring(..) | Which::Out | Which::Accum => {
+                    Which::Inst(_)
+                    | Which::Ring(..)
+                    | Which::Out
+                    | Which::Accum
+                    | Which::Linear => {
                         unreachable!()
                     }
                 }
@@ -541,6 +582,7 @@ impl Renderer {
             Which::Ring(q, b, s) => self.folds[q].ring_target_mut(b, s),
             Which::Out => self.out.as_mut().unwrap(),
             Which::Accum => self.accum.as_mut().unwrap(),
+            Which::Linear => self.final_pic.as_mut().unwrap(),
             _ => {
                 let s = &mut self.seqs[self.cur];
                 match w {
@@ -552,7 +594,11 @@ impl Renderer {
                     Which::Picture => s.picture.as_mut().unwrap(),
                     Which::Held(j) => s.held[j].as_mut().unwrap(),
                     Which::Input => s.input.as_mut().unwrap(),
-                    Which::Inst(_) | Which::Ring(..) | Which::Out | Which::Accum => {
+                    Which::Inst(_)
+                    | Which::Ring(..)
+                    | Which::Out
+                    | Which::Accum
+                    | Which::Linear => {
                         unreachable!()
                     }
                 }

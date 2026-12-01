@@ -59,6 +59,10 @@ const CHECKS: &[Check] = &[
         run: motion_blur,
     },
     Check {
+        name: "linear-hdr: a value over 1 survives layer, comp, accumulation and output",
+        run: linear_hdr,
+    },
+    Check {
         name: "sub-frame uniforms: the mean of the sub-frames, neutral without blur",
         run: subframe_uniforms,
     },

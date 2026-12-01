@@ -1378,6 +1378,102 @@ pub(super) fn motion_blur(gl: &Gl, dir: &Path) -> Result<String> {
     Ok(String::new())
 }
 
+/// `working = "linear-hdr"` (#184), against the old (display) path on the same scenes.
+///
+/// 1. A comp's layer writes 8.0 on odd sub-frames and 0 on even ones; the comp is the
+///    film's shot; a film output transform scales by 1/8 and writes the value as is.
+///    The mean 4.0 must reach the output as 0.5 (128): any 8-bit target on the way
+///    clips 8 to 1 (16), and an sRGB decode/encode would move it.
+/// 2. A shot writes 8.0 on one sub-frame of four, default output (clamp + sRGB
+///    encode). linear-hdr: mean 2.0, clamped: white (255). Display: the sample clips to
+///    1 before averaging, a linear mean of 0.25: 137. This is the bright streak tail.
+/// 3. No sub-frames, a shot writes 0.5. linear-hdr: linear 0.5, encoded: 188.
+///    Display: 0.5 is the display value: 128 (the old path, untouched).
+pub(super) fn linear_hdr(gl: &Gl, dir: &Path) -> Result<String> {
+    let centre = |m: &Movie, blur: bool| -> Result<[u8; 4]> {
+        let mut r = renderer(gl, m)?;
+        r.set_readback(true);
+        r.set_motion_blur(blur);
+        r.render(m, W, H, &FrameInfo::frame(m, 3), true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+        let f = r.read_output().ok_or_else(|| anyhow!("no output"))?;
+        Ok(f[(W as usize / 2, H as usize / 2)])
+    };
+    let near = |p: [u8; 4], want: u8| p[..3].iter().all(|&c| c.abs_diff(want) <= 1) && p[3] == 255;
+    let shot = "[[shot]]\nid = \"a\"\nscene = \"s.glsl\"\nduration = 1\n";
+    let film = |sub: &str, scene_body: &str, head: &str| -> Result<Movie> {
+        let d = dir.join(sub);
+        write(&d, &[("s.glsl", &scene(scene_body))])?;
+        movie(&d, &format!("fps = 30\n{head}{shot}"))
+    };
+
+    // 1. layer → comp → accumulation → a film output transform.
+    let d = dir.join("comp");
+    write(
+        &d,
+        &[
+            (
+                "black.glsl",
+                &scene("fragColor = vec4(0.0, 0.0, 0.0, 1.0);"),
+            ),
+            (
+                "hot.glsl",
+                &scene("fragColor = vec4(vec3(8.0 * float(iSubframe % 2)), 1.0);"),
+            ),
+            (
+                "out.glsl",
+                "vec4 transition(vec2 uv) { return vec4(getFromColor(uv).rgb * 0.125, 1.0); }\n",
+            ),
+            (
+                "comps/c.toml",
+                "[[shot]]\nid = \"black\"\nscene = \"black.glsl\"\nduration = 1\n\
+                 [[layer]]\nid = \"hot\"\nscene = \"hot.glsl\"\n",
+            ),
+        ],
+    )?;
+    let m = movie(
+        &d,
+        "fps = 30\nsubframes = 4\nshutter = 0\nworking = \"linear-hdr\"\noutput = \"out.glsl\"\n\
+         [comps]\nc = \"comps/c.toml\"\n\
+         [[shot]]\nid = \"a\"\ncomp = \"c\"\nduration = 1\n",
+    )?;
+    let p = centre(&m, true)?;
+    if !near(p, 128) {
+        bail!("8.0 on half the sub-frames, output × 1/8, came out {p:?}; want about 128");
+    }
+
+    // 2. A highlight on one sub-frame of four, default output, both working spaces.
+    let hot = "fragColor = vec4(vec3(8.0 * float(iSubframe == 0)), 1.0);";
+    let blur = "subframes = 4\nshutter = 0\n";
+    let p = centre(
+        &film(
+            "tail-hdr",
+            hot,
+            &format!("{blur}working = \"linear-hdr\"\n"),
+        )?,
+        true,
+    )?;
+    if !near(p, 255) {
+        bail!("linear-hdr: 8.0 on 1 of 4 sub-frames came out {p:?}; want white (mean 2.0)");
+    }
+    let p = centre(&film("tail-display", hot, blur)?, true)?;
+    if !near(p, 137) {
+        bail!("display: 8.0 on 1 of 4 sub-frames came out {p:?}; want 137 (clipped, then 0.25)");
+    }
+
+    // 3. No sub-frames: the default output encodes linear; display writes as is.
+    let half = "fragColor = vec4(vec3(0.5), 1.0);";
+    let p = centre(&film("mid-hdr", half, "working = \"linear-hdr\"\n")?, false)?;
+    if !near(p, 188) {
+        bail!("linear-hdr: 0.5 without blur came out {p:?}; want 188 (sRGB-encoded)");
+    }
+    let p = centre(&film("mid-display", half, "")?, false)?;
+    if !near(p, 128) {
+        bail!("display: 0.5 without blur came out {p:?}; want 128 (as written)");
+    }
+    Ok(String::new())
+}
+
 /// sRGB-encoded 8-bit value → linear light (IEC 61966-2-1), as the accumulate pass.
 fn srgb_to_linear(v: u8) -> f64 {
     let c = v as f64 / 255.0;

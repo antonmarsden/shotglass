@@ -111,6 +111,14 @@ struct MovieFile {
     /// Shutter angle in degrees (0..=360, default 0): how far back in time the sub-frames
     /// spread. 0 = all at the frame's time (no motion blur).
     shutter: Option<f32>,
+    /// Working space (#184): "display" (the default: 8-bit, display-referred) or
+    /// "linear-hdr" (float targets, linear light, unclamped until the output transform).
+    working: Option<String>,
+    /// The output transform (#184, `working = "linear-hdr"` only): a pass with the
+    /// transition interface that maps the linear picture (`getFromColor`) to display
+    /// sRGB: `"<library>/<name>"` or a film file (`"fx/out.glsl"`). Default: clamp +
+    /// sRGB encode.
+    output: Option<String>,
     sound: Option<SoundFile>,
     #[serde(rename = "shot", default)]
     shots: Vec<ShotFile>,
@@ -1388,6 +1396,13 @@ pub struct Movie {
     /// `subframes`/`shutter` (#170, #174); None = one sub-frame everywhere (the old
     /// path). Always None in a comp's own movie: comps are sampled with the film.
     pub subframes: Option<Subframes>,
+    /// `working = "linear-hdr"` (#184): float working targets in linear light and one
+    /// output transform at the end. False = the old path. Always false in a comp's own
+    /// movie: comps are drawn in the film's working space.
+    pub linear_hdr: bool,
+    /// `output` (#184): the output transform pass (a transition kind); None = the
+    /// engine's clamp + sRGB encode. Only with `linear_hdr`.
+    pub output: Option<String>,
     /// Movie-level music/ambience (`mainSound`, movie time).
     pub music: Option<PathBuf>,
     /// Final mix pass (`mainMix`).
@@ -1604,6 +1619,10 @@ impl Movie {
         }
         if self.subframes.is_some() {
             features.push("subframes (motion blur), which need shotglass 0.1.13");
+            need = semver::Version::new(0, 1, 13);
+        }
+        if self.linear_hdr {
+            features.push("working = \"linear-hdr\", which needs shotglass 0.1.13");
             need = semver::Version::new(0, 1, 13);
         }
         if features.is_empty() {
@@ -1935,6 +1954,11 @@ impl Movie {
     /// the film folder).
     pub fn referenced_files(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = self.music.iter().chain(self.mix.iter()).cloned().collect();
+        if let Some(o) = &self.output
+            && let TransitionKind::File(p) = transition_kind(o)
+        {
+            v.push(self.root.join(p));
+        }
         for s in &self.shots {
             v.push(s.scene.clone());
             v.extend(s.sound.as_ref().map(|x| x.path.clone()));
@@ -2136,6 +2160,19 @@ impl Movie {
             .map(|s| check_shutter("", s))
             .transpose()?
             .unwrap_or(0.0);
+        let linear_hdr = match f.working.as_deref() {
+            None | Some("display") => false,
+            Some("linear-hdr") => true,
+            Some(w) => bail!("working = \"{w}\": use \"display\" (the default) or \"linear-hdr\""),
+        };
+        if let Some(o) = &f.output {
+            if !linear_hdr {
+                bail!(
+                    "output = \"{o}\" maps linear HDR to the display: it needs                      working = \"linear-hdr\""
+                );
+            }
+            check_pass_kind("output", o, &library_specs)?;
+        }
         let decls = comp_decls(&f.comps)?;
         let comp_names: Vec<String> = decls.iter().map(|d| d.name.clone()).collect();
         let comp_rels: Vec<String> = decls.iter().map(|d| d.rel.clone()).collect();
@@ -2245,6 +2282,8 @@ impl Movie {
                     loop_frames,
                     warm: d.warm,
                     subframes: None,
+                    linear_hdr: false,
+                    output: None,
                     music: None,
                     mix: None,
                     mix_lookback: 1.0,
@@ -2279,6 +2318,8 @@ impl Movie {
             loop_frames,
             warm: film_loop.1,
             subframes,
+            linear_hdr,
+            output: f.output,
             volume: f.sound.as_ref().and_then(|s| s.volume).unwrap_or(1.0),
             music: f
                 .sound
@@ -2742,6 +2783,25 @@ pub fn transition_kind(kind: &str) -> TransitionKind<'_> {
         TransitionKind::Library(lib, format!("{rest}.glsl"))
     } else {
         TransitionKind::Name(kind)
+    }
+}
+
+/// A film-level pass named like a transition (#184: `output`): a film file or a
+/// library's, never a bare name.
+fn check_pass_kind(what: &str, kind: &str, specs: &[LibrarySpec]) -> Result<()> {
+    match transition_kind(kind) {
+        TransitionKind::File(p) => library::check_rel_path(p).map_err(|e| anyhow!("{what}: {e}")),
+        TransitionKind::Library(lib, file) => {
+            if !specs.iter().any(|l| l.name == lib) {
+                bail!(
+                    "{what} = \"{kind}\" names library \"{lib}\", which [libraries] doesn't have"
+                );
+            }
+            library::check_rel_path(&file).map_err(|e| anyhow!("{what}: {e}"))
+        }
+        TransitionKind::Name(n) => bail!(
+            "{what} = \"{n}\" needs a library (\"kit/tonemap/agx\") or a .glsl file in the film"
+        ),
     }
 }
 

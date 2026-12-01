@@ -3155,6 +3155,35 @@ fn subframes_and_shutter_are_parsed_and_validated() {
 }
 
 #[test]
+fn working_space_and_output_are_parsed_and_validated() {
+    let film = |b: &str| fixture(&format!("{b}\n{M}"), Path::new("."));
+    let hdr = |o: &str| film(&format!("working = \"linear-hdr\"\noutput = \"{o}\""));
+    let m = fixture(M, Path::new(".")).unwrap();
+    assert!(!m.linear_hdr);
+    assert_eq!(m.output, None);
+    assert!(!film("working = \"display\"").unwrap().linear_hdr);
+    let m = film("working = \"linear-hdr\"").unwrap();
+    assert!(m.linear_hdr);
+    assert_eq!(m.output, None);
+    let m = hdr("fx/out.glsl").unwrap();
+    assert_eq!(m.output.as_deref(), Some("fx/out.glsl"));
+    // Live reload watches a film-file output transform.
+    assert!(
+        m.referenced_files()
+            .contains(&Path::new("./fx/out.glsl").to_path_buf())
+    );
+    for (e, says) in [
+        (err(film("working = \"hdr\"")), "linear-hdr"),
+        (err(film("output = \"fx/out.glsl\"")), "linear-hdr"),
+        (err(hdr("agx")), "library"),
+        (err(hdr("kit/tonemap/agx")), "[libraries]"),
+        (err(hdr("../out.glsl")), "output"),
+    ] {
+        assert!(e.contains(says), "{e}");
+    }
+}
+
+#[test]
 fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
     let m = fixture(
         &format!("fps = 10\nsubframes = 4\nshutter = 180\n{M}"),
