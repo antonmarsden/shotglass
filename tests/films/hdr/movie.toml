@@ -1,6 +1,6 @@
 # Golden-image film for the linear-HDR working space (tests/golden.rs, #184): two
 # discs race across a dim sky at the same speed under a 360° shutter. The top one is
-# 8× over white, the bottom one 0.8: in float working targets the bright disc's
+# 4× over white, the bottom one 0.8: in float working targets the bright disc's
 # streak stays white along its whole length while the dim one fades into a grey
 # smear. (In 8-bit targets both would clip to the same faint streak.) The default
 # output transform (clamp + sRGB encode); the scene is film-local and trig-free, so
