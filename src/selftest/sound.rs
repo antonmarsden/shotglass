@@ -661,38 +661,42 @@ duration = 0.75
         for chunk in [crate::gfx::AUDIO_BLOCK, 7919, 16384] {
             compare(&render_sound(gl, &m, chunk)?, &bus)?;
         }
-        let mut r = Renderer::new(gl.clone())?;
-        r.set_persistent_buffers(false);
-        let mut st = Soundtrack::with_chunk(7919);
-        st.set_movie(&mut r, &m, sr).map_err(|e| anyhow!("{e:?}"))?;
-        let mut chunks = vec![None; st.total_chunks()];
-        let start = Instant::now();
-        while chunks.iter().any(Option::is_none) {
-            if start.elapsed().as_secs() > 15 {
-                bail!("placed audio streaming timed out");
+        for persistent in [false, true] {
+            let mut r = Renderer::new(gl.clone())?;
+            if r.set_persistent_buffers(persistent) != persistent {
+                continue;
             }
-            let wanted: Vec<_> = (0..chunks.len()).filter(|&c| chunks[c].is_none()).collect();
-            for (c, d) in st
-                .stream(
-                    &mut r,
-                    &wanted,
-                    // A CPU-only soundtrack should advance without GPU slots.
-                    if mix { 2 } else { 0 },
-                    Instant::now() + std::time::Duration::from_millis(4),
-                )
-                .map_err(|e| anyhow!(e))?
-            {
-                chunks[c] = Some(d);
+            let mut st = Soundtrack::with_chunk(7919);
+            st.set_movie(&mut r, &m, sr).map_err(|e| anyhow!("{e:?}"))?;
+            let mut chunks = vec![None; st.total_chunks()];
+            let start = Instant::now();
+            while chunks.iter().any(Option::is_none) {
+                if start.elapsed().as_secs() > 15 {
+                    bail!("placed audio streaming timed out");
+                }
+                let wanted: Vec<_> = (0..chunks.len()).filter(|&c| chunks[c].is_none()).collect();
+                for (c, d) in st
+                    .stream(
+                        &mut r,
+                        &wanted,
+                        // A CPU-only soundtrack should advance without GPU slots.
+                        if mix { 2 } else { 0 },
+                        Instant::now() + std::time::Duration::from_millis(4),
+                    )
+                    .map_err(|e| anyhow!(e))?
+                {
+                    chunks[c] = Some(d);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let got: Vec<_> = chunks
-            .iter()
-            .flat_map(|c| c.as_ref().unwrap().iter().copied())
-            .collect();
-        compare(&got, &bus)?;
-        if r.blocking_audio_reads != 0 {
-            bail!("placed audio streaming waited for the GPU");
+            let got: Vec<_> = chunks
+                .iter()
+                .flat_map(|c| c.as_ref().unwrap().iter().copied())
+                .collect();
+            compare(&got, &bus)?;
+            if r.blocking_audio_reads != 0 {
+                bail!("placed audio streaming waited for the GPU");
+            }
         }
     }
     Ok("CPU sum, GLSL bus and loop seam agree bit for bit with whole-file PCM".into())

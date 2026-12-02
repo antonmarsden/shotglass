@@ -372,6 +372,13 @@ impl LiveReload {
 struct MovieLoader {
     result: Option<Receiver<anyhow::Result<Movie>>>,
     superseded: bool,
+    /// Keep weak-cached audio snapshots alive until the replacement load finishes.
+    retained: Option<Movie>,
+}
+
+enum LoadOutcome {
+    Retry,
+    Ready(Box<anyhow::Result<Movie>>),
 }
 
 impl MovieLoader {
@@ -389,7 +396,7 @@ impl MovieLoader {
         self.result.is_some()
     }
 
-    fn poll(&mut self) -> Option<(anyhow::Result<Movie>, bool)> {
+    fn poll(&mut self) -> Option<LoadOutcome> {
         let result = match self.result.as_ref()?.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return None,
@@ -398,7 +405,14 @@ impl MovieLoader {
             }
         };
         self.result = None;
-        Some((result, std::mem::take(&mut self.superseded)))
+        if std::mem::take(&mut self.superseded) {
+            if let Ok(movie) = result {
+                self.retained = Some(movie);
+            }
+            return Some(LoadOutcome::Retry);
+        }
+        self.retained = None;
+        Some(LoadOutcome::Ready(Box::new(result)))
     }
 }
 
@@ -2501,12 +2515,10 @@ impl eframe::App for Player {
             self.reload_at = None;
             self.reload(&ctx);
         }
-        if let Some((loaded, superseded)) = self.loader.poll() {
-            if superseded {
-                self.reload(&ctx);
-            } else {
-                self.apply_reload(loaded);
-            }
+        match self.loader.poll() {
+            Some(LoadOutcome::Retry) => self.reload(&ctx),
+            Some(LoadOutcome::Ready(loaded)) => self.apply_reload(*loaded),
+            None => {}
         }
         self.run_control(&ctx);
         self.handle_keys(&ctx);
@@ -3110,12 +3122,56 @@ fn movie_loader_coalesces_edits_without_waiting_for_decode() {
         .unwrap()
         .send(Err(anyhow::anyhow!("superseded")))
         .unwrap();
-    assert!(loader.poll().unwrap().1);
+    assert!(matches!(loader.poll(), Some(LoadOutcome::Retry)));
     assert!(!loader.pending());
 
     loader.request(|tx| tx.send(Err(anyhow::anyhow!("latest"))).unwrap());
-    let (result, superseded) = loader.poll().unwrap();
-    assert!(!superseded);
+    let Some(LoadOutcome::Ready(result)) = loader.poll() else {
+        panic!("expected the latest result");
+    };
     assert_eq!(result.unwrap_err().to_string(), "latest");
     assert!(!loader.pending());
+}
+
+#[cfg(test)]
+#[test]
+fn movie_loader_reuses_placed_snapshots_across_superseded_loads() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    std::fs::write(
+        path.join("clip.wav"),
+        crate::audiofile::wav_bytes(8000, 1, &[0.25; 8]),
+    )?;
+    std::fs::write(path.join("scene.glsl"), "")?;
+    std::fs::write(
+        path.join("movie.toml"),
+        r#"[audio]
+clip = { file = "clip.wav", at = 0 }
+[[shot]]
+id = "a"
+scene = "scene.glsl"
+duration = 1
+"#,
+    )?;
+    let identity = |m: &Movie| m.audio[0].stream.as_ref().unwrap().identity();
+    let movie = Movie::load(path)?;
+    let original = identity(&movie);
+    let mut loader = MovieLoader::default();
+    loader.request(|tx| tx.send(Ok(movie)).unwrap());
+    for _ in 0..2 {
+        loader.request(|_| panic!("a replacement load started early"));
+        assert!(matches!(loader.poll(), Some(LoadOutcome::Retry)));
+        assert_eq!(identity(loader.retained.as_ref().unwrap()), original);
+        loader.request(|tx| {
+            let replacement = Movie::load(path).unwrap();
+            assert_eq!(identity(&replacement), original);
+            tx.send(Ok(replacement)).unwrap();
+        });
+    }
+    let Some(LoadOutcome::Ready(result)) = loader.poll() else {
+        panic!("expected the replacement movie");
+    };
+    assert_eq!(identity(&(*result)?), original);
+    assert!(loader.retained.is_none());
+    Ok(())
 }
