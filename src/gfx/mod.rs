@@ -68,6 +68,28 @@ const VELOCITY_TEX: u64 = COMP_TEX - 301;
 const COMP_DEPTH_TEX: u64 = COMP_TEX - 100;
 const COMP_VELOCITY_TEX: u64 = COMP_TEX - 200;
 
+/// The pass key of `@<comp>` (`aux` None) or `@<comp>.depth`/`.velocity` on channel n.
+fn comp_key(aux: Option<crate::movie::AuxKind>, n: usize) -> u64 {
+    let base = match aux {
+        None => COMP_TEX,
+        Some(crate::movie::AuxKind::Depth) => COMP_DEPTH_TEX,
+        Some(crate::movie::AuxKind::Velocity) => COMP_VELOCITY_TEX,
+    };
+    base - n as u64
+}
+
+/// Which output a comp pass key reads (`comp_key`'s inverse); None: the picture.
+fn comp_key_aux(k: u64) -> Option<crate::movie::AuxKind> {
+    let within = |base: u64| k <= base && k > base - N_CHANNELS as u64;
+    if within(COMP_DEPTH_TEX) {
+        Some(crate::movie::AuxKind::Depth)
+    } else if within(COMP_VELOCITY_TEX) {
+        Some(crate::movie::AuxKind::Velocity)
+    } else {
+        None
+    }
+}
+
 /// A pass key rather than a texture in the store?
 fn is_pass_key(k: u64) -> bool {
     k > LAYER_TEX - 65536
@@ -436,6 +458,26 @@ fn ensure_aux(
     true
 }
 
+impl Target {
+    /// The used part as a fraction of the allocation, for sampling a target drawn
+    /// smaller than it is (`uv * used_scale()`).
+    fn used_scale(&self) -> (f32, f32) {
+        (
+            self.used.0 as f32 / self.alloc.0 as f32,
+            self.used.1 as f32 / self.alloc.1 as f32,
+        )
+    }
+
+    /// The largest coordinate inside the used part (half a texel in), so sampling
+    /// never reads past it.
+    fn used_max(&self) -> (f32, f32) {
+        (
+            (self.used.0 as f32 - 0.5) / self.alloc.0 as f32,
+            (self.used.1 as f32 - 0.5) / self.alloc.1 as f32,
+        )
+    }
+}
+
 /// A program's compile state. Programs compile lazily, nearest the playhead first.
 enum State {
     Idle,
@@ -452,6 +494,8 @@ struct Pending {
 
 struct Entry {
     src: Assembled,
+    /// A scene that writes depth and velocity (#177: assembled with `SCENE_FOOTER_AUX`).
+    writes_aux: bool,
     what: String,
     state: State,
     last_used: u64,
@@ -1325,15 +1369,7 @@ impl Renderer {
                 crate::movie::Source::Input => Some(INPUT_TEX),
                 crate::movie::Source::Picture => Some(PICTURE_TEX),
                 crate::movie::Source::Layer { index, .. } => Some(LAYER_TEX - *index as u64),
-                crate::movie::Source::Comp { aux: None, .. } => Some(COMP_TEX - n as u64),
-                crate::movie::Source::Comp {
-                    aux: Some(crate::movie::AuxKind::Depth),
-                    ..
-                } => Some(COMP_DEPTH_TEX - n as u64),
-                crate::movie::Source::Comp {
-                    aux: Some(crate::movie::AuxKind::Velocity),
-                    ..
-                } => Some(COMP_VELOCITY_TEX - n as u64),
+                crate::movie::Source::Comp { aux, .. } => Some(comp_key(*aux, n)),
                 crate::movie::Source::Aux(crate::movie::AuxKind::Depth) => Some(DEPTH_TEX),
                 crate::movie::Source::Aux(crate::movie::AuxKind::Velocity) => Some(VELOCITY_TEX),
                 crate::movie::Source::Buffer { index, back, .. } => {
@@ -1343,10 +1379,7 @@ impl Renderer {
             };
             if let Some(tex) = pass {
                 // Outputs (#177) are read with nearest texels, clamped, whatever the entry says.
-                let aux = matches!(
-                    c.source,
-                    crate::movie::Source::Aux(_) | crate::movie::Source::Comp { aux: Some(_), .. }
-                );
+                let aux = c.source.is_aux();
                 keys[n] = Some(ChanKey {
                     tex,
                     filter: if aux { Filter::Nearest } else { c.filter },
@@ -1476,6 +1509,7 @@ impl Renderer {
                     warnings.extend(src.warnings.iter().map(|w| format!("{what}: {w}")));
                     let k = hash(&src.text);
                     r.programs.entry(k).or_insert(Entry {
+                        writes_aux: src.text.contains(SCENE_FOOTER_AUX),
                         src,
                         what,
                         state: State::Idle,
@@ -2921,6 +2955,24 @@ impl GpuTimer {
 #[cfg(test)]
 mod header_tests {
     use super::*;
+
+    /// Comp pass keys (#177): every (output, channel) round-trips, none collides with
+    /// another or with the picture-track keys, and all are pass keys.
+    #[test]
+    fn comp_keys_round_trip() {
+        use crate::movie::AuxKind::{Depth, Velocity};
+        let mut seen = std::collections::HashSet::new();
+        for aux in [None, Some(Depth), Some(Velocity)] {
+            for n in 0..N_CHANNELS {
+                let k = comp_key(aux, n);
+                assert_eq!(comp_key_aux(k), aux, "channel {n}");
+                assert!(is_pass_key(k) && seen.insert(k));
+            }
+        }
+        for k in [DEPTH_TEX, VELOCITY_TEX] {
+            assert!(is_pass_key(k) && !seen.contains(&k) && comp_key_aux(k).is_none());
+        }
+    }
 
     /// `movie::HEADER_UNIFORMS` (films can't reuse them) names exactly the scene
     /// header's uniforms.

@@ -310,13 +310,7 @@ pub(super) fn resolve_aux(film: &mut Movie) {
             } else {
                 &film.comps[q - 1].movie
             };
-            let chans = m
-                .shots
-                .iter()
-                .flat_map(|s| s.channels.iter())
-                .chain(m.layers.iter().flat_map(|l| l.channels.iter()))
-                .chain(m.buffers.iter().flat_map(|b| b.channels.iter()));
-            for c in chans.flatten() {
+            for c in m.all_channels() {
                 if let Source::Comp {
                     index,
                     aux: Some(k),
@@ -345,15 +339,8 @@ pub(super) fn resolve_aux(film: &mut Movie) {
     // across a silhouette invents depths that aren't there).
     let mut warn = vec![];
     for m in std::iter::once(&*film).chain(film.comps.iter().map(|c| &*c.movie)) {
-        let chans = m
-            .shots
-            .iter()
-            .flat_map(|s| s.channels.iter())
-            .chain(m.layers.iter().flat_map(|l| l.channels.iter()))
-            .chain(m.buffers.iter().flat_map(|b| b.channels.iter()));
-        for c in chans.flatten() {
-            let aux = matches!(c.source, Source::Aux(_) | Source::Comp { aux: Some(_), .. });
-            if aux && c.filter != Filter::Nearest {
+        for c in m.all_channels() {
+            if c.source.is_aux() && c.filter != Filter::Nearest {
                 warn.push(format!(
                     "{}: filter is ignored; depth and velocity are always read with nearest \
                      texels (#177)",

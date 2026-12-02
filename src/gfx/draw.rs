@@ -861,27 +861,11 @@ impl Renderer {
         (w, h): (i32, i32),
     ) {
         let gl = self.gl.clone();
+        // The outputs share their colour target's size, so its used part is theirs
+        // (a scene drawn at render scale fills only a corner).
         let from = self.aux_of(src).map(|a| {
-            // Scale by the colour target's used part (a scene drawn at render scale).
-            let used = match src {
-                Which::Picture | Which::Inst(_) | Which::A | Which::B | Which::Freeze => {
-                    self.target(src).used
-                }
-                _ => a.depth.alloc,
-            };
-            let alloc = a.depth.alloc;
-            (
-                a.depth.tex,
-                a.velocity.tex,
-                (
-                    used.0 as f32 / alloc.0 as f32,
-                    used.1 as f32 / alloc.1 as f32,
-                ),
-                (
-                    (used.0 as f32 - 0.5) / alloc.0 as f32,
-                    (used.1 as f32 - 0.5) / alloc.1 as f32,
-                ),
-            )
+            let t = self.target(src);
+            (a.depth.tex, a.velocity.tex, t.used_scale(), t.used_max())
         });
         self.composite_passes += 1;
         let p = self.aux_copy.and_then(|k| self.prog(k));
@@ -1010,10 +994,7 @@ impl Renderer {
         // A program without them (a previous version still standing in while the new
         // one compiles) draws colour only, and its outputs are cleared to the defaults:
         // unwritten attachments would be undefined.
-        let writes = self
-            .programs
-            .get(&keys.scene)
-            .is_some_and(|e| e.src.text.contains("sg_depth_out"));
+        let writes = self.programs.get(&keys.scene).is_some_and(|e| e.writes_aux);
         let aux = self.scene_aux(into).map(|a| (a.depth.fbo, a.velocity.fbo));
         if let (Some((_, only)), false) = (aux, writes) {
             unsafe {
@@ -1220,20 +1201,8 @@ impl Renderer {
     ) {
         let gl = self.gl.clone();
         let (ft, tt) = (self.target(from), self.target(to));
-        let scale = |t: &Target| {
-            (
-                t.used.0 as f32 / t.alloc.0 as f32,
-                t.used.1 as f32 / t.alloc.1 as f32,
-            )
-        };
-        let maxv = |t: &Target| {
-            (
-                (t.used.0 as f32 - 0.5) / t.alloc.0 as f32,
-                (t.used.1 as f32 - 0.5) / t.alloc.1 as f32,
-            )
-        };
-        let (fs, fm, ftex) = (scale(ft), maxv(ft), ft.tex);
-        let (ts, tm, ttex) = (scale(tt), maxv(tt), tt.tex);
+        let (fs, fm, ftex) = (ft.used_scale(), ft.used_max(), ft.tex);
+        let (ts, tm, ttex) = (tt.used_scale(), tt.used_max(), tt.tex);
         let flip = dest.is_none() && self.flip_output;
         let out = match dest {
             None => {

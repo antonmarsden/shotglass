@@ -1049,6 +1049,11 @@ pub enum Source {
 }
 
 impl Source {
+    /// A scene output (#177): `@depth`/`@velocity` or `@<comp>.depth`/`.velocity`.
+    pub fn is_aux(&self) -> bool {
+        matches!(self, Source::Aux(_) | Source::Comp { aux: Some(_), .. })
+    }
+
     /// Another pass's picture (`@…`), not a texture.
     pub fn is_pass(&self) -> bool {
         matches!(
@@ -1663,6 +1668,16 @@ pub enum At {
 }
 
 impl Movie {
+    /// Every channel of this sequence's shots, layers and buffers, in that order.
+    pub fn all_channels(&self) -> impl Iterator<Item = &Channel> {
+        self.shots
+            .iter()
+            .flat_map(|s| s.channels.iter())
+            .chain(self.layers.iter().flat_map(|l| l.channels.iter()))
+            .chain(self.buffers.iter().flat_map(|b| b.channels.iter()))
+            .flatten()
+    }
+
     /// Load `movie.toml` from a movie folder (or the path of the toml itself).
     pub fn load(path: &Path) -> Result<Movie> {
         let mut m = Movie::read(path)?;
