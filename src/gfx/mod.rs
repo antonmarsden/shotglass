@@ -16,6 +16,7 @@ use std::sync::Arc;
 use toodee::{TooDeeOps, TooDeeOpsMut, TranslateOps};
 
 mod audio;
+pub use audio::MixInputs;
 mod draw;
 mod fold;
 mod footage;
@@ -756,7 +757,7 @@ pub struct Renderer {
     audio_pbos: Vec<GpuBuf>,
     audio_staging: Vec<GpuBuf>,
     /// Reused mix input textures (texture, rows), persistent path only.
-    audio_inputs: [Option<(glow::Texture, usize)>; 2],
+    audio_inputs: [Option<(glow::Texture, usize)>; 3],
     /// Audio files (#32) for sound shaders: (offset uniform, length uniform, first
     /// sample, frames) in `audio_pack`, one texture (with the key of its contents) bound
     /// on `AUDIO_FILE_UNIT` as `sg_audio`. The names are formatted once (#215).
@@ -1177,7 +1178,7 @@ impl Renderer {
                 audio_ticket: 0,
                 audio_pbos: vec![],
                 audio_staging: vec![],
-                audio_inputs: [None, None],
+                audio_inputs: [None; 3],
                 audio_files: vec![],
                 audio_pack: None,
                 can_persist,

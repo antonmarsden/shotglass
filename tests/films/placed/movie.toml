@@ -1,0 +1,16 @@
+title = "placed"
+fps = 24
+loop = true
+
+[audio]
+early = { file = "pluck.flac", at = 0.125, gain = 0.25 }
+late = { file = "pluck.flac", at = 0.625, gain = 0.5 }
+
+[sound]
+mix = "mix.glsl"
+mix_lookback = 0.05
+
+[[shot]]
+id = "black"
+scene = "scene.glsl"
+duration = 0.75

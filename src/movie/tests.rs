@@ -3826,3 +3826,27 @@ fn depth_velocity_reads() {
     let e = format!("{:#}", m.unwrap_err());
     assert!(e.contains("\"nope\" isn't a comp"), "{e}");
 }
+
+#[test]
+fn placed_audio_parses_and_enables_sound() {
+    let parse = |entry| fixture(&format!("{M}\n[audio]\nscore = {entry}\n"), Path::new("/f"));
+    let m = parse(r#"{ file = "score.flac", at = 12, gain = 0.8 }"#).unwrap();
+    assert_eq!(m.audio[0].at, Some(12.0));
+    assert_eq!(m.audio[0].gain, 0.8);
+    assert!(m.has_sound());
+    assert!(crate::sound::audio_header(&m).is_empty());
+    assert!(crate::sound::unused_audio(&m).unwrap().is_empty());
+    assert_eq!(
+        parse(r#"{ file = "a.wav", at = 0.0 }"#).unwrap().audio[0].gain,
+        1.0
+    );
+    for entry in [
+        r#"{ file = "a.wav", at = -1 }"#,
+        r#"{ file = "a.wav", at = inf }"#,
+        r#"{ file = "a.wav", at = "0" }"#,
+        r#"{ file = "a.wav", at = 0, gain = 1e100 }"#,
+        r#"{ file = "a.wav", gain = 1 }"#,
+    ] {
+        assert!(parse(entry).is_err(), "{entry}");
+    }
+}

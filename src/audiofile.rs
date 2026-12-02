@@ -7,9 +7,13 @@
 //! (`resample`, a windowed sinc in f64: deterministic) and uploads it once.
 
 use anyhow::{Context, Result, anyhow, bail};
+use std::io::{Read, Seek};
 use std::ops::Range;
+
+mod streamed;
 use std::path::Path;
 use std::sync::Arc;
+pub use streamed::Streamed;
 
 /// The most decoded sample frames all of a film's audio files may hold together
 /// (about 11.6 minutes at 48 kHz, 256 MB of stereo f32), checked at load.
@@ -262,28 +266,56 @@ fn ogg(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
 }
 
 fn vorbis(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    let mut data = vec![];
+    let (rate, channels, end) = read_vorbis(std::io::Cursor::new(bytes), |p, c| {
+        check_length(((data.len() + p.len()) / c) as u64)?;
+        data.extend_from_slice(p);
+        Ok(())
+    })?;
+    data.truncate(end as usize * channels as usize);
+    Ok((rate, channels, data))
+}
+
+fn read_vorbis(
+    input: impl Read + Seek,
+    mut emit: impl FnMut(&[f32], usize) -> Result<()>,
+) -> Result<(u32, u16, u64)> {
     use lewton::inside_ogg::OggStreamReader;
     use lewton::samples::InterleavedSamples;
-    let mut r = OggStreamReader::new(std::io::Cursor::new(bytes))?;
+    let mut r = OggStreamReader::new(input)?;
     let rate = r.ident_hdr.audio_sample_rate;
     let channels = r.ident_hdr.audio_channels as u16;
-    let mut data = vec![];
     let c = channels.max(1) as usize;
+    let mut frames = 0;
     while let Some(p) = r.read_dec_packet_generic::<InterleavedSamples<f32>>()? {
-        data.extend_from_slice(&p.samples);
-        check_length((data.len() / c) as u64)?;
+        emit(&p.samples, c)?;
+        frames += (p.samples.len() / c) as u64;
     }
-    // The last page's granule position is the stream's length: the final packet is
-    // padded past it (lewton doesn't trim that).
-    if let Some(end) = r.get_last_absgp() {
-        data.truncate((end as usize).min(data.len() / c) * c);
-    }
-    Ok((rate, channels, data))
+    Ok((
+        rate,
+        channels,
+        r.get_last_absgp().unwrap_or(frames).min(frames),
+    ))
 }
 
 #[cfg(feature = "webm")]
 fn opus(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
-    let mut pr = ogg::PacketReader::new(std::io::Cursor::new(bytes));
+    let mut data = vec![];
+    let (channels, end) = read_opus(std::io::Cursor::new(bytes), true, |p, _| {
+        data.extend_from_slice(p);
+        Ok(())
+    })?;
+    data.truncate(end as usize * channels as usize);
+    Ok((48000, channels, data))
+}
+
+#[cfg(feature = "webm")]
+fn read_opus(
+    input: impl Read + Seek,
+    packed: bool,
+    mut emit: impl FnMut(&[f32], usize) -> Result<()>,
+) -> Result<(u16, u64)> {
+    let mut pr = ogg::PacketReader::new(input);
     let head = pr
         .read_packet()?
         .ok_or_else(|| anyhow!("no OpusHead"))?
@@ -312,28 +344,31 @@ fn opus(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
     };
     let mut dec = opus::Decoder::new(48000, ch)?;
     let mut buf = vec![0f32; 5760 * channels as usize];
-    let mut data = vec![];
+    let mut frames = 0u64;
+    let g = 10f64.powf(gain_db / 20.0);
+    let c = channels as usize;
     let mut last_granule = 0u64;
     while let Some(p) = pr.read_packet()? {
         let n = dec.decode_float(&p.data, &mut buf, false)?;
-        data.extend_from_slice(&buf[..n * channels as usize]);
-        check_length((data.len() / channels as usize) as u64)?;
+        let skip = (pre_skip as u64).saturating_sub(frames).min(n as u64) as usize;
+        let samples = &mut buf[skip * c..n * c];
+        for x in samples.iter_mut() {
+            *x = (*x as f64 * g) as f32;
+        }
+        emit(samples, c)?;
+        frames += n as u64;
+        if packed {
+            check_length(frames)?;
+        }
         if p.last_in_page() {
             last_granule = p.absgp_page();
         }
     }
-    // The end is trimmed to the last granule position; the start by pre-skip.
-    let c = channels as usize;
-    let end = (last_granule as usize).min(data.len() / c);
-    if end < pre_skip {
+    let end = last_granule.min(frames);
+    if end < pre_skip as u64 {
         bail!("an Opus stream shorter than its pre-skip");
     }
-    let g = 10f64.powf(gain_db / 20.0);
-    let data = data[pre_skip * c..end * c]
-        .iter()
-        .map(|&x| (x as f64 * g) as f32)
-        .collect();
-    Ok((48000, channels, data))
+    Ok((channels, end - pre_skip as u64))
 }
 
 #[cfg(not(feature = "webm"))]

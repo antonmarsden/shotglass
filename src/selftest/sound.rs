@@ -593,3 +593,106 @@ sound = "hit.glsl"
     );
     Ok(notes.join("; "))
 }
+
+pub(super) fn sound_placed_files(gl: &Gl, dir: &Path) -> Result<String> {
+    use crate::audiofile;
+    let sr = 48000;
+    let wav = audiofile::wav_bytes(22050, 1, &audio_signal(3));
+    std::fs::write(dir.join("hit.wav"), &wav)?;
+    write(
+        dir,
+        &[
+            ("s.glsl", &scene("fragColor = vec4(0.0, 0.0, 0.0, 1.0);")),
+            (
+                "mix.glsl",
+                "vec2 mainMix(int samp, float time) { return files(samp - 1200); }",
+            ),
+        ],
+    )?;
+    let toml = r#"
+fps = 24
+loop = true
+
+[audio]
+hit = { file = "hit.wav", at = 0.625, gain = 0.5 }
+next = { file = "hit.wav", at = 0.125, gain = 0.25 }
+
+[[shot]]
+id = "a"
+scene = "s.glsl"
+duration = 0.75
+"#;
+    let decoded = audiofile::decode(&wav)?;
+    let samples = audiofile::resample(&decoded.data, decoded.rate, sr);
+    let compare = |got: &[f32], want: &[f32]| -> Result<()> {
+        if got.len() != want.len() {
+            bail!("placed audio length: {} vs {}", got.len(), want.len());
+        }
+        if let Some(i) = got
+            .iter()
+            .zip(want)
+            .position(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            bail!(
+                "placed audio differs at sample {i}: {} vs {}",
+                got[i],
+                want[i]
+            );
+        }
+        Ok(())
+    };
+    for mix in [false, true] {
+        let spec = if mix {
+            format!("{toml}\n[sound]\nmix = \"mix.glsl\"\nmix_lookback = 0.05\n")
+        } else {
+            toml.to_owned()
+        };
+        let m = movie(dir, &spec)?;
+        let n = m.sound_samples(sr);
+        let mut bus = vec![0.0f32; n * 2];
+        for (at, gain) in [(30000, 0.5), (6000, 0.25)] {
+            for (i, sample) in samples.iter().enumerate() {
+                bus[(at * 2 + i) % (n * 2)] += sample * gain;
+            }
+        }
+        if mix {
+            bus.rotate_right(2400);
+        }
+        for chunk in [crate::gfx::AUDIO_BLOCK, 7919, 16384] {
+            compare(&render_sound(gl, &m, chunk)?, &bus)?;
+        }
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(7919);
+        st.set_movie(&mut r, &m, sr).map_err(|e| anyhow!("{e:?}"))?;
+        let mut chunks = vec![None; st.total_chunks()];
+        let start = Instant::now();
+        while chunks.iter().any(Option::is_none) {
+            if start.elapsed().as_secs() > 15 {
+                bail!("placed audio streaming timed out");
+            }
+            let wanted: Vec<_> = (0..chunks.len()).filter(|&c| chunks[c].is_none()).collect();
+            for (c, d) in st
+                .stream(
+                    &mut r,
+                    &wanted,
+                    // A CPU-only soundtrack should advance without GPU slots.
+                    if mix { 2 } else { 0 },
+                    Instant::now() + std::time::Duration::from_millis(4),
+                )
+                .map_err(|e| anyhow!(e))?
+            {
+                chunks[c] = Some(d);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let got: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.as_ref().unwrap().iter().copied())
+            .collect();
+        compare(&got, &bus)?;
+        if r.blocking_audio_reads != 0 {
+            bail!("placed audio streaming waited for the GPU");
+        }
+    }
+    Ok("CPU sum, GLSL bus and loop seam agree bit for bit with whole-file PCM".into())
+}

@@ -1,6 +1,6 @@
 # Audio files
 
-Recorded sound (voices, foley, a score) that sound shaders and the mix read sample by sample.
+Recorded sound can be read sample by sample by sound shaders or placed on the film timeline.
 
 [README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Linear HDR](hdr.md) · [Motion blur](motion-blur.md) · [Sound](sound.md) · [Audio files](audio-files.md) · [Loop films](loop-films.md) · [The player](player.md) · [Player control channel](control.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
 
@@ -15,7 +15,8 @@ hit = { file = "audio/hit.wav" }
 ```
 
 Names are GLSL identifiers. Paths are relative to the film folder (library files come later).
-A film may name up to 256 files, about 11 minutes of sound in all (32 Mi sample frames). It needs
+The random-access pack holds up to 256 files and 32 Mi sample frames in all
+(about 11 minutes at 48 kHz). A film with audio files needs
 `shotglass = "0.1.13"` in `shotglass.toml`.
 
 Formats, all patent-free and royalty-free:
@@ -78,3 +79,28 @@ decodes. A missing or half-saved file refuses the new version, so the last one k
 playing, with the error in the status bar.
 
 Design notes: [design/audio-files.md](design/audio-files.md).
+
+## Place long audio on the timeline
+
+Add `at` in seconds to play a file on the film clock. Positions round to the
+nearest soundtrack sample. `gain` is a linear multiplier and defaults to 1.
+
+```toml
+[audio]
+score = { file = "music/score.flac", at = 12.0, gain = 0.8 }
+```
+
+Placed tracks are summed on the CPU. The default soundtrack adds them to music
+and shot sounds. In a film with placed tracks and a custom mix, add
+`files(samp)` to `mainMix`. It uses the same lookback and 50 ms lookahead as
+`music(samp)` and `sfx(samp)`. In a loop, placement wraps around the seam,
+the engine uses at most one period of each file, and mix reads wrap too.
+Outside a non-looping film's duration, placed audio is silent.
+
+Placed files support the same codecs and channel layouts as the shader files
+above. They have no engine frame limit and only the mix's window reaches the GPU.
+On load, the engine writes decoded PCM to temporary storage (eight bytes per
+source frame), validates it, then reads and resamples windows as needed. Allow
+time and free temporary disk space for the first load of a long file. An accepted
+movie retains its snapshot through file edits. A broken replacement refuses
+the reload.
