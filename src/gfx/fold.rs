@@ -210,6 +210,12 @@ impl Fold {
             || !self.stacks.is_empty()
     }
 
+    /// Scene output sets (#177) in the scratch sets, counted by `seq`.
+    pub(super) fn aux_sets(&self, seq: impl Fn(&SeqTargets) -> usize) -> usize {
+        self.pics.iter().map(|(_, s)| seq(s)).sum::<usize>()
+            + self.stacks.iter().map(|(_, s)| seq(s)).sum::<usize>()
+    }
+
     /// Forget every state (the cursor, a plan) and hand back every GL target to delete:
     /// its sequence has no buffers any more.
     pub(super) fn release(&mut self) -> Vec<Target> {
@@ -1179,7 +1185,7 @@ impl Renderer {
                 b.channels
                     .iter()
                     .flatten()
-                    .any(|c| c.source == Source::Picture)
+                    .any(|c| matches!(c.source, Source::Picture | Source::Aux(_)))
             })
             .map(|b| b.size.at(out))
             .collect();
@@ -1318,7 +1324,7 @@ impl Renderer {
                 .channels
                 .iter()
                 .flatten()
-                .any(|c| c.source == Source::Picture)
+                .any(|c| matches!(c.source, Source::Picture | Source::Aux(_)))
         };
         let mut pics: Vec<((i32, i32), SeqPlan)> = vec![];
         for &b in &todo {
@@ -1414,7 +1420,8 @@ impl Renderer {
             super::ensure_target(&self.gl, &mut self.inst[i], k.dest.0, k.dest.1, self.hdr);
             self.draw_seq(film, p, copy, Some(Which::Inst(i)), k.dest);
         }
-        let mut pic_tex: Vec<((i32, i32), glow::Texture)> = vec![];
+        #[allow(clippy::type_complexity)]
+        let mut pic_tex: Vec<((i32, i32), glow::Texture, Passes)> = vec![];
         for (size, p) in &pics {
             let j = match self.folds[q].pics.iter().position(|(s, _)| s == size) {
                 Some(j) => j,
@@ -1431,8 +1438,9 @@ impl Renderer {
                 size.1,
                 self.hdr,
             );
-            self.draw_seq(film, p, copy, Some(Which::Picture), *size);
-            pic_tex.push((*size, self.seqs[q].picture.as_ref().unwrap().tex));
+            // #177: with the picture track's outputs, drawn in the same draw.
+            let aux = self.draw_seq(film, p, copy, Some(Which::Picture), *size);
+            pic_tex.push((*size, self.seqs[q].picture.as_ref().unwrap().tex, aux));
             std::mem::swap(&mut self.seqs[q], &mut self.folds[q].pics[j].1);
         }
         self.cur = cur;
@@ -1467,8 +1475,9 @@ impl Renderer {
             // `after` the composite (`@input`) and held layers (`@<layer>`), drawn
             // now, once every buffer stepping before this one has stepped.
             let mut extra = vec![];
-            if let Some((_, tex)) = pic_tex.iter().find(|(s, _)| *s == size) {
+            if let Some((_, tex, aux)) = pic_tex.iter().find(|(s, _, _)| *s == size) {
                 extra.push((PICTURE_TEX, (*tex, size.0 as usize, size.1 as usize)));
+                extra.extend(aux.iter().copied());
             }
             if let Some(a) = buf.after.filter(|_| buf.reads_stack()) {
                 let key = (a, size);

@@ -814,6 +814,10 @@ fn channel_sources_by_spelling() {
     for (s, kind) in [
         ("", Empty),
         ("@input", Output("input")),
+        ("@depth", Aux(AuxKind::Depth)),
+        ("@velocity", Aux(AuxKind::Velocity)),
+        ("@tv.depth", CompAux("tv", AuxKind::Depth)),
+        ("@tv.velocity", CompAux("tv", AuxKind::Velocity)),
         ("@title", Output("title")),
         ("brick", Name("brick")),
         ("my_tex2", Name("my_tex2")),
@@ -1653,7 +1657,8 @@ fn comps_parse() {
         Source::Comp {
             index: 1,
             name: "tv".into(),
-            time_offset: 2.0
+            time_offset: 2.0,
+            aux: None
         }
     );
     assert_eq!(ch.filter, Filter::Nearest);
@@ -3751,4 +3756,73 @@ fn unread_audio_files_are_warned_about() {
             m.warnings
         );
     }
+}
+
+#[test]
+fn depth_velocity_reads() {
+    let files: &[(&str, &str)] = &[
+        ("comps/a.toml", COMP_AB),
+        (
+            "comps/b.toml",
+            "[[shot]]\nid = \"s\"\nscene = \"s.glsl\"\nduration = 1\n",
+        ),
+        (
+            "comps/c.toml",
+            "[[shot]]\nid = \"s\"\nscene = \"s.glsl\"\nduration = 1\n",
+        ),
+    ];
+    let comps = "[comps]\na = \"comps/a.toml\"\nb = \"comps/b.toml\"\nc = \"comps/c.toml\"\n";
+    // Nothing reads them: the old path everywhere.
+    let (_d, m) = comps_film(
+        &format!("{comps}[[shot]]\nid = \"x\"\ncomp = \"a\"\nduration = 1\n"),
+        files,
+    );
+    let m = m.unwrap();
+    assert!(!m.aux.any() && m.comps.iter().all(|c| !c.movie.aux.any()));
+    // A film layer reads depth: the film's scenes write it, and so does comp a's (a
+    // comp shot passes its outputs through); a layer's @b.velocity turns on b's only.
+    let (_d, m) = comps_film(
+        &format!(
+            "{comps}[[shot]]\nid = \"x\"\ncomp = \"a\"\nduration = 1\n\
+             [[layer]]\nid = \"fog\"\nscene = \"f.glsl\"\n\
+             channels = [\"@depth\", {{ source = \"@b.velocity\", filter = \"linear\" }}]\n"
+        ),
+        files,
+    );
+    let m = m.unwrap();
+    let on = |depth, velocity| Aux { depth, velocity };
+    assert_eq!(m.aux, on(true, false));
+    assert_eq!(m.comps[0].movie.aux, on(true, false));
+    assert_eq!(m.comps[1].movie.aux, on(false, true));
+    assert_eq!(m.comps[2].movie.aux, Aux::default());
+    let ch = m.layers[0].channels[1].as_ref().unwrap();
+    assert_eq!(ch.label(), "@b.velocity");
+    assert!(
+        m.warnings
+            .iter()
+            .any(|w| w.contains("@b.velocity: filter is ignored")),
+        "{:?}",
+        m.warnings
+    );
+    // A buffer reads them too.
+    let (_d, m) = comps_film(
+        "[[shot]]\nid = \"x\"\nscene = \"s.glsl\"\nduration = 1\n\
+         [[buffer]]\nid = \"b\"\nscene = \"b.glsl\"\nchannels = [\"@velocity\"]\n",
+        &[],
+    );
+    assert_eq!(m.unwrap().aux, on(false, true));
+    // A shot has nothing below it; an unknown comp is named.
+    let (_d, m) = comps_film(
+        "[[shot]]\nid = \"x\"\nscene = \"s.glsl\"\nduration = 1\nchannels = [\"@depth\"]\n",
+        &[],
+    );
+    let e = format!("{:#}", m.unwrap_err());
+    assert!(e.contains("only layers and buffers read it"), "{e}");
+    let (_d, m) = comps_film(
+        "[[shot]]\nid = \"x\"\nscene = \"s.glsl\"\nduration = 1\n\
+         [[layer]]\nid = \"l\"\nscene = \"f.glsl\"\nchannels = [\"@nope.depth\"]\n",
+        &[],
+    );
+    let e = format!("{:#}", m.unwrap_err());
+    assert!(e.contains("\"nope\" isn't a comp"), "{e}");
 }

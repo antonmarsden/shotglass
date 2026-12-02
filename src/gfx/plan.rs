@@ -209,7 +209,10 @@ impl Renderer {
             let Some(crate::movie::Channel {
                 source:
                     crate::movie::Source::Comp {
-                        index, time_offset, ..
+                        index,
+                        time_offset,
+                        aux,
+                        ..
                     },
                 ..
             }) = c
@@ -230,7 +233,7 @@ impl Renderer {
                 blocking,
                 insts,
             )?;
-            v.push((COMP_TEX - n as u64, i));
+            v.push((comp_key(*aux, n), i));
         }
         Some(v)
     }
@@ -349,9 +352,16 @@ impl Renderer {
         list: &[(u64, usize)],
     ) -> Vec<(u64, (glow::Texture, usize, usize))> {
         list.iter()
-            .map(|&(k, i)| {
+            .filter_map(|&(k, i)| {
                 let t = self.inst[i].as_ref().unwrap();
-                (k, (t.tex, t.alloc.0 as usize, t.alloc.1 as usize))
+                // #177: an instance's outputs (none drawn: the channel reads zeros).
+                let aux = self.inst_aux.get(i).and_then(|a| a.as_ref());
+                let tex = match comp_key_aux(k) {
+                    Some(crate::movie::AuxKind::Depth) => aux?.depth.tex,
+                    Some(crate::movie::AuxKind::Velocity) => aux?.velocity.tex,
+                    None => t.tex,
+                };
+                Some((k, (tex, t.alloc.0 as usize, t.alloc.1 as usize)))
             })
             .collect()
     }

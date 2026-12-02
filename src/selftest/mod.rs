@@ -18,6 +18,7 @@ use toodee::{CopyOps, TooDeeOps, TooDeeOpsMut};
 
 mod buffers;
 mod comps;
+mod depth;
 mod export;
 mod footage;
 mod layers;
@@ -31,6 +32,7 @@ mod tools;
 
 use buffers::*;
 use comps::*;
+use depth::*;
 use export::*;
 use footage::*;
 use layers::*;
@@ -54,6 +56,30 @@ struct Check {
 }
 
 const CHECKS: &[Check] = &[
+    Check {
+        name: "depth/velocity: layers and buffers read them exactly, at any render scale (#177)",
+        run: depth_velocity_read,
+    },
+    Check {
+        name: "depth/velocity: unwritten outputs read zeros (#177)",
+        run: depth_velocity_defaults,
+    },
+    Check {
+        name: "depth/velocity: transitions switch at 0.5, a frozen shot is still (#177)",
+        run: depth_velocity_transitions,
+    },
+    Check {
+        name: "depth/velocity: sub-frames read the nearest sample's (#177)",
+        run: depth_velocity_subframes,
+    },
+    Check {
+        name: "depth/velocity: comp shots pass them through, @<comp>.depth (#177)",
+        run: depth_velocity_comps,
+    },
+    Check {
+        name: "depth/velocity: films without readers take the old path (#177)",
+        run: depth_velocity_old_path,
+    },
     Check {
         name: "motion blur averages the whole frame over the shutter",
         run: motion_blur,

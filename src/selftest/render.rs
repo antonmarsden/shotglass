@@ -1037,6 +1037,37 @@ scene=\"s.glsl\"
 duration=2
 ",
     )?;
+    // #177: outputs on (a comp shot, a buffer and layers reading them, a comp channel),
+    // then off again in the plain film.
+    let ddir = dir.join("depth");
+    write(
+        &ddir,
+        &[
+            (
+                "w.glsl",
+                "void mainImage(out vec4 c, in vec2 fc) {\n  SG_DEPTH(2.0 + fc.x);\n  SG_VELOCITY(vec2(0.01));\n  c = vec4(0.3, 0.3, 0.3, 1.0);\n}\n",
+            ),
+            (
+                "show.glsl",
+                &scene(
+                    "fragColor = vec4(texture(iChannel0, uv).r, texture(iChannel1, uv).rg, 1.0);",
+                ),
+            ),
+            (
+                "c.toml",
+                "[[shot]]\nid=\"q\"\nscene=\"w.glsl\"\nduration=2\n",
+            ),
+        ],
+    )?;
+    let depth = movie(
+        &ddir,
+        "[comps]\nc = \"c.toml\"\n\
+         [[shot]]\nid=\"a\"\nscene=\"w.glsl\"\nduration=1\n\
+         [[shot]]\nid=\"b\"\ncomp=\"c\"\nduration=1\n\
+         [[buffer]]\nid=\"bd\"\nscene=\"show.glsl\"\nscale=0.5\nchannels=[\"@depth\", \"@velocity\"]\n\
+         [[layer]]\nid=\"l\"\nscene=\"show.glsl\"\nchannels=[\"@depth\", \"@velocity\"]\n\
+         [[layer]]\nid=\"m\"\nscene=\"show.glsl\"\nchannels=[\"@c.depth\", \"@bd\"]\nopacity=0.5\n",
+    )?;
     let mut r = renderer(gl, &bufs)?;
     let draw = |r: &mut Renderer, m: &Movie, w: i32, h: i32, what: &str| -> Result<()> {
         if let Err(e) = r.set_movie(m) {
@@ -1079,6 +1110,8 @@ duration=2
         r.set_buffer_cache_budget(1 << 30);
         step(r, &bufs, W / 2, H / 2, "buffers at half size")?;
         step(r, &comp, W, H, "comp with buffers")?;
+        step(r, &depth, W, H, "depth and velocity read")?;
+        step(r, &depth, W / 2, H, "depth and velocity at another size")?;
         step(r, &plain, W - 8, H, "plain film")?;
         step(r, &comp, W / 2, H, "comp at another size")?;
         step(r, &bufs, W, H, "buffers again")?;

@@ -76,6 +76,7 @@ impl Renderer {
             }
         }
         self.free_blur_layers(true);
+        free_aux(&self.gl, &mut self.blur_aux);
         self.render_at(movie, w, h, info, movie.at(info.t), blocking)
     }
 
@@ -125,7 +126,26 @@ impl Renderer {
             b.key = None;
             b.used = false;
         }
-        for (k, &(o, weight)) in samples.iter().enumerate() {
+        // #177: the outputs come from the sample nearest the frame's time (earliest on a
+        // tie), and every sample's layers read them: with outputs read, that sample is
+        // drawn first and its picture track's outputs kept in `blur_aux`.
+        let film_aux = movie.aux.any() && self.aux_copy.is_some();
+        let nearest = (0..samples.len())
+            .min_by(|&a, &b| {
+                let (x, y) = (samples[a].0, samples[b].0);
+                x.abs().total_cmp(&y.abs()).then(x.total_cmp(&y))
+            })
+            .unwrap_or(0);
+        let order: Vec<usize> = if film_aux {
+            std::iter::once(nearest)
+                .chain((0..samples.len()).filter(|&k| k != nearest))
+                .collect()
+        } else {
+            free_aux(&self.gl, &mut self.blur_aux);
+            (0..samples.len()).collect()
+        };
+        for (step, &k) in order.iter().enumerate() {
+            let (o, weight) = samples[k];
             let weight = weight as f32;
             let t = movie.wrap_precise(info.t as f64 + o);
             let sub = FrameInfo { t, ..*info };
@@ -148,6 +168,17 @@ impl Renderer {
                 done = None;
                 break;
             }
+            if film_aux
+                && step == 0
+                && let Some(a) = self.seqs[0].aux_picture.as_ref()
+            {
+                let size = a.depth.alloc;
+                ensure_aux(&self.gl, &mut self.blur_aux, None, size);
+                let fbo = self.blur_aux.as_ref().unwrap().velocity.fbo;
+                self.cur = 0;
+                self.aux_copy_into(Which::Picture, false, fbo, size);
+                self.blur_aux_on = true;
+            }
             let fresh = !self.accum.as_ref().is_some_and(|a| a.alloc == (w, h));
             if fresh {
                 if let Some(a) = self.accum.take() {
@@ -163,7 +194,7 @@ impl Renderer {
                 ));
             }
             unsafe {
-                if k == 0 {
+                if step == 0 {
                     let a = self.accum.as_ref().unwrap();
                     self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(a.fbo));
                     self.gl.viewport(0, 0, w, h);
@@ -191,6 +222,7 @@ impl Renderer {
             }
         }
         self.free_blur_layers(false);
+        self.blur_aux_on = false;
         self.footage_failure = failure;
         done?;
         // The resolve: the linear mean, sRGB-encoded into the RGBA8 output (flipped for
@@ -400,6 +432,15 @@ impl Renderer {
             ensure_target(&self.gl, &mut self.inst[i], k.dest.0, k.dest.1, self.hdr);
             self.draw_seq(movie, p, copy, Some(Which::Inst(i)), k.dest);
         }
+        // #177: outputs only for this frame's instances of comps whose outputs are read.
+        for i in 0..self.inst_aux.len() {
+            let keep = insts
+                .get(i)
+                .is_some_and(|(_, p)| seq_movie(movie, p.seq).aux.any());
+            if !keep {
+                free_aux(&self.gl, &mut self.inst_aux[i]);
+            }
+        }
         match output {
             // #184: the finished picture stays linear in a float target; the output
             // transform maps it into `out` (motion blur's samples stop before it).
@@ -462,14 +503,36 @@ impl Renderer {
         let s = self.cur;
         ensure_target(&self.gl, &mut self.seqs[s].a, w, h, self.hdr);
         ensure_target(&self.gl, &mut self.seqs[s].b, w, h, self.hdr);
+        // #177: a sequence whose outputs are read draws its scenes with them and keeps
+        // the picture track's in `aux_picture` (so the picture goes into `picture`);
+        // otherwise exactly the old path, holding none.
+        let aux = m.aux.any() && self.aux_copy.is_some_and(|k| self.prog(k).is_some());
+        if aux {
+            let t = &mut self.seqs[s];
+            ensure_target(&self.gl, &mut t.picture, w, h, self.hdr);
+            let (ca, cb) = (t.a.as_ref().map(|t| t.tex), t.b.as_ref().map(|t| t.tex));
+            ensure_aux(&self.gl, &mut t.aux_a, ca, (w, h));
+            ensure_aux(&self.gl, &mut t.aux_b, cb, (w, h));
+            ensure_aux(&self.gl, &mut t.aux_picture, None, (w, h));
+        } else {
+            let t = &mut self.seqs[s];
+            for a in [
+                &mut t.aux_a,
+                &mut t.aux_b,
+                &mut t.aux_freeze,
+                &mut t.aux_picture,
+            ] {
+                free_aux(&self.gl, a);
+            }
+        }
         // With layers, the picture track goes into a working picture first.
         let over = p.over;
-        let pic_dest = if over.is_some() {
+        let pic_dest = if over.is_some() || aux {
             Some(Which::Picture)
         } else {
             dest
         };
-        let pic_size = if over.is_some() { (w, h) } else { dsize };
+        let pic_size = if over.is_some() || aux { (w, h) } else { dsize };
         if over.is_some() {
             let t = &mut self.seqs[s];
             ensure_target(&self.gl, &mut t.picture, w, h, self.hdr);
@@ -491,6 +554,9 @@ impl Renderer {
                     }
                 };
                 self.composite_into(copy, from, from, 0.0, pic_size, pic_dest, None);
+                if aux {
+                    self.aux_pass(from, false, (w, h));
+                }
             }
             At::Transition {
                 from,
@@ -509,7 +575,16 @@ impl Renderer {
                     Which::Inst(i)
                 } else if tr.freeze {
                     let key = (to, self.generation, k0);
-                    if self.seqs[s].freeze_key != Some(key)
+                    // #177: fresh outputs beside the freeze mean drawing it again.
+                    let mut fresh = false;
+                    if aux {
+                        ensure_target(&self.gl, &mut self.seqs[s].freeze, w, h, self.hdr);
+                        let t = &mut self.seqs[s];
+                        let c = t.freeze.as_ref().map(|t| t.tex);
+                        fresh = ensure_aux(&self.gl, &mut t.aux_freeze, c, (w, h));
+                    }
+                    if fresh
+                        || self.seqs[s].freeze_key != Some(key)
                         || self.seqs[s]
                             .freeze
                             .as_ref()
@@ -560,9 +635,43 @@ impl Renderer {
                 let eased = tr.ease.apply(progress);
                 let tp = k1.trans.filter(|k| self.prog(*k).is_some()).unwrap_or(copy);
                 self.composite_into(tp, from_target, to_target, eased, pic_size, pic_dest, None);
+                // #177: outputs can't be blended: the outgoing shot's until half way
+                // (a frozen one standing still), then the incoming one's.
+                if aux {
+                    let (src, still) = if progress < 0.5 {
+                        (from_target, matches!(from_target, Which::Freeze))
+                    } else {
+                        (to_target, false)
+                    };
+                    self.aux_pass(src, still, (w, h));
+                }
             }
         }
-        let Some(over) = over else { return vec![] };
+        // #177: the picture track's outputs, for layers and buffer steps; a comp
+        // instance keeps its own copy (instances of one comp share these targets).
+        let mut aux_passes: Vec<(u64, (glow::Texture, usize, usize))> = vec![];
+        if aux {
+            if over.is_none() && dest != Some(Which::Picture) {
+                self.composite_into(copy, Which::Picture, Which::Picture, 0.0, dsize, dest, None);
+            }
+            if let Some(Which::Inst(i)) = dest {
+                if self.inst_aux.len() <= i {
+                    self.inst_aux.resize_with(i + 1, || None);
+                }
+                ensure_aux(&self.gl, &mut self.inst_aux[i], None, dsize);
+                let fbo = self.inst_aux[i].as_ref().unwrap().velocity.fbo;
+                self.aux_copy_into(Which::Picture, false, fbo, dsize);
+            }
+            let a = self.seqs[s].aux_picture.as_ref().unwrap();
+            let blur = self
+                .blur_aux
+                .as_ref()
+                .filter(|_| self.blur_aux_on && p.seq == 0 && p.step.is_none());
+            let a = blur.unwrap_or(a);
+            aux_passes.push((DEPTH_TEX, (a.depth.tex, w as usize, h as usize)));
+            aux_passes.push((VELOCITY_TEX, (a.velocity.tex, w as usize, h as usize)));
+        }
+        let Some(over) = over else { return aux_passes };
         // Each layer bottom to top: draw it at its scale (premultiplied), then
         // composite it over the picture so far (the engine's source-over, or its blend
         // pass; × opacity, × matte) into a working picture; the picture track stays in
@@ -610,6 +719,7 @@ impl Renderer {
                         (PICTURE_TEX, (picture, full.0, full.1)),
                     ];
                     passes.extend(held.iter().copied());
+                    passes.extend(aux_passes.iter().copied());
                     passes.extend(self.inst_passes(&p.chans[n_shots + li]));
                     let bn = p.step.unwrap_or(self.folds[p.seq].n);
                     passes.extend(self.buf_passes(m, p.seq, &layer.channels, bn));
@@ -704,7 +814,99 @@ impl Renderer {
             cur = next;
         }
         self.composite_into(copy, cur, cur, 0.0, dsize, dest, None);
+        held.extend(aux_passes);
         held
+    }
+
+    /// The outputs (#177) beside a scene target of the current sequence, if it has them.
+    fn scene_aux(&self, w: Which) -> Option<&AuxSet> {
+        let s = self.seqs.get(self.cur)?;
+        match w {
+            Which::A => s.aux_a.as_ref(),
+            Which::B => s.aux_b.as_ref(),
+            Which::Freeze => s.aux_freeze.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The outputs (#177) of a picture-track source: a scene target, the picture, or a
+    /// comp instance. None: nothing wrote them (they read as zeros).
+    fn aux_of(&self, w: Which) -> Option<&AuxSet> {
+        match w {
+            Which::Inst(i) => self.inst_aux.get(i)?.as_ref(),
+            Which::Picture => self.seqs.get(self.cur)?.aux_picture.as_ref(),
+            _ => self.scene_aux(w),
+        }
+    }
+
+    /// The picture track's outputs (#177) from `src` into the current sequence's
+    /// `aux_picture`, at the picture's size.
+    fn aux_pass(&mut self, src: Which, still: bool, size: (i32, i32)) {
+        let fbo = self.seqs[self.cur]
+            .aux_picture
+            .as_ref()
+            .unwrap()
+            .velocity
+            .fbo;
+        self.aux_copy_into(src, still, fbo, size);
+    }
+
+    /// The output copy (#177): `src`'s outputs into the output-only framebuffer `fbo`
+    /// (`size`), nearest texels over `src`'s used rectangle; zeros if `src` has none.
+    pub(super) fn aux_copy_into(
+        &mut self,
+        src: Which,
+        still: bool,
+        fbo: glow::Framebuffer,
+        (w, h): (i32, i32),
+    ) {
+        let gl = self.gl.clone();
+        // The outputs share their colour target's size, so its used part is theirs
+        // (a scene drawn at render scale fills only a corner).
+        let from = self.aux_of(src).map(|a| {
+            let t = self.target(src);
+            (a.depth.tex, a.velocity.tex, t.used_scale(), t.used_max())
+        });
+        self.composite_passes += 1;
+        let p = self.aux_copy.and_then(|k| self.prog(k));
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.viewport(0, 0, w, h);
+            let (Some((dt, vt, scale, maxv)), Some(p)) = (from, p) else {
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                return;
+            };
+            gl.bind_vertex_array(Some(self.vao));
+            gl.use_program(Some(p.prog));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(dt));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(vt));
+            if let Some(l) = p.loc("uFrom") {
+                gl.uniform_1_i32(Some(l), 0);
+            }
+            if let Some(l) = p.loc("uTo") {
+                gl.uniform_1_i32(Some(l), 1);
+            }
+            if let Some(l) = p.loc("uFromScale") {
+                gl.uniform_2_f32(Some(l), scale.0, scale.1);
+            }
+            if let Some(l) = p.loc("uFromMax") {
+                gl.uniform_2_f32(Some(l), maxv.0, maxv.1);
+            }
+            if let Some(l) = p.loc("uOutRes") {
+                gl.uniform_2_f32(Some(l), w as f32, h as f32);
+            }
+            if let Some(l) = p.loc("sg_still") {
+                gl.uniform_1_i32(Some(l), still as i32);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
     }
 
     pub(super) fn target(&self, w: Which) -> &Target {
@@ -788,6 +990,25 @@ impl Renderer {
         let t = self.target_mut(into);
         t.used = (sw, sh);
         let fbo = t.fbo;
+        // #177: a scene whose outputs are read draws them beside its colour.
+        // A program without them (a previous version still standing in while the new
+        // one compiles) draws colour only, and its outputs are cleared to the defaults:
+        // unwritten attachments would be undefined.
+        let writes = self.programs.get(&keys.scene).is_some_and(|e| e.writes_aux);
+        let aux = self.scene_aux(into).map(|a| (a.depth.fbo, a.velocity.fbo));
+        if let (Some((_, only)), false) = (aux, writes) {
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(only));
+                gl.viewport(0, 0, sw, sh);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.aux_fallback_clears += 1;
+        }
+        let fbo = match aux {
+            Some((mrt, _)) if writes => mrt,
+            _ => fbo,
+        };
         let Some(p) = self.prog(keys.scene) else {
             // Failed with no working version: a shot shows black, a layer nothing.
             let a = if item.opacity.is_some() { 0.0 } else { 1.0 };
@@ -980,20 +1201,8 @@ impl Renderer {
     ) {
         let gl = self.gl.clone();
         let (ft, tt) = (self.target(from), self.target(to));
-        let scale = |t: &Target| {
-            (
-                t.used.0 as f32 / t.alloc.0 as f32,
-                t.used.1 as f32 / t.alloc.1 as f32,
-            )
-        };
-        let maxv = |t: &Target| {
-            (
-                (t.used.0 as f32 - 0.5) / t.alloc.0 as f32,
-                (t.used.1 as f32 - 0.5) / t.alloc.1 as f32,
-            )
-        };
-        let (fs, fm, ftex) = (scale(ft), maxv(ft), ft.tex);
-        let (ts, tm, ttex) = (scale(tt), maxv(tt), tt.tex);
+        let (fs, fm, ftex) = (ft.used_scale(), ft.used_max(), ft.tex);
+        let (ts, tm, ttex) = (tt.used_scale(), tt.used_max(), tt.tex);
         let flip = dest.is_none() && self.flip_output;
         let out = match dest {
             None => {
@@ -1006,7 +1215,11 @@ impl Renderer {
                 t.fbo
             }
         };
-        let Some(p) = self.prog(prog) else { return };
+        if self.prog(prog).is_none() {
+            return;
+        }
+        self.composite_passes += 1;
+        let p = self.prog(prog).unwrap();
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out));
             gl.viewport(0, 0, w, h);

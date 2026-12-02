@@ -60,6 +60,36 @@ const LAYER_TEX: u64 = u64::MAX - 2;
 /// `@<comp>` on channel n (#74): `COMP_TEX - n`, bound to that channel's comp instance.
 const COMP_TEX: u64 = LAYER_TEX - 65000;
 
+/// Scene outputs (#177): `@depth`/`@velocity` (the picture track's, bound by the frame)
+/// and `@<comp>.depth`/`.velocity` on channel n (`COMP_DEPTH_TEX - n`, that channel's
+/// comp instance's).
+const DEPTH_TEX: u64 = COMP_TEX - 300;
+const VELOCITY_TEX: u64 = COMP_TEX - 301;
+const COMP_DEPTH_TEX: u64 = COMP_TEX - 100;
+const COMP_VELOCITY_TEX: u64 = COMP_TEX - 200;
+
+/// The pass key of `@<comp>` (`aux` None) or `@<comp>.depth`/`.velocity` on channel n.
+fn comp_key(aux: Option<crate::movie::AuxKind>, n: usize) -> u64 {
+    let base = match aux {
+        None => COMP_TEX,
+        Some(crate::movie::AuxKind::Depth) => COMP_DEPTH_TEX,
+        Some(crate::movie::AuxKind::Velocity) => COMP_VELOCITY_TEX,
+    };
+    base - n as u64
+}
+
+/// Which output a comp pass key reads (`comp_key`'s inverse); None: the picture.
+fn comp_key_aux(k: u64) -> Option<crate::movie::AuxKind> {
+    let within = |base: u64| k <= base && k > base - N_CHANNELS as u64;
+    if within(COMP_DEPTH_TEX) {
+        Some(crate::movie::AuxKind::Depth)
+    } else if within(COMP_VELOCITY_TEX) {
+        Some(crate::movie::AuxKind::Velocity)
+    } else {
+        None
+    }
+}
+
 /// A pass key rather than a texture in the store?
 fn is_pass_key(k: u64) -> bool {
     k > LAYER_TEX - 65536
@@ -94,6 +124,8 @@ const OVER_MATTE: &str = include_str!("../glsl/over_matte.glsl");
 const VERTEX: &str = "out vec2 sg_uv;\nvoid main(){\n  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n  sg_uv = p;\n  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n}\n";
 
 const SCENE_HEADER: &str = "\
+#define SG_DEPTH(d)
+#define SG_VELOCITY(v)
 uniform vec3 iResolution;
 uniform float iTime;
 uniform float iTimeDelta;
@@ -122,7 +154,7 @@ uniform int iSubframeCount;
 uniform vec2 iSubframeLens;
 uniform vec2 iSubframePixel;
 #define SG_HAS_SUBFRAME
-out vec4 shotglass_out;
+layout(location = 0) out vec4 shotglass_out;
 ";
 
 /// The scene header's samplers, one per channel (`movie::N_CHANNELS`).
@@ -138,6 +170,29 @@ const CHANNEL_UNIFORMS: [&str; N_CHANNELS] = [
 ];
 
 const SCENE_FOOTER: &str = "void main(){\n  vec4 c = vec4(0.0, 0.0, 0.0, 1.0);\n  mainImage(c, gl_FragCoord.xy);\n  shotglass_out = vec4(c.rgb, 1.0);\n}";
+
+/// Scene outputs (#177), added after the scene header when something in the sequence
+/// reads them: the extra colour outputs, the globals the footer writes, and for each
+/// output read `SG_HAS_*` and the macro that sets it (depth stored as 1/d, 0 = a miss).
+fn aux_header(a: crate::movie::Aux) -> String {
+    let mut h = String::from(
+        "layout(location = 1) out vec4 sg_depth_out;\nlayout(location = 2) out vec4 sg_velocity_out;\nfloat sg_depth_w;\nvec2 sg_velocity_w;\n",
+    );
+    if a.depth {
+        h += "#undef SG_DEPTH\n#define SG_HAS_DEPTH\n#define SG_DEPTH(d) (sg_depth_w = ((d) > 0.0 ? 1.0 / (d) : 0.0))\n";
+    }
+    if a.velocity {
+        h += "#undef SG_VELOCITY\n#define SG_HAS_VELOCITY\n#define SG_VELOCITY(v) (sg_velocity_w = vec2(v))\n";
+    }
+    h
+}
+
+/// The scene footer with outputs (#177): defaults first, then colour, depth, velocity.
+const SCENE_FOOTER_AUX: &str = "void main(){\n  sg_depth_w = 0.0;\n  sg_velocity_w = vec2(0.0);\n  vec4 c = vec4(0.0, 0.0, 0.0, 1.0);\n  mainImage(c, gl_FragCoord.xy);\n  shotglass_out = vec4(c.rgb, 1.0);\n  sg_depth_out = vec4(sg_depth_w, 0.0, 0.0, 1.0);\n  sg_velocity_out = vec4(sg_velocity_w, 0.0, 1.0);\n}";
+
+/// The engine's output copy (#177): a target's depth (`uFrom`) and velocity (`uTo`)
+/// into another's, nearest texels, velocity zero with `sg_still` (a frozen shot).
+const AUX_COPY: &str = "uniform sampler2D uFrom;\nuniform sampler2D uTo;\nuniform vec2 uFromScale;\nuniform vec2 uFromMax;\nuniform vec2 uOutRes;\nuniform bool sg_still;\nlayout(location = 1) out vec4 sg_depth_out;\nlayout(location = 2) out vec4 sg_velocity_out;\nvoid main(){\n  vec2 p = min(gl_FragCoord.xy / uOutRes * uFromScale, uFromMax);\n  sg_depth_out = vec4(texture(uFrom, p).r, 0.0, 0.0, 1.0);\n  sg_velocity_out = vec4(sg_still ? vec2(0.0) : texture(uTo, p).rg, 0.0, 1.0);\n}";
 
 /// A buffer's footer (#134): the raw state, any values (no premultiply, no clamp).
 const BUFFER_FOOTER: &str = "void main(){\n  vec4 c = vec4(0.0, 0.0, 0.0, 1.0);\n  mainImage(c, gl_FragCoord.xy);\n  shotglass_out = c;\n}";
@@ -284,6 +339,145 @@ struct Target {
     float: bool,
 }
 
+/// A target's scene outputs (#177): depth (R32F, `depth.tex`) and velocity (RG16F,
+/// `velocity.tex`). `depth.fbo` draws a scene: the colour target on attachment 0 (when
+/// `color` is set), the outputs on 1 and 2; `velocity.fbo` has only the outputs, for
+/// the output copy. Both are `Target`s so the scratch set frees them like the rest.
+struct AuxSet {
+    depth: Target,
+    velocity: Target,
+    color: Option<glow::Texture>,
+}
+
+impl AuxSet {
+    fn targets(self) -> [Target; 2] {
+        [self.depth, self.velocity]
+    }
+}
+
+fn aux_tex(gl: &glow::Context, (w, h): (i32, i32), internal: u32, format: u32) -> glow::Texture {
+    unsafe {
+        let tex = gl.new_texture().expect("create texture");
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            internal as i32,
+            w,
+            h,
+            0,
+            format,
+            glow::FLOAT,
+            glow::PixelUnpackData::Slice(None),
+        );
+        for (k, v) in [
+            (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+            (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+        }
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        tex
+    }
+}
+
+/// Free an output set.
+fn free_aux(gl: &glow::Context, slot: &mut Option<AuxSet>) {
+    if let Some(a) = slot.take() {
+        for t in a.targets() {
+            unsafe {
+                gl.free_framebuffer(t.fbo);
+                gl.free_texture(t.tex);
+            }
+        }
+    }
+}
+
+/// An output set of `size` (beside colour target `color`, when it draws scenes);
+/// whether it was made afresh (its contents are undefined then).
+fn ensure_aux(
+    gl: &glow::Context,
+    slot: &mut Option<AuxSet>,
+    color: Option<glow::Texture>,
+    size: (i32, i32),
+) -> bool {
+    if slot
+        .as_ref()
+        .is_some_and(|a| a.depth.alloc == size && a.color == color)
+    {
+        return false;
+    }
+    free_aux(gl, slot);
+    let depth = aux_tex(gl, size, glow::R32F, glow::RED);
+    let velocity = aux_tex(gl, size, glow::RG16F, glow::RG);
+    unsafe {
+        let attach = |fbo: glow::Framebuffer, color: Option<glow::Texture>| {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            if let Some(c) = color {
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(c),
+                    0,
+                );
+            }
+            for (a, t) in [
+                (glow::COLOR_ATTACHMENT1, depth),
+                (glow::COLOR_ATTACHMENT2, velocity),
+            ] {
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, a, glow::TEXTURE_2D, Some(t), 0);
+            }
+            let first = if color.is_some() {
+                glow::COLOR_ATTACHMENT0
+            } else {
+                glow::NONE
+            };
+            gl.draw_buffers(&[first, glow::COLOR_ATTACHMENT1, glow::COLOR_ATTACHMENT2]);
+        };
+        let f0 = gl.new_framebuffer().expect("create framebuffer");
+        attach(f0, color);
+        let f1 = gl.new_framebuffer().expect("create framebuffer");
+        attach(f1, None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        let t = |fbo, tex| Target {
+            fbo,
+            tex,
+            alloc: size,
+            used: size,
+            float: true,
+        };
+        *slot = Some(AuxSet {
+            depth: t(f0, depth),
+            velocity: t(f1, velocity),
+            color,
+        });
+    }
+    true
+}
+
+impl Target {
+    /// The used part as a fraction of the allocation, for sampling a target drawn
+    /// smaller than it is (`uv * used_scale()`).
+    fn used_scale(&self) -> (f32, f32) {
+        (
+            self.used.0 as f32 / self.alloc.0 as f32,
+            self.used.1 as f32 / self.alloc.1 as f32,
+        )
+    }
+
+    /// The largest coordinate inside the used part (half a texel in), so sampling
+    /// never reads past it.
+    fn used_max(&self) -> (f32, f32) {
+        (
+            (self.used.0 as f32 - 0.5) / self.alloc.0 as f32,
+            (self.used.1 as f32 - 0.5) / self.alloc.1 as f32,
+        )
+    }
+}
+
 /// A program's compile state. Programs compile lazily, nearest the playhead first.
 enum State {
     Idle,
@@ -300,6 +494,8 @@ struct Pending {
 
 struct Entry {
     src: Assembled,
+    /// A scene that writes depth and velocity (#177: assembled with `SCENE_FOOTER_AUX`).
+    writes_aux: bool,
     what: String,
     state: State,
     last_used: u64,
@@ -616,6 +812,15 @@ pub struct Renderer {
     last_subframes: (u32, u32),
     /// The float target sub-frame samples accumulate in (#170); freed when unused.
     accum: Option<Target>,
+    /// Comp instances' scene outputs (#177), per `inst` index, for comps whose outputs
+    /// are read.
+    inst_aux: Vec<Option<AuxSet>>,
+    /// The film picture track's outputs of a blurred frame's nearest sample (#177),
+    /// which every sample's layers read (`blur_aux_on`).
+    blur_aux: Option<AuxSet>,
+    blur_aux_on: bool,
+    /// The output copy program (#177), while any sequence's outputs are read.
+    aux_copy: Option<u64>,
     /// Invariant layer scenes (#185), per film layer: drawn at a blurred frame's first
     /// sample and reused by the others. (keys, size) of this frame's draw, the target,
     /// and whether this frame used it (unused ones are freed at the frame's end).
@@ -640,6 +845,12 @@ pub struct Renderer {
     pub blocking_texture_loads: usize,
     /// Scene passes drawn (shots and layers, every sequence), for tests (#185).
     pub scene_draws: usize,
+    /// Composite passes drawn (copies, transitions, layer composites, output copies),
+    /// for tests (#177: films without readers keep the old passes).
+    pub composite_passes: usize,
+    /// Scene draws (#177) whose program doesn't write the outputs its target holds
+    /// (a fallback version): drawn colour only, outputs cleared. For tests.
+    pub aux_fallback_clears: usize,
     /// Bands of rows uploaded (tests: an upload is spread over frames).
     pub texture_bands: usize,
     /// Resident texture memory before `pump` evicts unused textures.
@@ -984,6 +1195,10 @@ impl Renderer {
                 subframe_cap: None,
                 last_subframes: (1, 1),
                 accum: None,
+                inst_aux: vec![],
+                blur_aux: None,
+                blur_aux_on: false,
+                aux_copy: None,
                 blur_layers: vec![],
                 blur_cache: true,
                 blur_force_invariant: false,
@@ -995,6 +1210,8 @@ impl Renderer {
                 decoder: None,
                 blocking_texture_loads: 0,
                 scene_draws: 0,
+                composite_passes: 0,
+                aux_fallback_clears: 0,
                 texture_bands: 0,
                 texture_budget: crate::texture::BUDGET,
                 upload_budget: UPLOAD_BUDGET,
@@ -1108,6 +1325,22 @@ impl Renderer {
         }
     }
 
+    /// Scene output sets (#177) held: beside scene targets, pictures, comp instances
+    /// and a blurred frame's nearest sample, every sequence's (tests: none without
+    /// readers).
+    pub fn aux_sets(&self) -> usize {
+        let seq = |s: &SeqTargets| {
+            [&s.aux_a, &s.aux_b, &s.aux_freeze, &s.aux_picture]
+                .iter()
+                .filter(|a| a.is_some())
+                .count()
+        };
+        self.seqs.iter().map(seq).sum::<usize>()
+            + self.folds.iter().map(|f| f.aux_sets(seq)).sum::<usize>()
+            + self.inst_aux.iter().filter(|a| a.is_some()).count()
+            + self.blur_aux.is_some() as usize
+    }
+
     /// Compiled (ready) programs currently held.
     pub fn ready_count(&self) -> usize {
         self.programs
@@ -1136,17 +1369,21 @@ impl Renderer {
                 crate::movie::Source::Input => Some(INPUT_TEX),
                 crate::movie::Source::Picture => Some(PICTURE_TEX),
                 crate::movie::Source::Layer { index, .. } => Some(LAYER_TEX - *index as u64),
-                crate::movie::Source::Comp { .. } => Some(COMP_TEX - n as u64),
+                crate::movie::Source::Comp { aux, .. } => Some(comp_key(*aux, n)),
+                crate::movie::Source::Aux(crate::movie::AuxKind::Depth) => Some(DEPTH_TEX),
+                crate::movie::Source::Aux(crate::movie::AuxKind::Velocity) => Some(VELOCITY_TEX),
                 crate::movie::Source::Buffer { index, back, .. } => {
                     Some(fold::buf_key(*index, *back))
                 }
                 _ => None,
             };
             if let Some(tex) = pass {
+                // Outputs (#177) are read with nearest texels, clamped, whatever the entry says.
+                let aux = c.source.is_aux();
                 keys[n] = Some(ChanKey {
                     tex,
-                    filter: c.filter,
-                    wrap: c.wrap,
+                    filter: if aux { Filter::Nearest } else { c.filter },
+                    wrap: if aux { Wrap::Clamp } else { c.wrap },
                     footage: None,
                     time: 0.0,
                 });
@@ -1272,6 +1509,7 @@ impl Renderer {
                     warnings.extend(src.warnings.iter().map(|w| format!("{what}: {w}")));
                     let k = hash(&src.text);
                     r.programs.entry(k).or_insert(Entry {
+                        writes_aux: src.text.contains(SCENE_FOOTER_AUX),
                         src,
                         what,
                         state: State::Idle,
@@ -1476,6 +1714,15 @@ impl Renderer {
         } else {
             None
         };
+        // #177: the output copy, only while a sequence's outputs are read.
+        let aux_copy = if seqs.iter().any(|(_, s, _)| s.aux.any()) {
+            let src = Builder::new(dialect, "", &movie.root)
+                .builtin("output copy", AUX_COPY)
+                .map(|b| b.build());
+            add(self, "output copy".into(), src)
+        } else {
+            None
+        };
         errors.extend(tex_errors);
         warnings.dedup();
         self.warnings = warnings;
@@ -1521,7 +1768,9 @@ impl Renderer {
                     b.channels.iter().flatten().any(|c| {
                         matches!(
                             c.source,
-                            crate::movie::Source::Picture | crate::movie::Source::Comp { .. }
+                            crate::movie::Source::Picture
+                                | crate::movie::Source::Aux(_)
+                                | crate::movie::Source::Comp { .. }
                         )
                     })
                 });
@@ -1591,6 +1840,9 @@ impl Renderer {
         // Comp instance targets are sized per frame plan: an edit starts them over, so
         // instances of a removed or resized comp don't stay allocated.
         gone.append(&mut self.inst);
+        for mut a in std::mem::take(&mut self.inst_aux) {
+            free_aux(&self.gl, &mut a);
+        }
         for x in gone.into_iter().flatten() {
             unsafe {
                 self.gl.free_framebuffer(x.fbo);
@@ -1604,6 +1856,10 @@ impl Renderer {
             self.compile_now(c);
         }
         self.linear = linear;
+        self.aux_copy = aux_copy;
+        if let Some(a) = aux_copy {
+            self.compile_now(a);
+        }
         self.output = output;
         self.hdr = movie.linear_hdr;
         if let Some(o) = output {
@@ -2175,6 +2431,13 @@ impl Drop for Renderer {
                 all.extend(seq_targets(s).into_iter().map(Some));
             }
             all.extend(std::mem::take(&mut self.inst));
+            for a in std::mem::take(&mut self.inst_aux)
+                .into_iter()
+                .chain([self.blur_aux.take()])
+                .flatten()
+            {
+                all.extend(a.targets().map(Some));
+            }
             for f in &mut self.folds {
                 all.extend(f.targets().into_iter().map(Some));
             }
@@ -2211,7 +2474,7 @@ impl Drop for Renderer {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Which {
     A,
     B,
@@ -2266,6 +2529,12 @@ struct SeqTargets {
     input: Option<Target>,
     /// (shot, movie generation, outgoing shot's keys) of the frozen frame.
     freeze_key: Option<(usize, u64, ShotKeys)>,
+    /// Scene outputs (#177), only while the sequence's are read: beside `a`, `b` and
+    /// `freeze` (the scene writes them), and the picture track's (`@depth`).
+    aux_a: Option<AuxSet>,
+    aux_b: Option<AuxSet>,
+    aux_freeze: Option<AuxSet>,
+    aux_picture: Option<AuxSet>,
 }
 
 /// Every target of a sequence's scratch set (to delete).
@@ -2273,6 +2542,12 @@ fn seq_targets(s: SeqTargets) -> Vec<Target> {
     let mut all = vec![s.a, s.b, s.freeze, s.layer, s.picture, s.input];
     all.extend(s.work);
     all.extend(s.held);
+    for a in [s.aux_a, s.aux_b, s.aux_freeze, s.aux_picture]
+        .into_iter()
+        .flatten()
+    {
+        all.extend(a.targets().map(Some));
+    }
     all.into_iter().flatten().collect()
 }
 
@@ -2680,6 +2955,24 @@ impl GpuTimer {
 #[cfg(test)]
 mod header_tests {
     use super::*;
+
+    /// Comp pass keys (#177): every (output, channel) round-trips, none collides with
+    /// another or with the picture-track keys, and all are pass keys.
+    #[test]
+    fn comp_keys_round_trip() {
+        use crate::movie::AuxKind::{Depth, Velocity};
+        let mut seen = std::collections::HashSet::new();
+        for aux in [None, Some(Depth), Some(Velocity)] {
+            for n in 0..N_CHANNELS {
+                let k = comp_key(aux, n);
+                assert_eq!(comp_key_aux(k), aux, "channel {n}");
+                assert!(is_pass_key(k) && seen.insert(k));
+            }
+        }
+        for k in [DEPTH_TEX, VELOCITY_TEX] {
+            assert!(is_pass_key(k) && !seen.contains(&k) && comp_key_aux(k).is_none());
+        }
+    }
 
     /// `movie::HEADER_UNIFORMS` (films can't reuse them) names exactly the scene
     /// header's uniforms.

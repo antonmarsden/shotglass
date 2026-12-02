@@ -280,3 +280,74 @@ pub(super) fn matte_spec(
         invert,
     })
 }
+
+/// Which scene outputs (#177) each sequence's scenes write: what its own layers and
+/// buffers read (`@depth`, `@velocity`), what `@<comp>.depth` channels anywhere read of
+/// a comp, and, for a comp shown as a shot, whatever its user's sequence reads (a comp
+/// shot passes its comp's outputs through). Sets `Movie::aux` on the film and comps.
+pub(super) fn resolve_aux(film: &mut Movie) {
+    let own = |m: &Movie| {
+        let mut a = Aux::default();
+        let chans = m.layers.iter().flat_map(|l| l.channels.iter());
+        for c in chans
+            .chain(m.buffers.iter().flat_map(|b| b.channels.iter()))
+            .flatten()
+        {
+            if let Source::Aux(k) = c.source {
+                a.add(k);
+            }
+        }
+        a
+    };
+    let mut flags: Vec<Aux> = std::iter::once(own(film))
+        .chain(film.comps.iter().map(|c| own(&c.movie)))
+        .collect();
+    loop {
+        let mut changed = false;
+        for q in 0..flags.len() {
+            let m: &Movie = if q == 0 {
+                film
+            } else {
+                &film.comps[q - 1].movie
+            };
+            for c in m.all_channels() {
+                if let Source::Comp {
+                    index,
+                    aux: Some(k),
+                    ..
+                } = c.source
+                {
+                    changed |= flags[1 + index].add(k);
+                }
+            }
+            let f = flags[q];
+            for s in &m.shots {
+                if let Some(c) = s.comp {
+                    changed |= flags[1 + c].merge(f);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    film.aux = flags[0];
+    for (c, f) in film.comps.iter_mut().zip(&flags[1..]) {
+        c.movie.aux = *f;
+    }
+    // Outputs are read with nearest texels whatever `filter` says (interpolating
+    // across a silhouette invents depths that aren't there).
+    let mut warn = vec![];
+    for m in std::iter::once(&*film).chain(film.comps.iter().map(|c| &*c.movie)) {
+        for c in m.all_channels() {
+            if c.source.is_aux() && c.filter != Filter::Nearest {
+                warn.push(format!(
+                    "{}: filter is ignored; depth and velocity are always read with nearest \
+                     texels (#177)",
+                    c.label()
+                ));
+            }
+        }
+    }
+    film.warnings.extend(warn);
+}

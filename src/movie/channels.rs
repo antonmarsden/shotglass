@@ -593,6 +593,54 @@ pub(super) fn texture_spec(
                 }
                 Ok(None)
             }
+            ChannelSource::Aux(k) => {
+                if names.is_none() {
+                    bail!("{what}: \"{s}\" isn't a file; @ sources go in a shot's channels");
+                }
+                if on_layer.is_none() {
+                    bail!(
+                        "{what}: \"{s}\" is the picture track's {} (#177); only layers and \
+                         buffers read it (a shot's scene writes it with SG_{})",
+                        k.name(),
+                        k.name().to_uppercase()
+                    );
+                }
+                Ok(Some(Channel {
+                    source: Source::Aux(k),
+                    filter: Filter::Nearest,
+                    wrap: Wrap::Clamp,
+                    vflip: false,
+                    srgb: false,
+                    timing: Timing::default(),
+                }))
+            }
+            ChannelSource::CompAux(name, k) => {
+                if names.is_none() {
+                    bail!("{what}: \"{s}\" isn't a file; @ sources go in a shot's channels");
+                }
+                let Some(index) = comps.iter().position(|c| c == name) else {
+                    bail!(
+                        "{what}: \"{s}\": \"{name}\" isn't a comp; .{} reads a comp's {} \
+                         (@<comp>.{})",
+                        k.name(),
+                        k.name(),
+                        k.name()
+                    );
+                };
+                Ok(Some(Channel {
+                    source: Source::Comp {
+                        index,
+                        name: name.to_string(),
+                        time_offset: 0.0,
+                        aux: Some(k),
+                    },
+                    filter: Filter::Nearest,
+                    wrap: Wrap::Clamp,
+                    vflip: false,
+                    srgb: false,
+                    timing: Timing::default(),
+                }))
+            }
             ChannelSource::Output(out) => {
                 if names.is_none() {
                     bail!("{what}: \"{s}\" isn't a file; @ sources go in a shot's channels");
@@ -699,6 +747,7 @@ pub(super) fn texture_spec(
                             index,
                             name: out.to_string(),
                             time_offset: 0.0,
+                            aux: None,
                         },
                         filter: Filter::Linear,
                         wrap: Wrap::Clamp,

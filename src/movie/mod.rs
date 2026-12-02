@@ -516,6 +516,10 @@ pub const N_CHANNELS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ChannelSource<'a> {
     Empty,
+    /// `@depth` / `@velocity` (#177): the picture track's scene outputs.
+    Aux(AuxKind),
+    /// `@<comp>.depth` / `@<comp>.velocity` (#177): a comp instance's outputs.
+    CompAux(&'a str, AuxKind),
     Output(&'a str),
     Name(&'a str),
     Image(&'a str),
@@ -532,6 +536,14 @@ impl<'a> ChannelSource<'a> {
             return ChannelSource::Empty;
         }
         if let Some(out) = s.strip_prefix('@') {
+            if let Some(k) = AuxKind::parse(out) {
+                return ChannelSource::Aux(k);
+            }
+            if let Some((comp, k)) = out.rsplit_once('.')
+                && let Some(k) = AuxKind::parse(k)
+            {
+                return ChannelSource::CompAux(comp, k);
+            }
             return ChannelSource::Output(out);
         }
         if is_texture_name(s) {
@@ -1017,11 +1029,15 @@ pub enum Source {
     },
     /// `@<comp>` (#74): a comp from `[comps]` (`Movie::comps[index]`), rendered at the
     /// consumer's iTime plus `time_offset`, at the comp's `size` (or the output size).
+    /// With `aux` (#177, `@<comp>.depth`), that instance's depth or velocity instead.
     Comp {
         index: usize,
         name: String,
         time_offset: f32,
+        aux: Option<AuxKind>,
     },
+    /// `@depth` / `@velocity` on a layer or buffer (#177): the picture track's output.
+    Aux(AuxKind),
     /// `@<buffer>`, `@prev` or `{ source = "@<buffer>", frame = -k }` (#134): buffer
     /// `Movie::buffers[index]`'s state `back` frames ago (0: this frame's, after its
     /// step). Black while that buffer isn't active.
@@ -1033,16 +1049,78 @@ pub enum Source {
 }
 
 impl Source {
+    /// A scene output (#177): `@depth`/`@velocity` or `@<comp>.depth`/`.velocity`.
+    pub fn is_aux(&self) -> bool {
+        matches!(self, Source::Aux(_) | Source::Comp { aux: Some(_), .. })
+    }
+
     /// Another pass's picture (`@…`), not a texture.
     pub fn is_pass(&self) -> bool {
         matches!(
             self,
             Source::Input
                 | Source::Picture
+                | Source::Aux(_)
                 | Source::Layer { .. }
                 | Source::Comp { .. }
                 | Source::Buffer { .. }
         )
+    }
+}
+
+/// A scene output (#177) besides colour: depth (inverse view distance, R32F) or
+/// velocity (current minus previous position, picture heights per frame, RG16F).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuxKind {
+    Depth,
+    Velocity,
+}
+
+impl AuxKind {
+    pub fn parse(s: &str) -> Option<AuxKind> {
+        match s {
+            "depth" => Some(AuxKind::Depth),
+            "velocity" => Some(AuxKind::Velocity),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AuxKind::Depth => "depth",
+            AuxKind::Velocity => "velocity",
+        }
+    }
+}
+
+/// Which scene outputs (#177) something in a sequence reads, so its scenes write them
+/// (`Movie::aux`, decided at load). Nothing read = the old path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Aux {
+    pub depth: bool,
+    pub velocity: bool,
+}
+
+impl Aux {
+    pub fn any(self) -> bool {
+        self.depth || self.velocity
+    }
+
+    /// Add `k`; whether that changed anything.
+    pub fn add(&mut self, k: AuxKind) -> bool {
+        let f = match k {
+            AuxKind::Depth => &mut self.depth,
+            AuxKind::Velocity => &mut self.velocity,
+        };
+        !std::mem::replace(f, true)
+    }
+
+    /// Add everything in `o`; whether that changed anything.
+    pub fn merge(&mut self, o: Aux) -> bool {
+        let before = *self;
+        self.depth |= o.depth;
+        self.velocity |= o.velocity;
+        *self != before
     }
 }
 
@@ -1068,6 +1146,7 @@ impl Channel {
             Source::Frames(s) if s.video.is_some() => vec![&s.pattern],
             Source::Input
             | Source::Picture
+            | Source::Aux(_)
             | Source::Layer { .. }
             | Source::Comp { .. }
             | Source::Buffer { .. }
@@ -1097,6 +1176,7 @@ impl Channel {
         match &mut self.source {
             Source::Input
             | Source::Picture
+            | Source::Aux(_)
             | Source::Layer { .. }
             | Source::Comp { .. }
             | Source::Buffer { .. } => vec![],
@@ -1123,7 +1203,13 @@ impl Channel {
             Source::Input => "@input".to_string(),
             Source::Picture => "@picture".to_string(),
             Source::Layer { id, .. } => format!("@{id}"),
-            Source::Comp { name, .. } => format!("@{name}"),
+            Source::Comp {
+                name, aux: None, ..
+            } => format!("@{name}"),
+            Source::Comp {
+                name, aux: Some(k), ..
+            } => format!("@{name}.{}", k.name()),
+            Source::Aux(k) => format!("@{}", k.name()),
             Source::Buffer { id, back: 0, .. } => format!("@{id}"),
             Source::Buffer { id, back, .. } => format!("@{id} (frame -{back})"),
         }
@@ -1545,6 +1631,10 @@ pub struct Movie {
     /// `[comps]` (#74), in name order. Always empty in a comp's own movie: comps refer
     /// to the film's by index.
     pub comps: Vec<Comp>,
+    /// Scene outputs (#177) something reads in this sequence (its layers and buffers,
+    /// a comp shot's user, a `@<comp>.depth` channel), so its scenes write them.
+    /// Decided at load (`resolve_aux`); nothing = the old path.
+    pub aux: Aux,
     pub markers: Vec<Marker>,
     pub duration: f32,
     /// `shotglass = "…"` in the project: the engine contract range the film was made for.
@@ -1578,6 +1668,16 @@ pub enum At {
 }
 
 impl Movie {
+    /// Every channel of this sequence's shots, layers and buffers, in that order.
+    pub fn all_channels(&self) -> impl Iterator<Item = &Channel> {
+        self.shots
+            .iter()
+            .flat_map(|s| s.channels.iter())
+            .chain(self.layers.iter().flat_map(|l| l.channels.iter()))
+            .chain(self.buffers.iter().flat_map(|b| b.channels.iter()))
+            .flatten()
+    }
+
     /// Load `movie.toml` from a movie folder (or the path of the toml itself).
     pub fn load(path: &Path) -> Result<Movie> {
         let mut m = Movie::read(path)?;
@@ -2477,6 +2577,7 @@ impl Movie {
                     layers,
                     buffers,
                     comps: vec![],
+                    aux: Aux::default(),
                     markers: vec![],
                     duration,
                     shotglass: project.shotglass.clone(),
@@ -2522,6 +2623,7 @@ impl Movie {
             layers,
             buffers,
             comps,
+            aux: Aux::default(),
             markers: f
                 .markers
                 .into_iter()
@@ -2551,6 +2653,7 @@ impl Movie {
         check_comp_buffers(&movie, &movie.comps)?;
         check_buffer_memory(&movie)?;
         let mut movie = movie;
+        resolve_aux(&mut movie);
         let cold: Vec<String> = std::iter::once(("the film".to_string(), &movie))
             .chain(
                 movie

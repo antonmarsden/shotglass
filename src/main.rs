@@ -1354,6 +1354,7 @@ fn check_textures(m: &Movie, web: bool, deep: bool) -> Result<()> {
         let size = match &c.source {
             movie::Source::Input
             | movie::Source::Picture
+            | movie::Source::Aux(_)
             | movie::Source::Layer { .. }
             | movie::Source::Comp { .. }
             | movie::Source::Buffer { .. } => continue,
