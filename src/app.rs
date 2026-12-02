@@ -364,7 +364,7 @@ impl LiveReload {
 
 struct Player {
     path: PathBuf,
-    movie: Option<Movie>,
+    movie: Option<Arc<Movie>>,
     load_error: Option<String>,
     /// Errors assembling sources (missing files): the movie isn't switched.
     shader_errors: Vec<ShaderError>,
@@ -605,7 +605,7 @@ impl Player {
                     self.loop_film = looping;
                     self.loop_all = looping;
                 }
-                self.movie = Some(m);
+                self.movie = Some(Arc::new(m));
                 self.generation += 1;
                 self.perf.reset_render_timing();
                 self.sync_loop();

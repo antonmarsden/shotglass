@@ -13,13 +13,15 @@
 
 use super::{
     INPUT_TEX, ItemTimes, LAYER_TEX, PICTURE_TEX, Renderer, SeqClock, SeqPlan, SeqTargets,
-    ShotKeys, SubSample, Target, Which, hash,
+    ShotKeys, SubSample, Target, Which,
 };
 
 use crate::gfx::Tracked;
 use crate::gfx::glstate;
 use crate::movie::{Buffer, BufferFormat, Movie, Source};
 use eframe::glow::{self, HasContext};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 /// `ChanKey::tex` of a buffer read: `BUF_TEX - (b · 65 + back)`, `back` 0..=64.
 pub(super) const BUF_TEX: u64 = LAYER_TEX - 60000;
@@ -704,30 +706,31 @@ impl Renderer {
     /// and the buffer sizes are parts read from frame 0.
     fn fold_key(&self, film: &Movie, q: usize, out: (i32, i32)) -> (u64, Vec<(u64, u64)>) {
         let movie = super::seq_movie(film, q);
+        // Hashed in place (#215): no strings formatted on every advance and fill.
         let item = |k: ShotKeys| {
-            let mut s = format!("{}:{:?}", k.scene, k.trans);
+            let mut h = DefaultHasher::new();
+            (k.scene, k.trans).hash(&mut h);
             for c in k.channels.iter().flatten() {
-                s += &format!(",{}/{:?}", c.tex, c.footage);
+                (c.tex, c.footage).hash(&mut h);
             }
-            hash(&s)
+            h.finish()
         };
         let mut parts = vec![(self.folds[q].decl, 0)];
-        let mut sizes: String = movie
-            .buffers
-            .iter()
-            .map(|b| format!("{:?}", b.size.at(out)))
-            .collect();
+        let mut sizes = DefaultHasher::new();
+        for b in &movie.buffers {
+            b.size.at(out).hash(&mut sizes);
+        }
         if self.folds[q].reads_film {
             // The comps it can read (#138): their buffers' sizes follow the film output
             // when a comp has no `size`, so a resize changes what this fold reads.
             for (c, comp) in film.comps.iter().enumerate() {
                 let cout = super::seq_out(film, c + 1, self.fold_out);
                 for b in &comp.movie.buffers {
-                    sizes += &format!("{c}:{:?}", b.size.at(cout));
+                    (c, b.size.at(cout)).hash(&mut sizes);
                 }
             }
         }
-        parts.push((hash(&sizes), 0));
+        parts.push((sizes.finish(), 0));
         let own_bufs = self.buf_base[q]..self.buf_base[q] + movie.buffers.len();
         for (b, buf) in movie.buffers.iter().enumerate() {
             if let Some(k) = self.fold_pick(own_bufs.start + b) {
@@ -771,7 +774,9 @@ impl Renderer {
                 }
             }
         }
-        let key = hash(&format!("{parts:?}"));
+        let mut h = DefaultHasher::new();
+        parts.hash(&mut h);
+        let key = h.finish();
         (key, parts)
     }
 
