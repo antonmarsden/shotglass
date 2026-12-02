@@ -43,8 +43,8 @@ impl Renderer {
         // The film frame on screen picks each footage channel's source frame (#70); in a
         // comp, the comp's own frame. A frozen transition's outgoing shot shows the
         // frame where the transition starts.
-        let needed: Vec<(usize, u64, f32, bool)> = match at {
-            At::Shot { shot, local } => vec![(shot, n, local, false)],
+        let needed: SmallVec<[(usize, u64, f32, bool); 2]> = match at {
+            At::Shot { shot, local } => smallvec![(shot, n, local, false)],
             At::Transition {
                 from,
                 to,
@@ -61,11 +61,11 @@ impl Renderer {
                 } else {
                     (n, from_local)
                 };
-                vec![(from, from_n, from_local, freeze), (to, n, to_local, false)]
+                smallvec![(from, from_n, from_local, freeze), (to, n, to_local, false)]
             }
         };
-        let mut shots = vec![];
-        let mut chans = vec![];
+        let mut shots = SmallVec::new();
+        let mut chans = SmallVec::new();
         for &(i, n, local, frozen) in &needed {
             let k = self.usable(base + i, blocking, n)?;
             let shot = &m.shots[i];
@@ -106,19 +106,17 @@ impl Renderer {
         let (layers_here, step) = match self.plan_layers {
             Some((q, upto)) if q == seq => (
                 upto.map_or(vec![], |u| {
-                    m.layers_at(t)
-                        .into_iter()
-                        .filter(|(j, _)| *j <= u)
-                        .collect()
+                    let mut v = m.layers_at(t);
+                    v.retain(|(j, _)| *j <= u);
+                    v
                 }),
                 true,
             ),
             _ => (m.layers_at(t), false),
         };
-        let active: Vec<(usize, f32)> = layers_here
-            .into_iter()
-            .filter(|(j, _)| step || seq > 0 || !self.hidden.contains(&m.layers[*j].id))
-            .collect();
+        // Filtered in place (#215): no second Vec.
+        let mut active = layers_here;
+        active.retain(|(j, _)| step || seq > 0 || !self.hidden.contains(&m.layers[*j].id));
         let mut layers = vec![];
         for &(j, local) in &active {
             let k = self.usable(base + m.shots.len() + j, blocking, n)?;

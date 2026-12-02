@@ -2897,6 +2897,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "skrifa 0.50.0",
+ "smallvec",
  "tempfile",
  "toml",
  "toml_edit",

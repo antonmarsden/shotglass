@@ -685,7 +685,8 @@ impl Renderer {
                 .filter(|_| p.step.is_some())
                 .map(|b| &b.channels),
         );
-        let read: std::collections::HashSet<usize> = readers
+        // A short sorted list, not a HashSet per frame (#215).
+        let mut read: Vec<usize> = readers
             .flat_map(|c| c.iter().flatten())
             .filter_map(|c| match c.source {
                 crate::movie::Source::Layer { index, .. } => Some(index),
@@ -696,6 +697,8 @@ impl Renderer {
                 _ => None,
             }))
             .collect();
+        read.sort_unstable();
+        read.dedup();
         let full = (w as usize, h as usize);
         let picture = self.seqs[s].picture.as_ref().unwrap().tex;
         let mut held: Vec<(u64, (glow::Texture, usize, usize))> = vec![];
@@ -747,7 +750,11 @@ impl Renderer {
                         // when held, else full size with the layer in the corner (the
                         // composite then samples it the same way; the Apple Software
                         // Renderer differed by 1/255 at a render scale of 0.73).
-                        let (aw, ah) = if read.contains(&j) { (lw, lh) } else { (w, h) };
+                        let (aw, ah) = if read.binary_search(&j).is_ok() {
+                            (lw, lh)
+                        } else {
+                            (w, h)
+                        };
                         let b = &mut self.blur_layers[j];
                         b.used = true;
                         let hit = b.key == Some((k, (lw, lh)));
@@ -758,7 +765,7 @@ impl Renderer {
                         }
                         Which::Cached(j)
                     } else {
-                        let into = if read.contains(&j) {
+                        let into = if read.binary_search(&j).is_ok() {
                             ensure_target(&self.gl, &mut self.seqs[s].held[j], lw, lh, self.hdr);
                             Which::Held(j)
                         } else {
@@ -769,7 +776,7 @@ impl Renderer {
                     }
                 }
             };
-            if read.contains(&j) {
+            if read.binary_search(&j).is_ok() {
                 let t = self.target(into);
                 held.push((
                     LAYER_TEX - j as u64,
