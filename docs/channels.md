@@ -50,6 +50,8 @@ shotglass tells what an entry is from how it's written, the same way everywhere:
 | `"footage/surf.webm"` | a video: AV1 in WebM (see [Video](#video)); `.mp4`, `.m4v`, `.mov`, `.mkv`, `.avi` get the `shotglass conform` command that converts them |
 | `"@input"`, `"@picture"`, `"@title"` | on a [layer](layers.md#layers): another pass's picture |
 | `"@intro"` (a `[comps]` name) | a [comp](layers.md#comps)'s picture, at the reader's `iTime` |
+| `"@depth"`, `"@velocity"` | on a layer or buffer: the picture track's [depth or velocity](depth-velocity.md) |
+| `"@intro.depth"`, `"@intro.velocity"` | a comp's [depth or velocity](depth-velocity.md), at the reader's `iTime` |
 | `{ file = "…", … }` | an image with options |
 | `{ frames = "…", … }` | an image sequence with options |
 | `{ video = "…", … }` | a video with options |

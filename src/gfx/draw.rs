@@ -168,15 +168,16 @@ impl Renderer {
                 done = None;
                 break;
             }
-            if film_aux && step == 0 {
-                if let Some(a) = self.seqs[0].aux_picture.as_ref() {
-                    let size = a.depth.alloc;
-                    ensure_aux(&self.gl, &mut self.blur_aux, None, size);
-                    let fbo = self.blur_aux.as_ref().unwrap().velocity.fbo;
-                    self.cur = 0;
-                    self.aux_copy_into(Which::Picture, false, fbo, size);
-                    self.blur_aux_on = true;
-                }
+            if film_aux
+                && step == 0
+                && let Some(a) = self.seqs[0].aux_picture.as_ref()
+            {
+                let size = a.depth.alloc;
+                ensure_aux(&self.gl, &mut self.blur_aux, None, size);
+                let fbo = self.blur_aux.as_ref().unwrap().velocity.fbo;
+                self.cur = 0;
+                self.aux_copy_into(Which::Picture, false, fbo, size);
+                self.blur_aux_on = true;
             }
             let fresh = !self.accum.as_ref().is_some_and(|a| a.alloc == (w, h));
             if fresh {

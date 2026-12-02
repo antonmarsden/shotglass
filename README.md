@@ -91,6 +91,7 @@ The detailed user documentation lives in [`docs/`](docs/):
 - [Layers and blends](docs/layers.md): Layers over spans of the film, their opacity and scale, blend modes and reading other layers.
 - [Feedback buffers](docs/buffers.md): State kept from frame to frame (trails, echo, simulations), history, resets, and how seeking stays exact.
 - [Linear HDR](docs/hdr.md): `working = "linear-hdr"` and `output`: float working targets in linear light, so highlights brighter than white survive layers, comps and motion blur until one output transform the film names.
+- [Depth and velocity](docs/depth-velocity.md): `SG_DEPTH` / `SG_VELOCITY` in a scene and `@depth` / `@velocity` on layers and buffers, so fog, post depth of field and post motion blur can be built as layer passes.
 - [Motion blur](docs/motion-blur.md): `subframes` and `shutter` (film or shot): each exported frame the average of several renders of the whole frame, over a shutter for motion blur or at one time for lens effects, so footage, layers and comps blur with no shader changes.
 - [Sound](docs/sound.md): Music, per-shot sound and the mix pass, all synthesised on the GPU in GLSL.
 - [Audio files](docs/audio-files.md): WAV, FLAC, MP3, Ogg Vorbis and Ogg Opus files (`[audio]`) that sound shaders and the mix read sample by sample.

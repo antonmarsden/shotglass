@@ -1,6 +1,8 @@
 # Design: depth and velocity outputs (#177)
 
-Status: **proposal**. Part of the motion blur and depth of field epic (#183). Builds
+Status: **v1 implemented** (#177; v2, layers that write depth, is not). User docs:
+[../depth-velocity.md](../depth-velocity.md). Where the code forced a change, the
+section says so under "Implementation notes" at the end. Part of the motion blur and depth of field epic (#183). Builds
 on layers ([layers-compositing.md](layers-compositing.md)), motion blur
 ([motion-blur.md](motion-blur.md)) and linear HDR ([hdr.md](hdr.md)). The renderer
 work waits for #204 (explicit sample/reference clocks), which reshapes the same
@@ -255,3 +257,33 @@ them in user docs):
    fire at all for soft particles that don't reach full alpha.
 
 No open questions remain for v1.
+
+## Implementation notes (v1)
+
+What the code does where it differs from, or adds to, the design above:
+
+- **The picture track's outputs get their own target and one copy pass.** The design
+  said passing the outputs to layers costs nothing, binding "the picture's target".
+  But the scene is drawn into a scratch target at the render scale (only its corner
+  is used) and two transition sides, so there's no single texture layers can read
+  with `fragCoord / iResolution`. The scene draws its outputs beside its colour
+  (scratch targets `a`, `b`, `freeze`); an engine pass (the *output copy*, nearest
+  texels) then copies the chosen side's into a full-size pair beside the picture
+  track, which every layer and buffer binds. That's one extra pass per sequence draw
+  while outputs are read, plus one per comp instance whose outputs are read (several
+  instances of a comp share its scratch targets). The colour copy is unchanged, so
+  colour is bit-identical to a film without readers. A sequence whose outputs are
+  read always keeps its picture track in its picture target (even without layers).
+- **Both attachments come together.** When either output is read, both textures are
+  allocated (one framebuffer layout and one copy program); `SG_HAS_*` and the active
+  macro still follow what is read, and the other output keeps its default.
+- **Sub-frames: the nearest sample is drawn first.** Every sample's layers must read
+  the nearest sample's outputs, so with outputs read that sample renders first and its
+  outputs are copied aside for the rest. Accumulation order changes with it (float
+  sums differ in the last bits) only in films that read outputs.
+- **`@<comp>.depth` is a channel.** It reads a comp instance at the reader's time, as
+  `@<comp>` does; a comp shown as a layer isn't exposed separately (a channel naming
+  the same comp at the same time shares its instance).
+- The scene header's colour output now has `layout(location = 0)` in every program
+  (GLSL ES needs explicit locations once there are several outputs); harmless for the
+  old path, whose output is the same.
