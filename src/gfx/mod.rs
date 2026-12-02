@@ -321,7 +321,8 @@ impl std::fmt::Display for ShaderError {
 
 struct Program {
     prog: glow::Program,
-    locs: HashMap<String, glow::UniformLocation>,
+    /// Looked up by name on every draw (#215): a fast hasher, not SipHash.
+    locs: rustc_hash::FxHashMap<String, glow::UniformLocation>,
 }
 
 impl Program {
@@ -756,9 +757,10 @@ pub struct Renderer {
     audio_staging: Vec<GpuBuf>,
     /// Reused mix input textures (texture, rows), persistent path only.
     audio_inputs: [Option<(glow::Texture, usize)>; 2],
-    /// Audio files (#32) for sound shaders: (name, first sample, frames) in `audio_pack`,
-    /// one texture (with the key of its contents) bound on `AUDIO_FILE_UNIT` as `sg_audio`.
-    audio_files: Vec<(String, usize, usize)>,
+    /// Audio files (#32) for sound shaders: (offset uniform, length uniform, first
+    /// sample, frames) in `audio_pack`, one texture (with the key of its contents) bound
+    /// on `AUDIO_FILE_UNIT` as `sg_audio`. The names are formatted once (#215).
+    audio_files: Vec<(String, String, usize, usize)>,
     audio_pack: Option<(u64, glow::Texture)>,
     /// GL 4.4 / ARB_buffer_storage: buffers can stay mapped (and are, unless turned off).
     can_persist: bool,
@@ -880,6 +882,8 @@ pub struct Renderer {
     footage_failure: Option<String>,
     /// Evicted textures kept for reuse: ((w, h, srgb, mipmap), texture).
     spare: Vec<((usize, usize, bool, bool), glow::Texture)>,
+    /// `pump`'s texture order, kept to reuse its memory (#215).
+    tex_order: Vec<(u64, f32)>,
     /// Video frames' staging textures kept for reuse (#215): ((w, h), texture).
     stage_spare: Vec<((usize, usize), glow::Texture)>,
     /// The Y'CbCr → RGBA8 pass (#215), while the film has video footage.
@@ -1233,6 +1237,7 @@ impl Renderer {
                 footage_failure: None,
                 spare: vec![],
                 stage_spare: vec![],
+                tex_order: vec![],
                 ycbcr: None,
                 texture_ms: 0.0,
                 folds: vec![fold_state],
@@ -2103,14 +2108,15 @@ impl Renderer {
             }
         }
         let t_tex = std::time::Instant::now();
-        let mut tex_order = self.texture_order(movie, t, &comp_dist);
+        // Reused from pump to pump (#215).
+        let mut tex_order = std::mem::take(&mut self.tex_order);
+        tex_order.clear();
+        self.texture_order(movie, t, &comp_dist, &mut tex_order);
         let footage = !self.footage.is_empty();
         if footage {
-            tex_order.extend(self.footage_order(movie, t, &comp_dist));
-            tex_order.sort_by(|a, b| a.1.total_cmp(&b.1));
-            let mut seen = std::collections::HashSet::new();
-            tex_order.retain(|(k, _)| seen.insert(*k));
+            self.footage_order(movie, t, &comp_dist, &mut tex_order);
         }
+        nearest_first(&mut tex_order);
         self.pump_textures(&tex_order, background);
         // Footage turns over every film frame: keep it within the budget every pump.
         if footage {
@@ -2142,6 +2148,7 @@ impl Renderer {
                 self.evict_textures(&tex_order);
             }
         }
+        self.tex_order = tex_order;
     }
 
     /// Leave these layers out of the picture (the player's mute/solo). Their `@<id>`
@@ -2804,6 +2811,13 @@ unsafe fn set_anim(gl: &glow::Context, l: &glow::UniformLocation, a: &Anim, t: f
     }
 }
 
+/// Each texture once, at its smallest distance, nearest first (ties by key).
+fn nearest_first(v: &mut Vec<(u64, f32)>) {
+    v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    v.dedup_by_key(|e| e.0);
+    v.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+}
+
 fn hash(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2982,6 +2996,14 @@ impl GpuTimer {
 #[cfg(test)]
 mod header_tests {
     use super::*;
+
+    /// `pump`'s texture order (#215): each key once at its nearest distance, nearest first.
+    #[test]
+    fn nearest_first_keeps_each_texture_at_its_nearest() {
+        let mut v = vec![(3, 2.0), (1, 5.0), (3, 0.5), (2, 0.5), (1, 1.0), (2, 4.0)];
+        nearest_first(&mut v);
+        assert_eq!(v, vec![(2, 0.5), (3, 0.5), (1, 1.0)]);
+    }
 
     /// The video conversion pass (#215) passes the strict check at 330 and ES 3.00.
     #[test]

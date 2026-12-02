@@ -44,14 +44,15 @@ impl Renderer {
         (done, keys.len())
     }
 
-    /// Textures sorted by how soon the playhead needs them (seconds).
+    /// Append the textures with how soon the playhead needs them (seconds), unsorted
+    /// and with repeats: `pump` orders them (`nearest_first`).
     pub(super) fn texture_order(
         &self,
         movie: &Movie,
         t: f32,
         comp_dist: &[f32],
-    ) -> Vec<(u64, f32)> {
-        let mut v: Vec<(u64, f32)> = vec![];
+        v: &mut Vec<(u64, f32)>,
+    ) {
         for (i, shot) in movie.shots.iter().enumerate() {
             let Some(k) = self.wanted.get(i) else {
                 continue;
@@ -104,10 +105,6 @@ impl Renderer {
                     .map(|c| (c.tex, d)),
             );
         }
-        v.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let mut seen = std::collections::HashSet::new();
-        v.retain(|(k, _)| seen.insert(*k));
-        v
     }
 
     /// Texture housekeeping, never blocking: collect finished decodes, upload at most

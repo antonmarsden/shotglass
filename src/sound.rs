@@ -305,6 +305,8 @@ pub struct Soundtrack {
     chunks: HashMap<(u64, usize), Arc<Vec<f32>>>,
     /// Shared zero PCM for films without a music track.
     music_silence: Option<Chunk>,
+    /// The mix's effects bus, reused from block to block (#215).
+    mix_scratch: Vec<f32>,
     /// Names of tracks synthesised since the last call to `take_rendered`.
     rendered: Vec<String>,
     /// Blocks queued on the GPU by `stream`, keyed like `chunks`.
@@ -333,6 +335,7 @@ impl Soundtrack {
             chunk_size: chunk,
             chunks: HashMap::new(),
             music_silence: None,
+            mix_scratch: vec![],
             rendered: vec![],
             in_flight: HashMap::new(),
             stats: StreamStats::default(),
@@ -682,9 +685,15 @@ impl Soundtrack {
     fn store(&mut self, key: (u64, usize), job: InFlight, d: Vec<f32>) -> Arc<Vec<f32>> {
         self.rendered.push(job.name);
         let out = match job.place {
+            // The block is the chunk, padded with silence in place (#215): usually it
+            // covers the whole chunk and nothing is copied.
             Place::Track { lo, n, a } => {
-                let mut out = vec![0f32; n * 2];
-                out[(a - lo) * 2..(a - lo) * 2 + d.len()].copy_from_slice(&d);
+                let mut out = d;
+                let lead = (a - lo) * 2;
+                if lead > 0 {
+                    out.splice(0..0, std::iter::repeat_n(0.0, lead));
+                }
+                out.resize(n * 2, 0.0);
                 out
             }
             Place::Mix { volume } => finish_out(d, volume),
@@ -826,12 +835,15 @@ impl Soundtrack {
                     return Ok(None);
                 };
                 let mut o = Vec::with_capacity((hi - lo) * 2);
-                let mut sfx = Vec::with_capacity((hi - lo) * 2);
+                // The effects bus goes through a reused buffer (#215).
+                let mut sfx = std::mem::take(&mut self.mix_scratch);
+                sfx.clear();
                 self.append_range(&mut o, &music, lo, hi);
                 self.append_range(&mut sfx, &sfx_chunks, lo, hi);
                 for (a, b) in o.iter_mut().zip(&sfx) {
                     *a += b;
                 }
+                self.mix_scratch = sfx;
                 let d = Arc::new(finish_out(o, volume));
                 self.chunks.insert(key, d.clone());
                 Ok(Some(d))
