@@ -42,7 +42,12 @@ impl Renderer {
         let mut layout = vec![];
         let mut at = 0usize;
         for (name, _, data) in files {
-            layout.push((name.clone(), at, data.len() / 2));
+            layout.push((
+                format!("sg_audiooff_{name}"),
+                format!("sg_audiolen_{name}"),
+                at,
+                data.len() / 2,
+            ));
             at += data.len() / 2;
         }
         let key = hash(&format!(
@@ -198,11 +203,11 @@ impl Renderer {
                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                 gl.uniform_1_i32(Some(l), AUDIO_FILE_UNIT as i32);
                 bindings.file_unit = true;
-                for (name, off, frames) in &self.audio_files {
-                    if let Some(l) = prog.loc(&format!("sg_audiooff_{name}")) {
+                for (off_name, len_name, off, frames) in &self.audio_files {
+                    if let Some(l) = prog.loc(off_name) {
                         gl.uniform_1_i32(Some(l), *off as i32);
                     }
-                    if let Some(l) = prog.loc(&format!("sg_audiolen_{name}")) {
+                    if let Some(l) = prog.loc(len_name) {
                         gl.uniform_1_i32(Some(l), *frames as i32);
                     }
                 }

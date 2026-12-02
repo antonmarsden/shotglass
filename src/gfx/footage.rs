@@ -33,7 +33,8 @@ impl Renderer {
         movie: &Movie,
         t: f32,
         comp_dist: &[f32],
-    ) -> Vec<(u64, f32)> {
+        out: &mut Vec<(u64, f32)>,
+    ) {
         let n_now = film_frame(movie, t);
         let dt = movie.fps_den as f64 / movie.fps_num as f64;
         let n_shots = movie.shots.len();
@@ -73,21 +74,23 @@ impl Renderer {
             }
         }
         // Buffers (#134): a step reads its footage at the frame it steps, like a layer.
-        let buf_items = |m: &Movie, base: usize, tc: f32, n_c: u64, extra: f32| {
-            m.buffers
-                .iter()
-                .enumerate()
-                .filter_map(move |(b, x)| {
-                    let d = span_distance(m, x.start, x.end, tc);
-                    let from = if d == 0.0 {
-                        n_c
-                    } else {
-                        m.frame_at(x.start).max(0) as u64
-                    };
-                    (d <= FOOTAGE_HEADS).then_some((base + b, d + extra, from, None))
-                })
-                .collect::<Vec<_>>()
-        };
+        fn buf_items(
+            m: &Movie,
+            base: usize,
+            tc: f32,
+            n_c: u64,
+            extra: f32,
+        ) -> impl Iterator<Item = (usize, f32, u64, Option<u64>)> + '_ {
+            m.buffers.iter().enumerate().filter_map(move |(b, x)| {
+                let d = span_distance(m, x.start, x.end, tc);
+                let from = if d == 0.0 {
+                    n_c
+                } else {
+                    m.frame_at(x.start).max(0) as u64
+                };
+                (d <= FOOTAGE_HEADS).then_some((base + b, d + extra, from, None))
+            })
+        }
         if let Some(&base) = self.buf_base.first() {
             items.extend(buf_items(movie, base, t, n_now, 0.0));
         }
@@ -143,12 +146,11 @@ impl Renderer {
             .collect();
         if uses.is_empty() {
             self.footage_budget = self.upload_budget;
-            return vec![];
+            return;
         }
         let half = ((FOOTAGE_WINDOW / dt).ceil() as u64).max(crate::footage::MIN_FRAMES as u64);
         let share = self.texture_budget / 2 / uses.len();
         let mut on_screen = 0;
-        let mut out = vec![];
         for (fk, d, from, len) in uses {
             let Some(e) = self.footage.get(&fk) else {
                 continue;
@@ -159,13 +161,13 @@ impl Renderer {
                 .map_or(1, |(w, h)| crate::texture::frame_bytes(w, h, e.mipmap));
             let w = ((share / bytes) as u64).clamp(crate::footage::MIN_FRAMES as u64, half);
             let map = e.map;
-            let range: Vec<u64> = if let Some(len) = len {
-                (from..from + len).collect()
+            let range = if let Some(len) = len {
+                from..from + len
             } else if d == 0.0 {
                 on_screen += bytes;
-                (from.saturating_sub(FOOTAGE_BEHIND)..from + w).collect()
+                from.saturating_sub(FOOTAGE_BEHIND)..from + w
             } else {
-                (from..from + w.div_ceil(2).max(crate::footage::MIN_FRAMES as u64)).collect()
+                from..from + w.div_ceil(2).max(crate::footage::MIN_FRAMES as u64)
             };
             for m in range {
                 let Some(k) = map.source_frame(m) else {
@@ -185,7 +187,6 @@ impl Renderer {
         } else {
             self.upload_budget.max(2 * on_screen)
         };
-        out
     }
 
     /// The texture key of source frame `k` of footage `fk`, adding the frame to the

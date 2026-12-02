@@ -423,7 +423,7 @@ impl Renderer {
                 gl.free_program(p.prog);
                 return Err(src.explain(errors));
             }
-            let mut locs = HashMap::new();
+            let mut locs = rustc_hash::FxHashMap::default();
             let n = gl.get_active_uniforms(p.prog);
             for i in 0..n {
                 if let Some(u) = gl.get_active_uniform(p.prog, i) {
