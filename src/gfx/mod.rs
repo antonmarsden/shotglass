@@ -801,6 +801,9 @@ pub struct Renderer {
     pub blocking_texture_loads: usize,
     /// Scene passes drawn (shots and layers, every sequence), for tests (#185).
     pub scene_draws: usize,
+    /// Composite passes drawn (copies, transitions, layer composites, output copies),
+    /// for tests (#177: films without readers keep the old passes).
+    pub composite_passes: usize,
     /// Bands of rows uploaded (tests: an upload is spread over frames).
     pub texture_bands: usize,
     /// Resident texture memory before `pump` evicts unused textures.
@@ -1160,6 +1163,7 @@ impl Renderer {
                 decoder: None,
                 blocking_texture_loads: 0,
                 scene_draws: 0,
+                composite_passes: 0,
                 texture_bands: 0,
                 texture_budget: crate::texture::BUDGET,
                 upload_budget: UPLOAD_BUDGET,
@@ -1271,6 +1275,22 @@ impl Renderer {
             ]
             .map(|p| self.gl.get_parameter_i32(p))
         }
+    }
+
+    /// Scene output sets (#177) held: beside scene targets, pictures, comp instances
+    /// and a blurred frame's nearest sample, every sequence's (tests: none without
+    /// readers).
+    pub fn aux_sets(&self) -> usize {
+        let seq = |s: &SeqTargets| {
+            [&s.aux_a, &s.aux_b, &s.aux_freeze, &s.aux_picture]
+                .iter()
+                .filter(|a| a.is_some())
+                .count()
+        };
+        self.seqs.iter().map(seq).sum::<usize>()
+            + self.folds.iter().map(|f| f.aux_sets(seq)).sum::<usize>()
+            + self.inst_aux.iter().filter(|a| a.is_some()).count()
+            + self.blur_aux.is_some() as usize
     }
 
     /// Compiled (ready) programs currently held.

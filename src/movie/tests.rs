@@ -1653,7 +1653,8 @@ fn comps_parse() {
         Source::Comp {
             index: 1,
             name: "tv".into(),
-            time_offset: 2.0
+            time_offset: 2.0,
+            aux: None
         }
     );
     assert_eq!(ch.filter, Filter::Nearest);

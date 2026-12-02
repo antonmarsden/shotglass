@@ -882,6 +882,7 @@ impl Renderer {
                 ),
             )
         });
+        self.composite_passes += 1;
         let p = self.aux_copy.and_then(|k| self.prog(k));
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
@@ -1224,7 +1225,11 @@ impl Renderer {
                 t.fbo
             }
         };
-        let Some(p) = self.prog(prog) else { return };
+        if self.prog(prog).is_none() {
+            return;
+        }
+        self.composite_passes += 1;
+        let p = self.prog(prog).unwrap();
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(out));
             gl.viewport(0, 0, w, h);

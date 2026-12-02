@@ -341,6 +341,22 @@ fn layers_film() {
     );
 }
 
+/// Depth and velocity outputs (#177): tests/films/depth, a raymarched scene writing
+/// both, a depth-fog layer reading `@depth` and an inset showing `@velocity`, across a
+/// dissolve (the outputs switch from the outgoing shot to the incoming one at 0.5).
+#[test]
+fn depth_film() {
+    if skip() {
+        return;
+    }
+    golden_frames(
+        "depth",
+        &root().join("tests").join("films").join("depth"),
+        &["--count", COUNT],
+        &[],
+    );
+}
+
 /// Motion blur (#170): tests/films/motion-blur, every frame the mean of the whole
 /// frame over a centred 270° shutter (#186): a spinning bar, a dissolve into sliding
 /// dots, a hard cut (resampled after it) to a trailing comet-weighted shutter, and a

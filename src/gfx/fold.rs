@@ -210,6 +210,12 @@ impl Fold {
             || !self.stacks.is_empty()
     }
 
+    /// Scene output sets (#177) in the scratch sets, counted by `seq`.
+    pub(super) fn aux_sets(&self, seq: impl Fn(&SeqTargets) -> usize) -> usize {
+        self.pics.iter().map(|(_, s)| seq(s)).sum::<usize>()
+            + self.stacks.iter().map(|(_, s)| seq(s)).sum::<usize>()
+    }
+
     /// Forget every state (the cursor, a plan) and hand back every GL target to delete:
     /// its sequence has no buffers any more.
     pub(super) fn release(&mut self) -> Vec<Target> {
