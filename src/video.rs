@@ -229,9 +229,8 @@ impl Source {
         Ok(crate::texture::DecodedImage {
             width: p.width,
             height: p.height,
-            rgba: toodee::TooDeeOps::rows(&f)
-                .flat_map(|r| r.iter().flatten().copied())
-                .collect(),
+            // Top row first, like an image: the frame's buffer as bytes, no copy.
+            rgba: f.into_vec().into_flattened(),
             warnings: vec![],
             meta: [0.0; 4],
         })
@@ -426,8 +425,10 @@ pub fn to_rgba(p: &Planes, c: &Conversion, vflip: bool) -> crate::gfx::Frame {
             }
         }
         let row = if vflip { h - 1 - yy } else { yy };
+        let dst = &mut out[row];
+        let src = &p.y[yy * w..(yy + 1) * w];
         for x in 0..w {
-            let l = (f32::from(p.y[yy * w + x]) - y_off) / y_rng;
+            let l = (f32::from(src[x]) - y_off) / y_rng;
             let px = if mono {
                 let g = q8(l);
                 [g, g, g, 255]
@@ -437,7 +438,7 @@ pub fn to_rgba(p: &Planes, c: &Conversion, vflip: bool) -> crate::gfx::Frame {
                 let g = (l - kr * r - kb * b) / kg;
                 [q8(r), q8(g), q8(b), 255]
             };
-            out[(x, row)] = px;
+            dst[x] = px;
         }
     }
     out
