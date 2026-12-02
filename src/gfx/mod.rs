@@ -804,6 +804,9 @@ pub struct Renderer {
     /// Composite passes drawn (copies, transitions, layer composites, output copies),
     /// for tests (#177: films without readers keep the old passes).
     pub composite_passes: usize,
+    /// Scene draws (#177) whose program doesn't write the outputs its target holds
+    /// (a fallback version): drawn colour only, outputs cleared. For tests.
+    pub aux_fallback_clears: usize,
     /// Bands of rows uploaded (tests: an upload is spread over frames).
     pub texture_bands: usize,
     /// Resident texture memory before `pump` evicts unused textures.
@@ -1164,6 +1167,7 @@ impl Renderer {
                 blocking_texture_loads: 0,
                 scene_draws: 0,
                 composite_passes: 0,
+                aux_fallback_clears: 0,
                 texture_bands: 0,
                 texture_budget: crate::texture::BUDGET,
                 upload_budget: UPLOAD_BUDGET,

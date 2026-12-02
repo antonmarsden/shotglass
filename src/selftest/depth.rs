@@ -375,5 +375,43 @@ pub(super) fn depth_velocity_old_path(gl: &Gl, dir: &Path) -> Result<String> {
             r.aux_sets()
         );
     }
-    Ok("same passes, no output targets without readers".into())
+    // An edit that starts reading them: until the scene's new program (with outputs)
+    // is ready, the previous one stands in, and its outputs read the defaults, never
+    // undefined values.
+    let reads0 = movie(
+        &sub(dir, "reads0")?,
+        &format!(
+            "[[shot]]\nid=\"a\"\nscene=\"w.glsl\"\nduration=1\nuniforms.uD = 2.0\n\
+             uniforms.uV = [0.1, 0.0]\n{}",
+            pair_layer(2.0, [0.1, 0.0], 0.0, [0.0, 0.0])
+        ),
+    )?;
+    let mut r = renderer(gl, &plain)?;
+    r.set_readback(true);
+    shot(&mut r, &plain, at_shot(0, 0.5), 1.0)?;
+    r.set_movie(&reads0).map_err(|e| anyhow!("{e:?}"))?;
+    let mut stood_in = 0;
+    for _ in 0..200 {
+        let before = r.aux_fallback_clears;
+        if r.render(&reads0, W, H, &info(0.5, 1.0), false).is_some() {
+            let f = r.read_output().ok_or_else(|| anyhow!("no output"))?;
+            if r.aux_fallback_clears > before {
+                stood_in += 1;
+                all_px(
+                    "outputs while the old scene stands in (green: defaults)",
+                    &f,
+                    [0, 255, 0],
+                )?;
+            } else {
+                all_px("outputs once the new scene is ready (red)", &f, [255, 0, 0])?;
+                break;
+            }
+        }
+        r.pump(&reads0, 0.5, false);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Ok(format!(
+        "same passes, no output targets without readers; {stood_in} frame(s) with the old scene \
+         read the defaults"
+    ))
 }

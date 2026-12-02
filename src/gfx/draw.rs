@@ -1007,7 +1007,27 @@ impl Renderer {
         t.used = (sw, sh);
         let fbo = t.fbo;
         // #177: a scene whose outputs are read draws them beside its colour.
-        let fbo = self.scene_aux(into).map_or(fbo, |a| a.depth.fbo);
+        // A program without them (a previous version still standing in while the new
+        // one compiles) draws colour only, and its outputs are cleared to the defaults:
+        // unwritten attachments would be undefined.
+        let writes = self
+            .programs
+            .get(&keys.scene)
+            .is_some_and(|e| e.src.text.contains("sg_depth_out"));
+        let aux = self.scene_aux(into).map(|a| (a.depth.fbo, a.velocity.fbo));
+        if let (Some((_, only)), false) = (aux, writes) {
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(only));
+                gl.viewport(0, 0, sw, sh);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.aux_fallback_clears += 1;
+        }
+        let fbo = match aux {
+            Some((mrt, _)) if writes => mrt,
+            _ => fbo,
+        };
         let Some(p) = self.prog(keys.scene) else {
             // Failed with no working version: a shot shows black, a layer nothing.
             let a = if item.opacity.is_some() { 0.0 } else { 1.0 };
