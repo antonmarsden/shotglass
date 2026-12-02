@@ -1667,6 +1667,72 @@ pub(super) fn motion_blur_look_ahead(gl: &Gl, dir: &Path) -> Result<String> {
         1,
         0.0,
     )?;
+    // Explicit clocks (#204): a retimed comp nested in a retimed comp (comp time
+    // 2 × 1.5 = 3× film time, so the shutter spans several inner comp frames, and the
+    // inner comp loops). Every sample shows the inner comp frame of the reference time:
+    // at a film frame, at a still between frames, and across a loop film's seam.
+    write(
+        dir,
+        &[(
+            "outer.toml",
+            "[[shot]]\nid=\"o\"\nscene=\"grey.glsl\"\nduration=1\n\
+             [[layer]]\nid=\"i\"\ncomp=\"c\"\ntime_scale=2\n",
+        )],
+    )?;
+    let nested = |extra: &str| -> Result<Movie> {
+        movie(
+            dir,
+            &format!(
+                "{head}{extra}[comps]\nouter = \"outer.toml\"\n\
+                 c = {{ file = \"c.toml\", loop = true }}\n{shot}\
+                 [[layer]]\nid=\"l\"\ncomp=\"outer\"\ntime_scale=1.5\n"
+            ),
+        )
+    };
+    let at = |m: &Movie, blur: bool, info: FrameInfo| -> Result<Frame> {
+        let mut r = renderer(gl, m)?;
+        r.set_readback(true);
+        r.set_motion_blur(blur);
+        r.render(m, W, H, &info, true)
+            .ok_or_else(|| anyhow!("nothing rendered"))?;
+        r.read_output().ok_or_else(|| anyhow!("no output"))
+    };
+    let nm = nested("")?;
+    let lm = nested("loop = true\n")?;
+    if lm.blur_times(0)[0] < 0.5 {
+        bail!("the nested loop fixture's frame 0 should reach back over the seam");
+    }
+    let between = FrameInfo::at(&nm, nm.frame_time(10) + 0.4 / 30.0);
+    for (what, m, info) in [
+        ("frame 10", &nm, FrameInfo::frame(&nm, 10)),
+        ("a still between frames 10 and 11", &nm, between),
+        (
+            "loop film frame 0 (over the seam)",
+            &lm,
+            FrameInfo::frame(&lm, 0),
+        ),
+    ] {
+        let blurred = at(m, true, info)?;
+        let sharp = at(m, false, info)?;
+        expect_same(
+            &format!("a nested retimed comp at {what}: blurred vs sharp"),
+            &blurred,
+            &sharp,
+            1,
+            0.0,
+        )?;
+    }
+    // The still's own time (not frame 10's) picks the comp frame: 0.4 frame on at 3×
+    // is another inner frame.
+    if diff(
+        &at(&nm, false, between)?,
+        &at(&nm, false, FrameInfo::frame(&nm, 10))?,
+        8,
+    )
+    .1 < 0.001
+    {
+        bail!("the between-frame still should show another inner comp frame than frame 10");
+    }
     Ok(String::new())
 }
 
