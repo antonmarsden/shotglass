@@ -10,6 +10,7 @@ use crate::shader::{Assembled, Builder, Dialect, DriverGlsl, remap_log};
 use crate::texture::{DecodedImage, Filter, Wrap};
 use anyhow::{Result, anyhow};
 use eframe::glow::{self, HasContext};
+use smallvec::{SmallVec, smallvec};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2672,9 +2673,11 @@ struct SeqPlan {
     scaled: (i32, i32),
     /// Per needed shot: its keys, its film frame (footage), and the instance it shows
     /// if it's a comp shot.
-    shots: Vec<(ShotKeys, Option<usize>)>,
+    /// One or two (#215: inline, no allocation per frame).
+    shots: SmallVec<[(ShotKeys, Option<usize>); 2]>,
     /// Per item (needed shots, then active layers): `(channel pass key, instance)`.
-    chans: Vec<Vec<(u64, usize)>>,
+    /// Inline for a few items; an item without comp channels allocates nothing.
+    chans: SmallVec<[Vec<(u64, usize)>; 4]>,
     /// Active layers.
     layers: Vec<PlannedLayer>,
     over: Option<u64>,

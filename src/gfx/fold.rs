@@ -20,6 +20,7 @@ use crate::gfx::Tracked;
 use crate::gfx::glstate;
 use crate::movie::{Buffer, BufferFormat, Movie, Source};
 use eframe::glow::{self, HasContext};
+use smallvec::{SmallVec, smallvec};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -1303,7 +1304,8 @@ impl Renderer {
     ) -> bool {
         let movie = super::seq_movie(film, q);
         let bufs = &movie.buffers;
-        let mut todo: Vec<usize> = (0..bufs.len())
+        // Inline for a few buffers (#215): a step allocates nothing for its bookkeeping.
+        let mut todo: SmallVec<[usize; 4]> = (0..bufs.len())
             .filter(|&b| act(movie, &bufs[b], m) && m >= starts[b])
             .collect();
         todo.sort_by_key(|&b| (bufs[b].rank(), b));
@@ -1311,7 +1313,7 @@ impl Renderer {
             return true;
         }
         let Some(copy) = self.copy else { return false };
-        let mut keys = vec![];
+        let mut keys: SmallVec<[ShotKeys; 4]> = SmallVec::new();
         for &b in &todo {
             match self.usable(self.buf_base[q] + b, blocking, real(movie, m)) {
                 Some(k) => keys.push(k),
@@ -1397,7 +1399,7 @@ impl Renderer {
                 None => return false,
             }
         }
-        let mut chans = vec![];
+        let mut chans: SmallVec<[Vec<(u64, usize)>; 4]> = SmallVec::new();
         for &b in &todo {
             let buf = &bufs[b];
             let local = t - buf.start;
@@ -1452,7 +1454,7 @@ impl Renderer {
         // Resets first, for every buffer due: an earlier buffer reading a later one's
         // previous state on that buffer's reset frame then reads black, whichever path
         // reached the frame.
-        let mut init = vec![false; todo.len()];
+        let mut init: SmallVec<[bool; 4]> = smallvec![false; todo.len()];
         for (i, &b) in todo.iter().enumerate() {
             let buf = &bufs[b];
             let fresh = reset_v(movie, buf, m) == Some(m)
