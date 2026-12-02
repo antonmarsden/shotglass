@@ -7,6 +7,7 @@
 //! (`resample`, a windowed sinc in f64: deterministic) and uploads it once.
 
 use anyhow::{Context, Result, anyhow, bail};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -352,10 +353,27 @@ pub fn resample(src: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to {
         return src.to_vec();
     }
+    let frames = src.len() as u64 / 2;
+    let out = (frames * u64::from(to)).div_ceil(u64::from(from));
+    resample_range(src, 0, from, to, 0..out)
+}
+
+/// Resample an absolute output range using a decoded window starting at
+/// `src_start` in the original file. The window must include the filter's input
+/// on both sides of the requested frames, clipped to the file's bounds.
+fn resample_range(src: &[f32], src_start: u64, from: u32, to: u32, output: Range<u64>) -> Vec<f32> {
+    if output.is_empty() {
+        return Vec::new();
+    }
+    let out_n = (output.end - output.start) as usize;
+    if from == to {
+        let start = (output.start - src_start) as usize * 2;
+        return src[start..start + out_n * 2].to_vec();
+    }
     let n = src.len() / 2;
     let g = gcd(from as u64, to as u64);
     let (up, down) = (to as u64 / g, from as u64 / g);
-    let out_n = (n as u64 * up).div_ceil(down) as usize;
+    let out_start = output.start;
     // Cutoff relative to the input's Nyquist.
     let fc = 0.97 * (to as f64 / from as f64).min(1.0);
     let half = (ZEROS / fc).ceil() as i64;
@@ -387,37 +405,50 @@ pub fn resample(src: &[f32], from: u32, to: u32) -> Vec<f32> {
         .map_or(1, |n| n.get())
         .clamp(1, 16);
     let per = out_n.div_ceil(threads).max(4096);
-    std::thread::scope(|s| {
-        for (ci, part) in out.chunks_mut(per * 2).enumerate() {
-            let table = &table;
-            let taps = &taps;
-            s.spawn(move || {
-                let mut own;
-                for (k, o) in part.chunks_mut(2).enumerate() {
-                    let j = (ci * per + k) as u64;
-                    let pos = j * down;
-                    let (idx, p) = ((pos / up) as i64, pos % up);
-                    let t: &[f64] = match table {
-                        Some(t) => &t[p as usize],
-                        None => {
-                            own = taps(p);
-                            &own
-                        }
-                    };
-                    let (mut l, mut r) = (0f64, 0f64);
-                    for (i, w) in t.iter().enumerate() {
-                        let x = idx - half + 1 + i as i64;
-                        if x >= 0 && (x as usize) < n {
-                            l += w * src[x as usize * 2] as f64;
-                            r += w * src[x as usize * 2 + 1] as f64;
-                        }
-                    }
-                    o[0] = l as f32;
-                    o[1] = r as f32;
+    let render = |start: u64, part: &mut [f32]| {
+        // Divide before narrowing to a window-relative index. Absolute sample
+        // positions can exceed the range of a 64-bit product.
+        let pos = u128::from(start) * u128::from(down);
+        let mut idx = (pos / u128::from(up)) as i128 - i128::from(src_start);
+        let mut phase = (pos % u128::from(up)) as u64;
+        let (step, phase_step) = (i128::from(down / up), down % up);
+        let mut own;
+        for o in part.as_chunks_mut::<2>().0 {
+            let t: &[f64] = match &table {
+                Some(t) => &t[phase as usize],
+                None => {
+                    own = taps(phase);
+                    &own
                 }
-            });
+            };
+            let (mut l, mut r) = (0f64, 0f64);
+            for (i, w) in t.iter().enumerate() {
+                let x = idx - i128::from(half) + 1 + i as i128;
+                if x >= 0 && x < n as i128 {
+                    l += w * src[x as usize * 2] as f64;
+                    r += w * src[x as usize * 2 + 1] as f64;
+                }
+            }
+            o[0] = l as f32;
+            o[1] = r as f32;
+            idx += step;
+            phase += phase_step;
+            if phase >= up {
+                phase -= up;
+                idx += 1;
+            }
         }
-    });
+    };
+    if out_n <= per {
+        render(out_start, &mut out);
+    } else {
+        std::thread::scope(|s| {
+            for (ci, part) in out.chunks_mut(per * 2).enumerate() {
+                let render = &render;
+                s.spawn(move || render(out_start + (ci * per) as u64, part));
+            }
+        });
+    }
     out
 }
 
@@ -457,6 +488,91 @@ pub fn wav_bytes(rate: u32, channels: u16, samples: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resampling_decoded_windows_matches_the_whole_file_bit_for_bit() {
+        let src: Vec<f32> = (0..1400)
+            .map(|i| ((i * 59 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        for (from, to) in [
+            (44100, 48000),
+            (48000, 8000),
+            (44101, 48000),
+            (48000, 48000),
+        ] {
+            let whole = resample(&src, from, to);
+            let frames = whole.len() as u64 / 2;
+            for chunk in [19, 127] {
+                for start in (0..frames).step_by(chunk) {
+                    let end = (start + chunk as u64).min(frames);
+                    // Leave enough context for this test's largest filter (198 frames
+                    // on either side for 48 kHz → 8 kHz).
+                    let lo = (start * u64::from(from) / u64::from(to)).saturating_sub(200);
+                    let hi = (end * u64::from(from)).div_ceil(u64::from(to)) + 200;
+                    let hi = (hi as usize * 2).min(src.len());
+                    let actual =
+                        resample_range(&src[lo as usize * 2..hi], lo, from, to, start..end);
+                    let expected = &whole[start as usize * 2..end as usize * 2];
+                    assert!(
+                        actual
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .eq(expected.iter().map(|x| x.to_bits())),
+                        "{from} → {to} Hz, frames {start}..{end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resampling_preserves_phase_when_the_absolute_position_product_overflows_u64() {
+        let src: Vec<f32> = (0..600)
+            .map(|i| ((i * 59 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let (from, to) = (44100, 48000);
+        // 147 input frames and 160 output frames make a complete phase cycle.
+        let cycles = 1_u64 << 55;
+        let output_offset = 160 * cycles;
+        let input_offset = 147 * cycles;
+        let whole = resample(&src, from, to);
+        let actual = resample_range(
+            &src,
+            input_offset,
+            from,
+            to,
+            output_offset + 19..output_offset + 220,
+        );
+        assert!(
+            actual
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(whole[38..440].iter().map(|x| x.to_bits()))
+        );
+    }
+
+    #[test]
+    fn resampling_a_large_range_preserves_phase_at_worker_boundaries() {
+        let src: Vec<f32> = (0..20_000)
+            .map(|i| ((i * 59 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let (from, to) = (48000, 44100);
+        let whole = resample(&src, from, to);
+        let actual = resample_range(&src, 0, from, to, 71..9071);
+        assert!(
+            actual
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(whole[142..18142].iter().map(|x| x.to_bits()))
+        );
+    }
+
+    #[test]
+    fn resampling_an_empty_window_returns_no_samples() {
+        for (from, to) in [(44100, 48000), (48000, 48000)] {
+            assert!(resample_range(&[], 0, from, to, 12..12).is_empty());
+        }
+    }
 
     #[test]
     fn wav_mono_becomes_stereo() {
