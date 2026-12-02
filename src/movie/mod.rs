@@ -1732,6 +1732,10 @@ impl Movie {
     /// `audiofile::MAX_FRAMES` in all.
     fn load_audio(&mut self) -> Result<()> {
         self.load_audio_files()?;
+        if crate::sound::unread_files_bus(self) {
+            self.warnings
+                .push(crate::sound::UNREAD_FILES_WARNING.into());
+        }
         for name in crate::sound::unused_audio(self).unwrap_or_default() {
             self.warnings.push(format!(
                 "[audio] {name} isn't read by any sound shader (call audio_{name}(samp) in \

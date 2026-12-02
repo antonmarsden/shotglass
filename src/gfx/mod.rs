@@ -978,7 +978,7 @@ impl Drop for AudioFence {
 /// Restores the bindings used by submission, including on an early return.
 struct AudioSubmit<'a> {
     gl: &'a glow::Context,
-    input_tex: Vec<glow::Texture>,
+    input_tex: Vec<(u32, glow::Texture)>,
     /// The audio file texture is bound on `AUDIO_FILE_UNIT` (not owned).
     file_unit: bool,
 }
@@ -988,8 +988,8 @@ impl Drop for AudioSubmit<'_> {
         let gl = self.gl;
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            for (unit, tex) in self.input_tex.drain(..).enumerate() {
-                gl.active_texture(glow::TEXTURE0 + unit as u32);
+            for (unit, tex) in self.input_tex.drain(..) {
+                gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.free_texture(tex);
             }

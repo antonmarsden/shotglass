@@ -306,7 +306,7 @@ impl Renderer {
                         if let Some(l) = prog.loc(name) {
                             gl.uniform_1_i32(Some(l), unit_for(unit) as i32);
                         }
-                        bindings.input_tex.push(tex);
+                        bindings.input_tex.push((unit_for(unit) as u32, tex));
                     }
                 }
                 if let Some(l) = prog.loc("sg_len") {

@@ -3850,3 +3850,53 @@ fn placed_audio_parses_and_enables_sound() {
         assert!(parse(entry).is_err(), "{entry}");
     }
 }
+
+#[test]
+fn custom_mix_warns_when_placed_audio_is_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("placed.wav"),
+        crate::audiofile::wav_bytes(8000, 1, &[0.25; 8]),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("movie.toml"),
+        r#"[audio]
+clip = { file = "placed.wav", at = 0 }
+[sound]
+mix = "mix.glsl"
+[[shot]]
+id = "a"
+scene = "a.glsl"
+duration = 1
+"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("a.glsl"), "").unwrap();
+    let warns = |mix| {
+        std::fs::write(d.join("mix.glsl"), mix).unwrap();
+        Movie::load(d)
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("custom mix never reads files(samp)"))
+    };
+    assert!(warns(
+        "vec2 mainMix(int samp, float t) { /* files(samp) */ return sfx(samp); }"
+    ));
+    assert!(warns(
+        "// files(samp)\nvec2 mainMix(int samp, float t) { return sfx(samp); }"
+    ));
+    assert!(!warns(
+        "vec2 mainMix(int samp, float t) { return files /* bus */ (samp); }"
+    ));
+    std::fs::write(
+        d.join("bus.glsl"),
+        "vec2 from_bus(int s) { return files(s); }",
+    )
+    .unwrap();
+    assert!(!warns(
+        "#include \"bus.glsl\"\nvec2 mainMix(int samp, float t) { return from_bus(samp); }"
+    ));
+}

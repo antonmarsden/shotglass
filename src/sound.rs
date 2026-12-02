@@ -225,10 +225,54 @@ pub fn shot_sound_source(d: Dialect, m: &Movie, cues: &str, i: usize) -> anyhow:
         .build())
 }
 
+pub const UNREAD_FILES_WARNING: &str =
+    "[audio] placed tracks are silent because the custom mix never reads files(samp)";
+
+const FILES_HELPER: &str =
+    "uniform sampler2D sg_files;\nvec2 files(int samp) { return sg_fetch(sg_files, samp); }\n";
+
+/// Like the unused random-access check, inspect the assembled source so calls
+/// through includes count. Skip the generated declaration and comments.
+pub fn unread_files_bus(m: &Movie) -> bool {
+    let Some(path) = m
+        .mix
+        .as_ref()
+        .filter(|_| m.audio.iter().any(|a| a.at.is_some()))
+    else {
+        return false;
+    };
+    let Ok(source) = mix_source(Dialect::BASELINE, m, &m.cue_defines(), path) else {
+        return false;
+    };
+    let text = source.text.replacen(FILES_HELPER, "", 1);
+    let mut code = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find('/') {
+        code.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.split_once('\n').map_or("", |(_, tail)| tail);
+            code.push(' ');
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, tail)| tail);
+            code.push(' ');
+        } else {
+            code.push('/');
+            rest = &rest[1..];
+        }
+    }
+    code.push_str(rest);
+    !code.match_indices("files").any(|(i, word)| {
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        (i == 0 || !ident(code.as_bytes()[i - 1]))
+            && code[i + word.len()..].trim_start().starts_with('(')
+    })
+}
+
 /// The final mix shader (`mainMix`, reading `music()` and `sfx()`).
 pub fn mix_source(d: Dialect, m: &Movie, cues: &str, path: &Path) -> anyhow::Result<Assembled> {
     let files = if m.audio.iter().any(|a| a.at.is_some()) {
-        "uniform sampler2D sg_files;\nvec2 files(int samp) { return sg_fetch(sg_files, samp); }\n"
+        FILES_HELPER
     } else {
         ""
     };
@@ -319,6 +363,22 @@ struct FilesBus {
 
 type PendingFiles = ((u64, usize), mpsc::Receiver<Result<Vec<f32>, String>>);
 
+fn placed_start(at: f64, rate: u32, total: usize, wrap: bool) -> usize {
+    let rate_f64 = f64::from(rate);
+    let samples = (at * rate_f64).round();
+    if !wrap || total == 0 {
+        return samples as usize;
+    }
+    if samples < (1u64 << 53) as f64 {
+        return (samples as u64 % total as u64) as usize;
+    }
+    // Reduce integral seconds before multiplying by rate. The modulus here is
+    // an integer, so a fractional-second film period cannot amplify rounding error.
+    let seconds = at.trunc().rem_euclid(total as f64) as u128;
+    let fraction = (at.fract() * rate_f64).round() as u128;
+    ((seconds * u128::from(rate) + fraction) % total as u128) as usize
+}
+
 fn render_files(
     tracks: &[PlacedFile],
     lo: usize,
@@ -329,11 +389,7 @@ fn render_files(
 ) -> Result<Vec<f32>, String> {
     let mut mixed = vec![0.0; (hi - lo) * 2];
     for track in tracks {
-        let first = if wrap {
-            track.first % total
-        } else {
-            track.first
-        };
+        let first = track.first;
         let frames = track.source.frames_at(rate).min(total as u64) as usize;
         let end = first.saturating_add(frames);
         let head = (first, end.min(total), 0);
@@ -582,7 +638,7 @@ impl Soundtrack {
             };
             tracks.push(PlacedFile {
                 source,
-                first: (a.at.unwrap() * f64::from(sr)).round() as usize,
+                first: placed_start(a.at.unwrap(), sr, total, wrap),
                 gain: a.gain,
             });
         }
@@ -1360,6 +1416,18 @@ mod tests {
         }
         std::fs::write(d.join("movie.toml"), toml).unwrap();
         assert_eq!(audio_header(&Movie::load(d).unwrap()), "");
+    }
+
+    #[test]
+    fn loop_placement_reduces_large_offsets_before_narrowing() {
+        let at = (1u128 << 100) as f64;
+        let rate = 48000;
+        let total = 32123;
+        let expected = (((1u128 << 100) * u128::from(rate)) % total as u128) as usize;
+        assert_eq!(placed_start(at, rate, total, true), expected);
+        assert_eq!(placed_start(0.749999, rate, 36000, true), 0);
+        assert_eq!(placed_start(0.875, rate, 36000, true), 6000);
+        assert_eq!(placed_start(at, rate, total, false), usize::MAX);
     }
 
     #[test]

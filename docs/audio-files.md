@@ -93,7 +93,8 @@ score = { file = "music/score.flac", at = 12.0, gain = 0.8 }
 Placed tracks are summed on the CPU. The default soundtrack adds them to music
 and shot sounds. In a film with placed tracks and a custom mix, add
 `files(samp)` to `mainMix`. It uses the same lookback and 50 ms lookahead as
-`music(samp)` and `sfx(samp)`. In a loop, placement wraps around the seam,
+`music(samp)` and `sfx(samp)`. The player and `check` warn when the
+custom mix has no `files()` call. In a loop, placement wraps around the seam,
 the engine uses at most one period of each file, and mix reads wrap too.
 Outside a non-looping film's duration, placed audio is silent.
 
@@ -101,6 +102,7 @@ Placed files support the same codecs and channel layouts as the shader files
 above. They have no engine frame limit and only the mix's window reaches the GPU.
 On load, the engine writes decoded PCM to temporary storage (eight bytes per
 source frame), validates it, then reads and resamples windows as needed. Allow
-time and free temporary disk space for the first load of a long file. An accepted
-movie retains its snapshot through file edits. A broken replacement refuses
+time and free temporary disk space for the first load of a long file. The player
+loads on a background thread and keeps playing the last accepted movie while an
+edit is decoded. An accepted movie retains its snapshot through file edits. A broken replacement refuses
 the reload.

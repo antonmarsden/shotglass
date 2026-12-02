@@ -198,7 +198,9 @@ This retains the complete codec state for MP3, Vorbis and Opus and preserves the
 exact samples from a sequential whole-file decode. The cost is initial decode
 time and temporary disk use proportional to source duration. A weak cache
 reuses live snapshots by path and file stamp. Rejected edits leave the accepted
-movie's snapshot available.
+movie's snapshot available. The player runs `Movie::load` on a worker and applies
+the result on the UI thread. Edits arriving during a load coalesce into a fresh
+load before the player adopts a result.
 
 The soundtrack reads the input range spanned by the resampler's taps, derives
 its phase from the absolute output index, and caches the summed files chunks.

@@ -135,27 +135,18 @@ pub fn decode(bytes: &[u8]) -> Result<Pcm> {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(bytes);
     let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    check_format(bytes)?;
     let head = |m: &[u8]| bytes.starts_with(m);
     let (rate, channels, data) = if head(b"RIFF") {
         wav(bytes)?
-    } else if head(b"RIFX") || head(b"RF64") || head(b"BW64") {
-        bail!(
-            "a big-endian (RIFX) or 64-bit (RF64/BW64) WAV, which shotglass doesn't read: save \
-             it as a plain WAV or FLAC"
-        )
     } else if head(b"fLaC") {
         flac(bytes)?
     } else if head(b"OggS") {
         ogg(bytes)?
-    } else if is_adts(bytes) {
-        bail!(
-            "this looks like AAC, which shotglass doesn't read (it is still patent-licensed): \
-             convert it to FLAC, Ogg Opus or WAV"
-        )
     } else if nanomp3::detect(bytes) {
         mp3(bytes)?
     } else {
-        bail!("not a WAV, FLAC, MP3, Ogg Vorbis or Ogg Opus file")
+        bail!("{UNKNOWN_FORMAT}")
     };
     if rate == 0 {
         bail!("the file says its sample rate is 0");
@@ -208,6 +199,25 @@ fn wav(bytes: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
         }
     };
     Ok((s.sample_rate, s.channels, data))
+}
+
+const UNKNOWN_FORMAT: &str = "not a WAV, FLAC, MP3, Ogg Vorbis or Ogg Opus file";
+
+fn check_format(bytes: &[u8]) -> Result<()> {
+    if [b"RIFX", b"RF64", b"BW64"]
+        .iter()
+        .any(|tag| bytes.starts_with(*tag))
+    {
+        bail!(
+            "a big-endian (RIFX) or 64-bit (RF64/BW64) WAV, which shotglass doesn't read: save it as a plain WAV or FLAC"
+        );
+    }
+    if is_adts(bytes) {
+        bail!(
+            "this looks like AAC, which shotglass doesn't read (it is still patent-licensed): convert it to FLAC, Ogg Opus or WAV"
+        );
+    }
+    Ok(())
 }
 
 /// An AAC ADTS stream: MPEG sync with layer bits 00 (MPEG audio's are 01..11).

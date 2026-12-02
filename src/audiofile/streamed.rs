@@ -103,8 +103,9 @@ impl Streamed {
 }
 
 fn decode_to_disk(mut input: BufReader<File>, out: &mut impl Write) -> Result<(u32, u64)> {
-    let mut head = [0; 4];
-    input.read_exact(&mut head)?;
+    let mut head = Vec::with_capacity(4);
+    input.by_ref().take(4).read_to_end(&mut head)?;
+    check_format(&head)?;
     input.rewind()?;
     let mut emit = |samples: &[f32], channels: usize| -> Result<()> {
         ensure_channels(channels)?;
@@ -119,7 +120,7 @@ fn decode_to_disk(mut input: BufReader<File>, out: &mut impl Write) -> Result<(u
         }
         Ok(())
     };
-    let (rate, frames) = match &head {
+    let (rate, frames) = match head.as_slice() {
         b"RIFF" => {
             let r = hound::WavReader::new(input)?;
             let spec = r.spec();
@@ -151,8 +152,10 @@ fn decode_to_disk(mut input: BufReader<File>, out: &mut impl Write) -> Result<(u
                 info.channels as usize,
                 &mut emit,
             )?;
-            if info.samples.is_some_and(|expected| expected != n) {
-                bail!("FLAC ended after {n} frames, before its declared length");
+            if let Some(expected) = info.samples
+                && expected != n
+            {
+                bail!("FLAC decoded {n} frames but declares {expected}");
             }
             (info.sample_rate, n)
         }
@@ -203,7 +206,7 @@ fn decode_to_disk(mut input: BufReader<File>, out: &mut impl Write) -> Result<(u
             }
             (rate, n)
         }
-        _ => bail!("not a supported WAV, FLAC, MP3, Ogg Vorbis or Ogg Opus file"),
+        _ => bail!("{UNKNOWN_FORMAT}"),
     };
     if rate == 0 {
         bail!("the file says its sample rate is 0");
@@ -286,6 +289,37 @@ mod tests {
             assert!(stream.read(rate, end..end).unwrap().is_empty());
         }
         assert!(stream.read(0, 0..1).is_err());
+    }
+
+    #[test]
+    fn placed_format_errors_match_random_access() {
+        for bytes in [b"RIFX".as_slice(), b"RF64", b"BW64", b"\xff\xf1", b"?", b""] {
+            let mut input = tempfile::tempfile().unwrap();
+            input.write_all(bytes).unwrap();
+            input.rewind().unwrap();
+            let placed = decode_to_disk(BufReader::new(input), &mut Vec::new()).unwrap_err();
+            assert_eq!(placed.to_string(), decode(bytes).unwrap_err().to_string());
+        }
+    }
+
+    #[test]
+    fn placed_flac_reports_both_directions_of_length_mismatch() {
+        let source = include_bytes!("../../tests/audio/pluck.flac");
+        for declared in [1u64, 10000] {
+            let mut bytes = source.to_vec();
+            // STREAMINFO packs the sample count into the low 36 bits.
+            let format = u64::from_be_bytes(bytes[18..26].try_into().unwrap());
+            let format = (format & !((1u64 << 36) - 1)) | declared;
+            bytes[18..26].copy_from_slice(&format.to_be_bytes());
+            let mut input = tempfile::tempfile().unwrap();
+            input.write_all(&bytes).unwrap();
+            input.rewind().unwrap();
+            let error = decode_to_disk(BufReader::new(input), &mut Vec::new()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("FLAC decoded 8820 frames but declares {declared}")
+            );
+        }
     }
 
     #[test]

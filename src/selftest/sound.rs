@@ -662,6 +662,7 @@ duration = 0.75
             compare(&render_sound(gl, &m, chunk)?, &bus)?;
         }
         let mut r = Renderer::new(gl.clone())?;
+        r.set_persistent_buffers(false);
         let mut st = Soundtrack::with_chunk(7919);
         st.set_movie(&mut r, &m, sr).map_err(|e| anyhow!("{e:?}"))?;
         let mut chunks = vec![None; st.total_chunks()];
