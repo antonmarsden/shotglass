@@ -194,6 +194,7 @@ impl Renderer {
             .chain(self.over_matte)
             .chain(self.linear.into_iter().flat_map(|(a, b)| [a, b]))
             .chain(self.output)
+            .chain(self.aux_copy)
             .collect();
         for k in self.wanted.iter().chain(self.fallback.values()) {
             keep.insert(k.scene);
@@ -271,6 +272,7 @@ impl Renderer {
                     && Some(*k) != self.over_matte
                     && !self.linear.is_some_and(|(a, b)| *k == a || *k == b)
                     && Some(*k) != self.output
+                    && Some(*k) != self.aux_copy
                     && !self
                         .fallback
                         .values()

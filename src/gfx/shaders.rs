@@ -8,11 +8,20 @@ pub fn scene_source(dialect: Dialect, shot: &Shot, cues: &str, movie: &Movie) ->
     for (name, a) in &shot.uniforms {
         header += &format!("uniform {} {name};\n", a.glsl_type());
     }
+    // #177: outputs only where something in the sequence reads them.
+    if movie.aux.any() {
+        header += &aux_header(movie.aux);
+    }
     header += cues;
+    let footer = if movie.aux.any() {
+        SCENE_FOOTER_AUX
+    } else {
+        SCENE_FOOTER
+    };
     Ok(Builder::new(dialect, &header, &movie.root)
         .libraries(&movie.libraries)
         .file(&shot.scene)?
-        .footer(SCENE_FOOTER)
+        .footer(footer)
         .build())
 }
 

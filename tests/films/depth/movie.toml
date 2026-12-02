@@ -1,0 +1,31 @@
+# Golden-image film for depth and velocity outputs (#177): a raymarched row of spheres
+# on a checker floor, the camera trucking right, then (through a dissolve: outputs
+# switch at half way) trucking left over a second set. The scene writes SG_DEPTH (the
+# ray distance) and SG_VELOCITY (projected analytically with the camera one frame
+# back). A film-local fog layer reads @depth, and a small inset layer shows @velocity.
+# No kit GLSL and no trig, so the golden only moves when the engine does.
+title = "depth"
+fps = 30
+
+[[shot]]
+id = "right"
+scene = "scenes/spheres.glsl"
+duration = 1.5
+uniforms.uSpeed = 1.5
+
+[[shot]]
+id = "left"
+scene = "scenes/spheres.glsl"
+duration = 1.5
+transition = { type = "fx/mix.glsl", duration = 0.6 }
+uniforms.uSpeed = -2.0
+
+[[layer]]
+id = "fog"
+scene = "layers/fog.glsl"
+channels = ["@input", "@depth"]
+
+[[layer]]
+id = "vectors"
+scene = "layers/vectors.glsl"
+channels = ["@velocity"]
