@@ -37,6 +37,8 @@ pub use shaders::{
 /// The engine's own pass that shows one shot unchanged (`transition_source(.., "copy", ..)`).
 /// Not a transition films can name: their transitions come from libraries or files.
 const COPY: &str = include_str!("../glsl/copy.glsl");
+/// Video frames' Y'CbCr → RGBA8 pass (#215).
+const YCBCR: &str = include_str!("../glsl/ycbcr.glsl");
 /// The engine's layer composite: premultiplied source-over (#69).
 const OVER: &str = include_str!("../glsl/over.glsl");
 /// Sub-frame accumulation in linear light (#179): decode each sample, encode the mean.
@@ -553,6 +555,9 @@ enum TexState {
         tex: glow::Texture,
         img: DecodedImage,
         row: usize,
+        /// A video frame's planes go here first (R16UI), then the conversion pass
+        /// draws `tex` from them (#215).
+        stage: Option<glow::Texture>,
     },
     /// Every band and the mipmaps are submitted (GL runs commands in order, so a draw
     /// issued now sees them: nothing to wait for).
@@ -875,6 +880,10 @@ pub struct Renderer {
     footage_failure: Option<String>,
     /// Evicted textures kept for reuse: ((w, h, srgb, mipmap), texture).
     spare: Vec<((usize, usize, bool, bool), glow::Texture)>,
+    /// Video frames' staging textures kept for reuse (#215): ((w, h), texture).
+    stage_spare: Vec<((usize, usize), glow::Texture)>,
+    /// The Y'CbCr → RGBA8 pass (#215), while the film has video footage.
+    ycbcr: Option<u64>,
     /// Feedback buffers (#134): rings, cursor, checkpoints (`fold.rs`), one fold per
     /// sequence (`[0]` the film's, `[1 + c]` comp c's, #138).
     folds: Vec<fold::Fold>,
@@ -1223,6 +1232,8 @@ impl Renderer {
                 texture_creates: 0,
                 footage_failure: None,
                 spare: vec![],
+                stage_spare: vec![],
+                ycbcr: None,
                 texture_ms: 0.0,
                 folds: vec![fold_state],
                 buf_base: vec![0],
@@ -1723,6 +1734,15 @@ impl Renderer {
         } else {
             None
         };
+        // #215: video frames convert on the GPU, only while the film has video.
+        let ycbcr = if self.footage.values().any(|e| e.scan.video.is_some()) {
+            let src = Builder::new(dialect, "", &movie.root)
+                .builtin("video conversion", YCBCR)
+                .map(|b| b.build());
+            add(self, "video conversion".into(), src)
+        } else {
+            None
+        };
         errors.extend(tex_errors);
         warnings.dedup();
         self.warnings = warnings;
@@ -1859,6 +1879,10 @@ impl Renderer {
         self.aux_copy = aux_copy;
         if let Some(a) = aux_copy {
             self.compile_now(a);
+        }
+        self.ycbcr = ycbcr;
+        if let Some(y) = ycbcr {
+            self.compile_now(y);
         }
         self.output = output;
         self.hdr = movie.linear_hdr;
@@ -2451,6 +2475,9 @@ impl Drop for Renderer {
             for (_, t) in std::mem::take(&mut self.spare) {
                 self.gl.free_texture(t);
             }
+            for (_, t) in std::mem::take(&mut self.stage_spare) {
+                self.gl.free_texture(t);
+            }
             for (_, s) in std::mem::take(&mut self.samplers) {
                 self.gl.free_sampler(s);
             }
@@ -2955,6 +2982,22 @@ impl GpuTimer {
 #[cfg(test)]
 mod header_tests {
     use super::*;
+
+    /// The video conversion pass (#215) passes the strict check at 330 and ES 3.00.
+    #[test]
+    fn ycbcr_pass_is_strictly_valid() {
+        if !crate::validate::AVAILABLE {
+            return;
+        }
+        for d in [Dialect::BASELINE, Dialect::WEB] {
+            let src = Builder::new(d, "", std::path::Path::new("."))
+                .builtin("video conversion", YCBCR)
+                .unwrap()
+                .build();
+            let res = crate::validate::validate(&src, crate::validate::Stage::Fragment);
+            assert!(res.is_ok(), "{d}: {res:?}");
+        }
+    }
 
     /// Comp pass keys (#177): every (output, channel) round-trips, none collides with
     /// another or with the picture-track keys, and all are pass keys.

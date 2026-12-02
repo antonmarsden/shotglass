@@ -297,6 +297,10 @@ const CHECKS: &[Check] = &[
         run: video_play_matches_seeks,
     },
     Check {
+        name: "video: frames convert on the GPU as the CPU reference does, in bands",
+        run: video_gpu_conversion,
+    },
+    Check {
         name: "buffers: every path agrees (forward, checkpoint, seeks, cold stills), bit for bit",
         run: buffers_agree,
     },

@@ -218,25 +218,70 @@ impl Renderer {
             return budget;
         }
         let (srgb, mipmap, label) = (e.srgb, e.mipmap, e.label.clone());
-        let (tex, img, row) = match std::mem::replace(&mut e.state, TexState::Idle) {
-            TexState::Decoded(img) => match self.begin_upload(&img, srgb, mipmap, &label) {
-                Ok(tex) => (tex, img, 0),
-                Err(m) => {
-                    self.textures.get_mut(&k).unwrap().state = TexState::Failed(m);
-                    return budget;
+        let (tex, img, row, stage) = match std::mem::replace(&mut e.state, TexState::Idle) {
+            TexState::Decoded(img) => {
+                let begun = self
+                    .begin_upload(&img, srgb, mipmap, &label)
+                    .and_then(|tex| {
+                        match img
+                            .ycbcr
+                            .as_deref()
+                            .map(|y| self.begin_stage(&y.planes, &label))
+                        {
+                            None => Ok((tex, None)),
+                            Some(Ok(s)) => Ok((tex, Some(s))),
+                            Some(Err(m)) => {
+                                unsafe { self.gl.free_texture(tex) };
+                                Err(m)
+                            }
+                        }
+                    });
+                match begun {
+                    Ok((tex, stage)) => (tex, img, 0, stage),
+                    Err(m) => {
+                        self.textures.get_mut(&k).unwrap().state = TexState::Failed(m);
+                        return budget;
+                    }
                 }
-            },
-            TexState::Uploading { tex, img, row } => (tex, img, row),
+            }
+            TexState::Uploading {
+                tex,
+                img,
+                row,
+                stage,
+            } => (tex, img, row, stage),
             other => {
                 self.textures.get_mut(&k).unwrap().state = other;
                 return budget;
             }
         };
-        let row_bytes = img.width * 4;
-        let rows = (budget / row_bytes).clamp(1, img.height - row);
-        self.upload_rows(tex, &img, row, rows, mipmap);
+        // A video frame (#215) uploads its planes' rows (Y', then Cb + Cr), then converts.
+        let (total, row_bytes) = match (&img.ycbcr, stage) {
+            (Some(y), Some(_)) => {
+                let (w, cw, ch) = stage_dims(&y.planes);
+                (y.planes.height + ch, w.max(2 * cw) * 2)
+            }
+            _ => (img.height, img.width * 4),
+        };
+        let rows = (budget / row_bytes).clamp(1, total - row);
+        match (&img.ycbcr, stage) {
+            (Some(y), Some(s)) => {
+                self.upload_plane_rows(s, &y.planes, row, rows);
+                if row + rows == total {
+                    let done = self.convert_ycbcr(s, tex, y, mipmap);
+                    self.recycle_stage(&y.planes, s);
+                    if let Err(m) = done {
+                        unsafe { self.gl.free_texture(tex) };
+                        self.textures.get_mut(&k).unwrap().state =
+                            TexState::Failed(format!("{label}: {m}"));
+                        return budget.saturating_sub(rows * row_bytes);
+                    }
+                }
+            }
+            _ => self.upload_rows(tex, &img, row, rows, mipmap),
+        }
         let row = row + rows;
-        let state = if row == img.height {
+        let state = if row == total {
             TexState::Ready {
                 tex,
                 w: img.width,
@@ -245,7 +290,12 @@ impl Renderer {
                 meta: img.meta,
             }
         } else {
-            TexState::Uploading { tex, img, row }
+            TexState::Uploading {
+                tex,
+                img,
+                row,
+                stage,
+            }
         };
         self.textures.get_mut(&k).unwrap().state = state;
         budget.saturating_sub(rows * row_bytes)
@@ -484,8 +534,219 @@ impl Renderer {
     }
 
     pub(super) fn delete_texture_state(&self, s: TexState) {
-        if let TexState::Ready { tex, .. } | TexState::Uploading { tex, .. } = s {
+        match s {
+            TexState::Ready { tex, .. } => unsafe { self.gl.free_texture(tex) },
+            TexState::Uploading { tex, stage, .. } => unsafe {
+                self.gl.free_texture(tex);
+                if let Some(s) = stage {
+                    self.gl.free_texture(s);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// A staging texture (R16UI) for a video frame's planes (#215): a spare one of
+    /// that size, or a new one.
+    fn begin_stage(
+        &mut self,
+        p: &crate::video::Planes,
+        label: &str,
+    ) -> std::result::Result<glow::Texture, String> {
+        let (sw, sh) = stage_size(p);
+        if sw > self.max_texture_size || sh > self.max_texture_size {
+            return Err(format!(
+                "{label}: its planes ({sw}×{sh}) are larger than this GPU's limit of {} \
+                 (GL_MAX_TEXTURE_SIZE)",
+                self.max_texture_size
+            ));
+        }
+        if let Some(i) = self.stage_spare.iter().position(|(k, _)| *k == (sw, sh)) {
+            return Ok(self.stage_spare.swap_remove(i).1);
+        }
+        let gl = &self.gl;
+        unsafe {
+            let tex = gl.new_texture()?;
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::R16UI as i32,
+                sw as i32,
+                sh as i32,
+                0,
+                glow::RED_INTEGER,
+                glow::UNSIGNED_SHORT,
+                glow::PixelUnpackData::Slice(None),
+            );
+            for p in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, p, glow::NEAREST as i32);
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            Ok(tex)
+        }
+    }
+
+    fn recycle_stage(&mut self, p: &crate::video::Planes, tex: glow::Texture) {
+        if self.stage_spare.len() < STAGE_SPARES {
+            self.stage_spare.push((stage_size(p), tex));
+        } else {
             unsafe { self.gl.free_texture(tex) };
         }
     }
+
+    /// Submit plane rows `row .. row + rows`: rows below the frame's height are Y'
+    /// rows; after them, each row is a chroma row (Cb at x 0, Cr at x cw).
+    fn upload_plane_rows(
+        &mut self,
+        tex: glow::Texture,
+        p: &crate::video::Planes,
+        row: usize,
+        rows: usize,
+    ) {
+        let gl = &self.gl;
+        let (w, h) = (p.width, p.height);
+        let (_, cw, _) = stage_dims(p);
+        let put = |x: usize, y: usize, width: usize, n: usize, data: &[u16]| unsafe {
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                x as i32,
+                y as i32,
+                width as i32,
+                n as i32,
+                glow::RED_INTEGER,
+                glow::UNSIGNED_SHORT,
+                glow::PixelUnpackData::Slice(Some(u16_bytes(data))),
+            );
+        };
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 2);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+        }
+        let end = row + rows;
+        if row < h {
+            let (a, b) = (row, end.min(h));
+            put(0, a, w, b - a, &p.y[a * w..b * w]);
+        }
+        if end > h && !p.u.is_empty() {
+            let (a, b) = (row.max(h) - h, end - h);
+            put(0, h + a, cw, b - a, &p.u[a * cw..b * cw]);
+            put(cw, h + a, cw, b - a, &p.v[a * cw..b * cw]);
+        }
+        unsafe {
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        self.texture_bands += 1;
+    }
+
+    /// Draw `tex` (the frame's RGBA8 texture) from the planes in `stage`, then its
+    /// mipmaps. GL orders this after the plane uploads and before later draws.
+    fn convert_ycbcr(
+        &mut self,
+        stage: glow::Texture,
+        tex: glow::Texture,
+        y: &crate::video::YcbcrImage,
+        mipmap: bool,
+    ) -> std::result::Result<(), String> {
+        let Some(p) = self.ycbcr.and_then(|k| self.prog(k)) else {
+            return Err("the video conversion pass isn't compiled".into());
+        };
+        let planes = &y.planes;
+        let (w, cw, ch) = stage_dims(planes);
+        let (range, k) = y.conversion.constants(planes.bits);
+        let half = |s: crate::video::Siting| i32::from(s == crate::video::Siting::Half);
+        let gl = &self.gl;
+        unsafe {
+            let fbo = gl.new_framebuffer()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            gl.viewport(0, 0, w as i32, planes.height as i32);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.use_program(Some(p.prog));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(stage));
+            gl.bind_sampler(0, None);
+            let set_i2 = |n: &str, a: i32, b: i32| {
+                if let Some(l) = p.loc(n) {
+                    gl.uniform_2_i32(Some(l), a, b);
+                }
+            };
+            if let Some(l) = p.loc("sg_planes") {
+                gl.uniform_1_i32(Some(l), 0);
+            }
+            set_i2("sg_size", w as i32, planes.height as i32);
+            set_i2("sg_csize", cw as i32, ch as i32);
+            set_i2("sg_sub", planes.sub.0.into(), planes.sub.1.into());
+            set_i2(
+                "sg_half",
+                half(y.conversion.siting.0),
+                half(y.conversion.siting.1),
+            );
+            if let Some(l) = p.loc("sg_mono") {
+                gl.uniform_1_i32(Some(l), planes.u.is_empty() as i32);
+            }
+            if let Some(l) = p.loc("sg_vflip") {
+                gl.uniform_1_i32(Some(l), y.vflip as i32);
+            }
+            if let Some(l) = p.loc("sg_range") {
+                gl.uniform_4_f32(Some(l), range[0], range[1], range[2], range[3]);
+            }
+            if let Some(l) = p.loc("sg_k") {
+                gl.uniform_2_f32(Some(l), k[0], k[1]);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.free_framebuffer(fbo);
+            if mipmap {
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.generate_mipmap(glow::TEXTURE_2D);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Spare staging textures kept for video frames (#215).
+const STAGE_SPARES: usize = 2;
+
+/// A frame's (width, chroma width, chroma rows); chroma is 0 × 0 for monochrome.
+fn stage_dims(p: &crate::video::Planes) -> (usize, usize, usize) {
+    if p.u.is_empty() {
+        (p.width, 0, 0)
+    } else {
+        let (cw, ch) = p.chroma_size();
+        (p.width, cw, ch)
+    }
+}
+
+/// The staging texture's size: Y' rows, then rows of Cb + Cr side by side.
+fn stage_size(p: &crate::video::Planes) -> (usize, usize) {
+    let (w, cw, ch) = stage_dims(p);
+    (w.max(2 * cw), p.height + ch)
+}
+
+fn u16_bytes(d: &[u16]) -> &[u8] {
+    // SAFETY: u16 has no padding and every byte pattern is a valid u8; the slice
+    // covers the same memory. GL reads the samples in native byte order.
+    unsafe { std::slice::from_raw_parts(d.as_ptr().cast::<u8>(), std::mem::size_of_val(d)) }
 }

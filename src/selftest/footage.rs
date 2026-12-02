@@ -739,3 +739,65 @@ pub(super) fn footage_broken_blurred(gl: &Gl, dir: &Path) -> Result<String> {
     }
     Ok(String::new())
 }
+
+/// Video frames convert on the GPU (#215): `tests/films/footage-video`'s plate (64×36,
+/// 4:2:0, BT.601 full range), uploaded in small bands that cross from the Y' rows into
+/// the chroma rows, played without blocking, equals `video::to_rgba` (the CPU
+/// reference) texel for texel within one 8-bit level (float maths differ by stack).
+pub(super) fn video_gpu_conversion(gl: &Gl, dir: &Path) -> Result<String> {
+    if !crate::video::decode::AVAILABLE {
+        return Ok("no video decoder in this build, skipped".into());
+    }
+    let clip =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/films/footage-video/clips/plate.webm");
+    if !clip.exists() {
+        return Ok("tests/films/footage-video isn't here, skipped".into());
+    }
+    std::fs::create_dir_all(dir.join("clips"))?;
+    std::fs::copy(&clip, dir.join("clips/plate.webm"))?;
+    write(
+        dir,
+        &[(
+            "s.glsl",
+            &scene(
+                "ivec2 p = ivec2(fragCoord);\n  \
+                 fragColor = p.x < 64 && p.y < 36 ? texelFetch(iChannel0, p, 0) : vec4(0.0, 0.0, 0.0, 1.0);",
+            ),
+        )],
+    )?;
+    let m = movie(
+        dir,
+        "fps = 24\n[textures]\nplate = { video = \"clips/plate.webm\" }\n\
+         [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=0.25\nchannels = [\"plate\"]\n",
+    )?;
+    let src = crate::video::Source::open(&dir.join("clips/plate.webm"), &Default::default())?;
+    let mut r = Renderer::new(gl.clone())?;
+    r.set_cache_dir(None);
+    r.set_readback(true);
+    // 5 staging rows (128 bytes each) per band: the band at row 35 crosses into chroma.
+    r.set_upload_budget(5 * 128);
+    r.set_movie(&m).map_err(|e| anyhow!("{e:?}"))?;
+    let mut worst = 0u8;
+    let n = m.frame_count();
+    for k in 0..n {
+        let (f, _) = play_until_ready(&mut r, &m, m.frame_time(k), &format!("video frame {k}"))?;
+        let want = crate::video::to_rgba(&src.planes(k as usize)?, &src.conversion, false);
+        for y in 0..36 {
+            for x in 0..64 {
+                let (a, b) = (f[(x, H as usize - 36 + y)], want[(x, y)]);
+                let d = (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap();
+                worst = worst.max(d);
+                if d > 1 {
+                    bail!("frame {k} ({x}, {y}): GPU {a:?}, CPU reference {b:?}");
+                }
+            }
+        }
+    }
+    if r.blocking_footage_loads > 0 {
+        bail!(
+            "{} blocking footage loads while playing",
+            r.blocking_footage_loads
+        );
+    }
+    Ok(format!("{n} frames, largest difference {worst}/255"))
+}

@@ -67,6 +67,9 @@ pub struct DecodedImage {
     /// `iChannelMeta` for this texture: a text block's (em, first baseline, line pitch,
     /// padding) in texels; zeros for images.
     pub meta: [f32; 4],
+    /// A video frame (#73) still as Y'CbCr planes (`rgba` is empty then): the upload
+    /// converts it on the GPU (#215).
+    pub ycbcr: Option<Box<crate::video::YcbcrImage>>,
 }
 
 /// The extensions shotglass reads (any case).
@@ -178,6 +181,7 @@ pub fn decode(bytes: &[u8], label: &str, vflip: bool) -> Result<DecodedImage, St
         rgba: data,
         warnings,
         meta: [0.0; 4],
+        ycbcr: None,
     })
 }
 
@@ -209,13 +213,14 @@ pub fn load_text(t: &crate::movie::TextSource, vflip: bool) -> Result<DecodedIma
         return Ok(DecodedImage {
             width,
             height,
-            rgba: image.into_vec().into_iter().flatten().collect(),
+            rgba: image.into_vec().into_flattened(),
             warnings: run
                 .warnings
                 .iter()
                 .map(|w| format!("text \"{}\": {w}", t.name))
                 .collect(),
             meta: t.glyph_meta(),
+            ycbcr: None,
         });
     }
     let (layout, fonts) = t.layout().map_err(|e| format!("{e:#}"))?;
@@ -235,6 +240,7 @@ pub fn load_text(t: &crate::movie::TextSource, vflip: bool) -> Result<DecodedIma
             .map(|w| format!("text \"{}\": {w}", t.name))
             .collect(),
         meta: layout.meta,
+        ycbcr: None,
     })
 }
 

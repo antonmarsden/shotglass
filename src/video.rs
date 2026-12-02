@@ -225,14 +225,18 @@ impl Source {
                 p.width, p.height
             ));
         }
-        let f = to_rgba(&p, &self.conversion, vflip);
+        // The renderer converts on the GPU (#215); `to_rgba` is the reference.
         Ok(crate::texture::DecodedImage {
             width: p.width,
             height: p.height,
-            // Top row first, like an image: the frame's buffer as bytes, no copy.
-            rgba: f.into_vec().into_flattened(),
+            rgba: vec![],
             warnings: vec![],
             meta: [0.0; 4],
+            ycbcr: Some(Box::new(YcbcrImage {
+                planes: p,
+                conversion: self.conversion,
+                vflip,
+            })),
         })
     }
 }
@@ -367,6 +371,31 @@ impl Planes {
     }
 }
 
+/// A frame on its way to the GPU: planes plus how to convert them (as `to_rgba`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct YcbcrImage {
+    pub planes: Planes,
+    pub conversion: Conversion,
+    pub vflip: bool,
+}
+
+impl Conversion {
+    /// The conversion pass's constants: (Y' offset, Y' range, Cb/Cr midpoint, Cb/Cr
+    /// range) at `bits`, and (Kr, Kb). The same numbers `to_rgba` uses.
+    pub fn constants(&self, bits: u8) -> ([f32; 4], [f32; 2]) {
+        let max = ((1u32 << bits) - 1) as f32;
+        let s = (1u32 << (bits - 8)) as f32;
+        let (y_off, y_rng, c_rng) = if self.full_range {
+            (0.0, max, max)
+        } else {
+            (16.0 * s, 219.0 * s, 224.0 * s)
+        };
+        let c_mid = (1u32 << (bits - 1)) as f32;
+        let (kr, kb) = self.matrix.k();
+        ([y_off, y_rng, c_mid, c_rng], [kr, kb])
+    }
+}
+
 /// Positions along one axis: for each output sample, (index, next index, weight of
 /// the next out of 4).
 fn taps(n: usize, sub: u8, siting: Siting, cn: usize) -> Vec<(usize, usize, u32)> {
@@ -392,15 +421,7 @@ fn taps(n: usize, sub: u8, siting: Siting, cn: usize) -> Vec<(usize, usize, u32)
 pub fn to_rgba(p: &Planes, c: &Conversion, vflip: bool) -> crate::gfx::Frame {
     let (w, h) = (p.width, p.height);
     let mut out = crate::gfx::Frame::init(w, h, [0, 0, 0, 255]);
-    let max = ((1u32 << p.bits) - 1) as f32;
-    let s = (1u32 << (p.bits - 8)) as f32;
-    let (y_off, y_rng, c_rng) = if c.full_range {
-        (0.0, max, max)
-    } else {
-        (16.0 * s, 219.0 * s, 224.0 * s)
-    };
-    let c_mid = (1u32 << (p.bits - 1)) as f32;
-    let (kr, kb) = c.matrix.k();
+    let ([y_off, y_rng, c_mid, c_rng], [kr, kb]) = c.constants(p.bits);
     let kg = 1.0 - kr - kb;
     let (cw, ch) = p.chroma_size();
     let mono = p.u.is_empty();
