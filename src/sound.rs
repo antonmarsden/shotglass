@@ -446,15 +446,15 @@ pub struct Soundtrack {
     /// The sound stages' folds (#200), one per place (`StageOn::index`), each for its
     /// chain's `out_key`.
     folds: HashMap<StageOn, Fold>,
-    /// A staged chunk of that place stopped early in this `stream` pass: its later
-    /// chunks wait, or they would move the fold past it and throw its work away.
-    fold_held: HashSet<StageOn>,
+    /// Folds out on a worker (streaming), by place: one job each at a time. While a
+    /// place's fold is away its chunks only queue their inputs.
+    away: HashMap<StageOn, Away>,
     /// RAM for the stages' checkpoints (`STAGE_CHECKPOINT_BUDGET`; tests lower it).
     stage_budget: usize,
-    /// Tests: the most stage blocks one `stream` call runs (then it stops, as if its
-    /// deadline passed), and how many it has run.
+    /// Tests: the most stage blocks one worker job runs (a stopped job, reproducibly).
     stage_block_limit: Option<usize>,
-    pass_blocks: usize,
+    /// Stage blocks run on this thread (blocking synthesis): streaming runs none.
+    main_blocks: usize,
 }
 
 impl Default for Soundtrack {
@@ -483,10 +483,10 @@ impl Soundtrack {
             stats: StreamStats::default(),
             resampled: HashMap::new(),
             folds: HashMap::new(),
-            fold_held: HashSet::new(),
+            away: HashMap::new(),
             stage_budget: STAGE_CHECKPOINT_BUDGET,
             stage_block_limit: None,
-            pass_blocks: 0,
+            main_blocks: 0,
         }
     }
 
@@ -732,7 +732,10 @@ impl Soundtrack {
         let share = self.stage_budget / stages.len().max(1);
         let mut fresh = HashMap::new();
         for (&on, chain) in &stages {
-            if self.folds.get(&on).is_none_or(|f| f.key != chain.out_key) {
+            let away = self.away.get(&on).map(|a| a.job.out_key);
+            if self.folds.get(&on).is_none_or(|f| f.key != chain.out_key)
+                && away != Some(chain.out_key)
+            {
                 fresh.insert(on, Fold::new(chain, sr, share).map_err(stage_err)?);
             }
         }
@@ -846,9 +849,8 @@ impl Soundtrack {
         let start = Instant::now();
         self.stats = StreamStats::default();
         r.audio_timing = AudioTiming::default();
-        self.fold_held.clear();
-        self.pass_blocks = 0;
         self.collect(r, deadline)?;
+        self.collect_folds(None)?;
         self.stats.collect_ms = start.elapsed().as_secs_f32() * 1000.0;
         let mut mode = Mode::Async {
             max_submits,
@@ -904,8 +906,30 @@ impl Soundtrack {
         self.folds.get(&on).map_or(0, |f| f.blocks)
     }
 
-    /// Tests: stop each `stream` call after this many stage blocks (an interrupted
-    /// pass, reproducibly). Blocking synthesis ignores it.
+    /// Stage blocks run on the calling thread (blocking synthesis); streaming runs none.
+    pub fn stage_main_blocks(&self) -> usize {
+        self.main_blocks
+    }
+
+    /// Folds out on a worker now (#200).
+    pub fn stage_jobs_away(&self) -> usize {
+        self.away.len()
+    }
+
+    /// Wait for every fold out on a worker to come back (dispatching nothing).
+    pub fn finish_stage_jobs(&mut self) -> Result<(), String> {
+        let mut first = Ok(());
+        for on in self.away.keys().copied().collect::<Vec<_>>() {
+            let r = self.collect_folds(Some(on));
+            if first.is_ok() {
+                first = r;
+            }
+        }
+        first
+    }
+
+    /// Tests: stop each worker job after this many stage blocks (an interrupted
+    /// catch-up, reproducibly). Blocking synthesis ignores it.
     pub fn set_stage_block_limit(&mut self, blocks: Option<usize>) {
         self.stage_block_limit = blocks;
     }
@@ -1659,6 +1683,31 @@ struct Span {
     t0: f64,
 }
 
+/// The most samples one worker job folds (about 0.7 s at 48 kHz): a long catch-up goes
+/// in several jobs, never one input buffer the length of the film.
+const STAGE_JOB_SAMPLES: u64 = 32768;
+
+/// A staged chunk being made: chunk `c` of the place's output `out_key`, its window
+/// (`a..b` of `lo..hi` holds the fold's output) and the fold's span for it.
+struct Job {
+    c: usize,
+    out_key: u64,
+    window: (usize, usize, usize, usize),
+    lo_v: u64,
+    hi_v: u64,
+}
+
+/// A fold out on a worker, and what comes back: the fold, and the job's output (None:
+/// the job stopped short of `hi_v`, so the next pass goes on).
+struct Away {
+    job: Job,
+    label: String,
+    rx: mpsc::Receiver<JobDone>,
+}
+
+/// A worker job's answer: the fold, and its output for the chunk (None: stopped short).
+type JobDone = (Fold, Result<Option<Vec<f32>>, String>);
+
 /// Checkpoint the fold at the first block boundary at or after each multiple of this.
 const STAGE_CHECKPOINT_EVERY: u64 = 32768;
 
@@ -1864,6 +1913,78 @@ impl Fold {
 
     /// Move to the best starting point for output from `lo`: here if the fold can go on
     /// from where it is, else the nearest checkpoint at or before `lo`, else the start.
+    /// Where `seek(chain, lo)` leaves the fold to step from, without moving it.
+    fn seek_from(&self, chain: &StageChain, lo: u64) -> u64 {
+        let usable = self.valid && lo >= self.exact_from;
+        if usable && self.carry_start <= lo && lo <= self.at {
+            return self.at;
+        }
+        let from = self
+            .checkpoints
+            .range(..=lo)
+            .next_back()
+            .map_or(0, |(k, _)| *k);
+        let cold = chain
+            .tail
+            .and_then(|t| lo.checked_sub(t))
+            .map(|x| chain.block_start(x))
+            .filter(|&c| c > from && !(usable && self.at <= lo && self.at >= c));
+        match cold {
+            Some(c) => c,
+            None if usable && self.at <= lo && self.at >= from => self.at,
+            None => from,
+        }
+    }
+
+    /// A worker job: seek for `lo_v`, then step blocks over `input` (and `sides`), the
+    /// input for `start..end` (`start` = `seek_from`). True once output reaches `hi_v`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_job(
+        &mut self,
+        chain: &StageChain,
+        lo_v: u64,
+        hi_v: u64,
+        start: u64,
+        end: u64,
+        input: &[f32],
+        sides: &[Vec<f32>],
+    ) -> Result<bool, String> {
+        self.seek(chain, lo_v)?;
+        if self.at != start {
+            return Err(format!(
+                "the stage worker's fold started at {}, not {start}",
+                self.at
+            ));
+        }
+        while self.at < hi_v && self.at < end {
+            let e = chain.block_end(self.at).min(chain.end());
+            let (x, y) = (((self.at - start) * 2) as usize, ((e - start) * 2) as usize);
+            self.input.clear();
+            self.input.extend_from_slice(&input[x..y]);
+            for (dst, src) in self.sides.iter_mut().zip(sides) {
+                dst.clear();
+                dst.extend_from_slice(&src[x..y]);
+            }
+            self.step(chain)?;
+            if self.carry_start < lo_v {
+                let drop = ((lo_v.min(self.at) - self.carry_start) * 2) as usize;
+                self.carry.drain(..drop);
+                self.carry_start = lo_v.min(self.at);
+            }
+        }
+        Ok(self.at >= hi_v)
+    }
+
+    /// The output for `lo_v..hi_v` (the fold is at or past `hi_v`), dropped from the carry.
+    fn take(&mut self, lo_v: u64, hi_v: u64) -> Vec<f32> {
+        let x = ((lo_v - self.carry_start) * 2) as usize;
+        let y = ((hi_v - self.carry_start) * 2) as usize;
+        let d = self.carry[x..y].to_vec();
+        self.carry.drain(..y);
+        self.carry_start = hi_v;
+        d
+    }
+
     fn seek(&mut self, chain: &StageChain, lo: u64) -> Result<(), String> {
         // After a cold start the state is exact only from `exact_from`: before it, the
         // fold as it is can't serve (a backward seek during the warm-up).
@@ -2014,7 +2135,7 @@ impl Soundtrack {
     ) -> Result<Option<Arc<Vec<f32>>>, String> {
         let p = self.plan.as_ref().ok_or("no soundtrack")?;
         let chain = p.stages.get(&on).cloned().ok_or("no stages there")?;
-        let (out_key, total, volume) = (chain.out_key, p.total, p.movie.volume);
+        let (out_key, total) = (chain.out_key, p.total);
         let label = match on {
             StageOn::Shot(i) => format!("shot \"{}\"", p.movie.shots[i].id),
             o => o.name().to_string(),
@@ -2040,46 +2161,35 @@ impl Soundtrack {
             self.chunks.insert((out_key, c), d.clone());
             return Ok(Some(d));
         }
-        if self.fold_held.contains(&on) && matches!(mode, Mode::Async { .. }) {
-            // Keep the GPU busy with this chunk's inputs meanwhile.
-            self.raw_chunk(r, on, c, mode)?;
-            for &(b, _) in &chain.sides {
-                self.raw_chunk(r, b, c, mode)?;
-            }
-            return Ok(None);
-        }
         let off = chain.wrap.unwrap_or(0) as i64 - chain.origin as i64;
         // The fold's output runs `latency` behind its input: read it that far ahead.
         let (lo_v, hi_v) = (
             (a as i64 + off) as u64 + chain.latency,
             (b as i64 + off) as u64 + chain.latency,
         );
+        let job = Job {
+            c,
+            out_key,
+            window: (a, b, lo, hi),
+            lo_v,
+            hi_v,
+        };
+        if let Mode::Async { deadline, .. } = *mode {
+            return self.staged_async(r, &chain, on, job, mode, deadline, &label);
+        }
+        // Blocking: a fold out on a worker comes back first.
+        if self.away.contains_key(&on) {
+            self.collect_folds(Some(on))?;
+            if let Some(d) = self.chunks.get(&(out_key, c)) {
+                return Ok(Some(d.clone()));
+            }
+        }
         let mut fold = self.folds.remove(&on).ok_or("no stage fold")?;
         let res = self.run_fold(r, &mut fold, &chain, mode, lo_v, hi_v);
         let out = match res {
-            Ok(true) => {
-                let x = ((lo_v - fold.carry_start) * 2) as usize;
-                let y = ((hi_v - fold.carry_start) * 2) as usize;
-                let d = if (a, b) == (lo, hi) {
-                    fold.carry[x..y].to_vec()
-                } else {
-                    let mut d = vec![0.0; (hi - lo) * 2];
-                    d[(a - lo) * 2..(b - lo) * 2].copy_from_slice(&fold.carry[x..y]);
-                    d
-                };
-                let d = Arc::new(if on == StageOn::Master {
-                    finish_out(d, volume)
-                } else {
-                    d
-                });
-                fold.carry.drain(..y);
-                fold.carry_start = hi_v;
-                self.chunks.insert((out_key, c), d.clone());
-                Ok(Some(d))
-            }
-            Ok(false) => {
-                self.fold_held.insert(on);
-                Ok(None)
+            Ok(_) => {
+                let d = fold.take(lo_v, hi_v);
+                Ok(Some(self.finish_staged(on, &job, d)))
             }
             Err(e) => {
                 fold.valid = false;
@@ -2090,7 +2200,156 @@ impl Soundtrack {
         out
     }
 
-    /// Fold until `hi_v`; false = stopped early (streaming).
+    /// The chunk of `job` from the fold's output for `lo_v..hi_v`: zero around a shot's
+    /// window, finished (volume, clamp) on the master; cached.
+    fn finish_staged(&mut self, on: StageOn, job: &Job, d: Vec<f32>) -> Arc<Vec<f32>> {
+        let (a, b, lo, hi) = job.window;
+        let d = if (a, b) == (lo, hi) {
+            d
+        } else {
+            let mut z = vec![0.0; (hi - lo) * 2];
+            z[(a - lo) * 2..(b - lo) * 2].copy_from_slice(&d);
+            z
+        };
+        let volume = self.plan.as_ref().map_or(1.0, |p| p.movie.volume);
+        let d = Arc::new(if on == StageOn::Master {
+            finish_out(d, volume)
+        } else {
+            d
+        });
+        self.chunks.insert((job.out_key, job.c), d.clone());
+        d
+    }
+
+    /// Streaming: send the fold to a worker for `job` once its input is here (from where
+    /// the fold will start, up to the job's end); None until the chunk comes back.
+    #[allow(clippy::too_many_arguments)]
+    fn staged_async(
+        &mut self,
+        r: &mut Renderer,
+        chain: &Arc<StageChain>,
+        on: StageOn,
+        job: Job,
+        mode: &mut Mode,
+        deadline: Instant,
+        label: &str,
+    ) -> Result<Option<Arc<Vec<f32>>>, String> {
+        if self.away.contains_key(&on) {
+            // Keep the GPU busy with this chunk's inputs meanwhile.
+            self.raw_chunk(r, on, job.c, mode)?;
+            for &(b, _) in &chain.sides {
+                self.raw_chunk(r, b, job.c, mode)?;
+            }
+            return Ok(None);
+        }
+        // Nothing starts after the deadline (a job may restore every stage's memory).
+        if Instant::now() > deadline {
+            return Ok(None);
+        }
+        let fold = self.folds.get(&on).ok_or("no stage fold")?;
+        let start = fold.seek_from(chain, job.lo_v);
+        let cap = self
+            .stage_block_limit
+            .map_or(STAGE_JOB_SAMPLES, |b| (b * crate::stage::BLOCK) as u64);
+        let job_hi = job.hi_v.min(start + cap);
+        let mut end = start;
+        while end < job_hi {
+            end = chain.block_end(end).min(chain.end());
+        }
+        let mut wants = vec![(chain.on, 0)];
+        wants.extend(&chain.sides);
+        let mut got = vec![];
+        for &(bus, delay) in &wants {
+            got.push(self.fold_input(r, chain, bus, start, end, delay, mode)?);
+        }
+        let Some(mut inputs) = got.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        if Instant::now() > deadline {
+            return Ok(None);
+        }
+        let input = inputs.remove(0);
+        let mut fold = self.folds.remove(&on).unwrap();
+        let chain = chain.clone();
+        let (tx, rx) = mpsc::channel();
+        let (lo_v, hi_v) = (job.lo_v, job.hi_v);
+        std::thread::Builder::new()
+            .name("shotglass-stages".into())
+            .spawn(move || {
+                let res = fold
+                    .run_job(&chain, lo_v, hi_v, start, end, &input, &inputs)
+                    .map(|done| done.then(|| fold.take(lo_v, hi_v)));
+                if res.is_err() {
+                    fold.valid = false;
+                }
+                let _ = tx.send((fold, res));
+            })
+            .map_err(|e| format!("starting the sound stage worker: {e}"))?;
+        self.away.insert(
+            on,
+            Away {
+                job,
+                label: label.to_string(),
+                rx,
+            },
+        );
+        Ok(None)
+    }
+
+    /// Take back folds whose worker job finished (`only`: that place's, waiting for it;
+    /// else every finished one, never waiting). A fold returns home if its place still
+    /// folds to its key and has no newer fold; its chunk is cached if still wanted.
+    fn collect_folds(&mut self, only: Option<StageOn>) -> Result<(), String> {
+        let places: Vec<StageOn> = match only {
+            Some(on) => vec![on],
+            None => self.away.keys().copied().collect(),
+        };
+        let mut first_err = None;
+        for on in places {
+            let Some(away) = self.away.get(&on) else {
+                continue;
+            };
+            let msg = if only.is_some() {
+                away.rx.recv().map_err(|_| ())
+            } else {
+                match away.rx.try_recv() {
+                    Ok(m) => Ok(m),
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    Err(mpsc::TryRecvError::Disconnected) => Err(()),
+                }
+            };
+            let away = self.away.remove(&on).unwrap();
+            let Ok((mut fold, res)) = msg else {
+                first_err.get_or_insert(format!(
+                    "[[sound.stage]] on {}: the stage worker stopped",
+                    away.label
+                ));
+                continue;
+            };
+            let current = self
+                .plan
+                .as_ref()
+                .and_then(|p| p.stages.get(&on))
+                .map(|c| c.out_key);
+            let home = current == Some(fold.key) && !self.folds.contains_key(&on);
+            match res {
+                Ok(Some(d)) if home => {
+                    self.finish_staged(on, &away.job, d);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    first_err.get_or_insert(format!("[[sound.stage]] on {}: {e}", away.label));
+                }
+            }
+            if home {
+                fold.set_budget(self.fold_budget());
+                self.folds.insert(on, fold);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Fold until `hi_v` (blocking synthesis; streaming sends the fold to a worker).
     fn run_fold(
         &mut self,
         r: &mut Renderer,
@@ -2100,21 +2359,8 @@ impl Soundtrack {
         lo_v: u64,
         hi_v: u64,
     ) -> Result<bool, String> {
-        // Streaming: nothing starts after the deadline, a restore (it copies every
-        // stage's memory) or a block (it runs every stage).
-        let limit = self.stage_block_limit;
-        let late = |mode: &Mode, ran: usize| {
-            matches!(mode, Mode::Async { deadline, .. }
-                if Instant::now() > *deadline || limit.is_some_and(|l| ran >= l))
-        };
-        if late(mode, self.pass_blocks) {
-            return Ok(false);
-        }
         fold.seek(chain, lo_v)?;
         while fold.at < hi_v {
-            if late(mode, self.pass_blocks) {
-                return Ok(false);
-            }
             let end = chain.block_end(fold.at).min(chain.end());
             let mut wants = vec![(chain.on, 0)];
             wants.extend(&chain.sides);
@@ -2129,12 +2375,8 @@ impl Soundtrack {
             for (dst, p) in fold.sides.iter_mut().zip(got) {
                 *dst = p;
             }
-            // Getting the input may have queued GPU work and copied samples.
-            if late(mode, self.pass_blocks) {
-                return Ok(false);
-            }
             fold.step(chain)?;
-            self.pass_blocks += 1;
+            self.main_blocks += 1;
             // Output before lo_v is only state.
             if fold.carry_start < lo_v {
                 let drop = ((lo_v.min(fold.at) - fold.carry_start) * 2) as usize;

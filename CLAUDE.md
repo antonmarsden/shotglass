@@ -353,10 +353,17 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   `set_stage_block_limit` interrupts a `stream` pass for tests.
   Loop films fold over virtual samples 0..2·total (a warm
   period first; the seam checkpoint is never thinned, but skipped if it can't fit).
-  Raw and finished audio never share a cache key. While playing the fold checks
-  `stream`'s deadline before every block, and a chunk that stops early holds the fold for
-  the rest of that pass (later chunks only queue input); `fill` never sees it. A failed
-  block invalidates the fold (the next run restores a checkpoint or starts over).
+  Raw and finished audio never share a cache key. While playing the fold runs on a
+  worker (`staged_async`): the main thread plans the start (`Fold::seek_from`, the pure
+  half of `seek`), gathers that input from cached raw chunks, and moves the fold, its
+  chain and the input to a thread for at most `STAGE_JOB_SAMPLES` (`run_job`, then
+  `take`); `collect_folds` at the top of `stream` takes it back. One job per place at
+  a time (`away`): its chunks only queue input meanwhile. A returning fold goes home
+  only if its place still folds to its key and has no newer fold (a reload while it's
+  out); blocking synthesis waits for it first. No job starts after the deadline, and
+  streaming runs no block on the main thread (`stage_main_blocks`); `fill` never sees
+  any of it. A failed block invalidates the fold (the next run restores a checkpoint or
+  starts over).
   Checkpoints (memory + global values) are sized before copying and kept under the
   budget. Streaming starts no restore or block after the deadline. A film whose only sound
   is a stage has sound (`has_sound`). A module's state must

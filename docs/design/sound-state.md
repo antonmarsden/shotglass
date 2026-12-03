@@ -121,7 +121,10 @@ The fold of [feedback.md](feedback.md), on samples instead of frames:
   it is serves no other seek (a seek back into an interrupted warm-up starts again).
 - **Scrubbing** while paused may block for the chunk under the playhead, as today.
   Playback never does: stage work happens in chunk synthesis, ahead of the playhead,
-  on a worker thread, never in `fill`.
+  on a worker thread, never in `fill`. Implemented: while streaming, the fold moves to
+  a worker for a job of at most 32768 samples with its input gathered up front (from
+  the cached raw chunks), and comes back with its output on a later `stream` pass;
+  blocking synthesis (headless, paused) still folds on the calling thread.
 - **Loop films**: like `loop = "warm"`. The stage runs one cold period (period −1), then the
   real period; the state at the seam is checkpointed and never evicted, so a reverb tail
   rings into the first play exactly as on every later one. The buses' circular reads stay as

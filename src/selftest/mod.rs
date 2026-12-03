@@ -425,6 +425,10 @@ const CHECKS: &[Check] = &[
         run: sound_stages_tail,
     },
     Check {
+        name: "sound stages: streaming folds on a worker (the main thread runs no block; a reload while a job is out stays exact)",
+        run: sound_stages_worker,
+    },
+    Check {
         name: "export writes every frame and sample, matching still and wav",
         run: export_lossless,
     },
