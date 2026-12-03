@@ -711,21 +711,26 @@ impl Soundtrack {
             out_key = chain.out_key;
             stages[StageOn::Master.index()] = Some(Arc::new(chain));
         }
-        let n_folds = stages.iter().flatten().count().max(1);
-        for (fold, chain) in self.folds.iter_mut().zip(&stages) {
-            match chain {
-                Some(chain) => {
-                    if fold.as_ref().is_none_or(|f| f.key != chain.out_key) {
-                        *fold = Some(
-                            Fold::new(chain, sr, self.stage_budget / n_folds).map_err(stage_err)?,
-                        );
-                    }
-                }
-                None => *fold = None,
+        // Every new fold is made before any is replaced: a module that fails to start
+        // (at this device rate, say) leaves the previous version's folds as they were.
+        let share = self.stage_budget / stages.iter().flatten().count().max(1);
+        let mut fresh: [Option<Fold>; 4] = Default::default();
+        for ((new, old), chain) in fresh.iter_mut().zip(&self.folds).zip(&stages) {
+            if let Some(chain) = chain
+                && old.as_ref().is_none_or(|f| f.key != chain.out_key)
+            {
+                *new = Some(Fold::new(chain, sr, share).map_err(stage_err)?);
+            }
+        }
+        for ((fold, new), chain) in self.folds.iter_mut().zip(fresh).zip(&stages) {
+            if chain.is_none() {
+                *fold = None;
+            } else if new.is_some() {
+                *fold = new;
             }
         }
         for f in self.folds.iter_mut().flatten() {
-            f.budget = self.stage_budget / n_folds;
+            f.set_budget(share);
         }
         progs.sort();
         progs.dedup();
@@ -859,7 +864,7 @@ impl Soundtrack {
         self.stage_budget = bytes;
         let each = self.fold_budget();
         for f in self.folds.iter_mut().flatten() {
-            f.budget = each;
+            f.set_budget(each);
         }
     }
 
@@ -881,6 +886,13 @@ impl Soundtrack {
     /// Blocks the sound stages' folds have run (#200), every place together.
     pub fn stage_blocks(&self) -> usize {
         self.folds.iter().flatten().map(|f| f.blocks).sum()
+    }
+
+    /// Bytes the checkpoints of the stages on `on` hold now.
+    pub fn stage_checkpoint_bytes_on(&self, on: StageOn) -> usize {
+        self.folds[on.index()]
+            .as_ref()
+            .map_or(0, |f| f.checkpoint_bytes)
     }
 
     /// Blocks run by the fold of the stages on `on`.
@@ -1664,6 +1676,8 @@ impl StageChain {
 struct Fold {
     /// The `out_key` this fold makes.
     key: u64,
+    /// A loop film's seam (`StageChain::wrap`): its checkpoint is thinned out last.
+    seam: Option<u64>,
     inst: Vec<crate::stage::Instance>,
     /// The state is after every block before `at`.
     at: u64,
@@ -1698,6 +1712,7 @@ impl Fold {
         }
         Ok(Fold {
             key: chain.out_key,
+            seam: chain.wrap,
             inst,
             at: 0,
             carry: vec![],
@@ -1774,7 +1789,7 @@ impl Fold {
             // Sized before copying: a checkpoint that can't fit (with the seam's) is
             // skipped; a seek then runs from an earlier one, still exact.
             let need = self.inst.iter().map(|i| i.state_bytes()).sum();
-            if self.make_room(chain, need) {
+            if self.make_room(need) {
                 let snaps: Vec<_> = self.inst.iter_mut().map(|i| i.snapshot()).collect();
                 self.checkpoint_bytes += need;
                 self.checkpoints.insert(self.at, snaps);
@@ -1786,13 +1801,13 @@ impl Fold {
     /// Make room for a checkpoint of `need` bytes under the budget: drop the one far
     /// from the fold whose position is least round (distance / 2^trailing zeros of its
     /// interval number), never the seam. False if it can't fit even so.
-    fn make_room(&mut self, chain: &StageChain, need: usize) -> bool {
+    fn make_room(&mut self, need: usize) -> bool {
         while self.checkpoint_bytes + need > self.budget {
             let at = self.at;
             let victim = self
                 .checkpoints
                 .keys()
-                .filter(|&&k| Some(k) != chain.wrap)
+                .filter(|&&k| Some(k) != self.seam)
                 .max_by_key(|&&k| {
                     let n = (k / STAGE_CHECKPOINT_EVERY).max(1);
                     (k.abs_diff(at) >> n.trailing_zeros().min(40), k)
@@ -1803,6 +1818,17 @@ impl Fold {
             self.checkpoint_bytes -= s.iter().map(|s| s.bytes()).sum::<usize>();
         }
         true
+    }
+
+    /// A new budget (a smaller share when another place gains stages): checkpoints
+    /// over it go now, the seam's too if it alone doesn't fit (seeks stay exact, from
+    /// an earlier checkpoint or the start).
+    fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+        if !self.make_room(0) {
+            self.checkpoints.clear();
+            self.checkpoint_bytes = 0;
+        }
     }
 }
 

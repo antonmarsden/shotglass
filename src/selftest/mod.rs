@@ -409,6 +409,10 @@ const CHECKS: &[Check] = &[
         run: sound_stages_files,
     },
     Check {
+        name: "sound stages: a live reload that fails at the device rate keeps every old fold; budget shares shrink at once",
+        run: sound_stages_reload_places,
+    },
+    Check {
         name: "export writes every frame and sample, matching still and wav",
         run: export_lossless,
     },

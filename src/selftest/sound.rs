@@ -1510,3 +1510,125 @@ duration = 0.75
     }
     Ok("CPU reference, chunk sizes and streaming agree bit for bit".into())
 }
+
+const PICKY_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/picky.wasm");
+
+/// Live reload with several places (#200, review of #225): a new version whose master
+/// module fails to start at the device rate (44.1 kHz; it passed the load check at 48)
+/// leaves every fold of the previous version as it was, including the music fold it
+/// would have replaced first. And a place gaining stages shrinks the other folds'
+/// budget shares at once: a loop film's seam checkpoint that no longer fits goes.
+pub(super) fn sound_stages_reload_places(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    use crate::movie::StageOn;
+    sound_fixture(dir)?;
+    write_echo(dir)?;
+    std::fs::write(dir.join("fx/counter.wasm"), COUNTER_WASM)?;
+    std::fs::write(
+        dir.join("fx/counter.json"),
+        r#"{ "name": "counter", "size": 16, "inputs": 2, "outputs": 2, "ui": [] }"#,
+    )?;
+    std::fs::write(dir.join("fx/picky.wasm"), PICKY_WASM)?;
+    std::fs::write(
+        dir.join("fx/picky.json"),
+        r#"{ "name": "picky", "size": 0, "inputs": 2, "outputs": 2, "ui": [] }"#,
+    )?;
+    let stage = |id: &str, module: &str, on: &str| {
+        format!("\n[[sound.stage]]\nid = \"{id}\"\nmodule = \"fx/{module}.wasm\"\non = \"{on}\"\n")
+    };
+    let sr = 44100;
+    let before = movie(
+        dir,
+        &format!(
+            "{SOUND_MOVIE}{}{}",
+            stage("m", "echo", "music"),
+            stage("x", "echo", "master")
+        ),
+    )?;
+    let broken = movie(
+        dir,
+        &format!(
+            "{SOUND_MOVIE}{}{}",
+            stage("m", "counter", "music"),
+            stage("x", "picky", "master")
+        ),
+    )?;
+    let fresh = |m: &Movie| -> Result<Vec<f32>> {
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(7919);
+        st.set_movie(&mut r, m, sr).map_err(|e| anyhow!("{e:?}"))?;
+        let mut out = vec![];
+        st.render_all(&mut r, |d| out.extend_from_slice(d))
+            .map_err(|e| anyhow!(e))?;
+        Ok(out)
+    };
+    let want = fresh(&before)?;
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(7919);
+    st.set_movie(&mut r, &before, sr)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let first = st.chunk(&mut r, 0).map_err(|e| anyhow!(e))?;
+    if st.set_movie(&mut r, &broken, sr).is_ok() {
+        bail!("a master module that can't start at {sr} Hz was accepted");
+    }
+    // The old version goes on: the rest of it, uncached, from its own folds.
+    let mut got = first.to_vec();
+    st.evict(0..0);
+    for c in 1..st.total_chunks() {
+        got.extend_from_slice(&st.chunk(&mut r, c).map_err(|e| anyhow!(e))?);
+    }
+    if let Some(i) = first_difference(&got, &want) {
+        bail!(
+            "after a failed reload the previous version differs at {:.4}s",
+            (i / 2) as f32 / sr as f32
+        );
+    }
+
+    // Budget shares: a loop film whose music fold's seam checkpoint fits the whole
+    // budget but not half of it, then a master stage too (the music fold is reused).
+    write(
+        dir,
+        &[(
+            "music.glsl",
+            "vec2 mainSound(int samp, float time) {\n  float t = float(samp % 24000) / 48000.0;\n  return vec2(0.3 * exp(-25.0 * t) * sin(6.2831853 * float(samp % 160) / 160.0));\n}\n",
+        )],
+    )?;
+    let looped = |stages: &str| {
+        movie(
+            dir,
+            &format!(
+                "fps = 30\nloop = true\n[sound]\nmusic = \"music.glsl\"\n{stages}\n[[shot]]\nid = \"a\"\nscene = \"s.glsl\"\nduration = 0.5\n"
+            ),
+        )
+    };
+    let bus = stage("m", "echo", "music");
+    let budget = 100_000;
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(7919);
+    st.set_stage_checkpoint_budget(budget);
+    st.set_movie(&mut r, &looped(&bus)?, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    for c in 0..st.total_chunks() {
+        st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+    }
+    let seam = st.stage_checkpoint_bytes_on(StageOn::Music);
+    if seam == 0 || seam > budget || seam <= budget / 2 {
+        bail!("the test needs a seam checkpoint between half the budget and all of it: {seam}");
+    }
+    st.set_movie(
+        &mut r,
+        &looped(&format!("{bus}{}", stage("x", "echo", "master")))?,
+        48000,
+    )
+    .map_err(|e| anyhow!("{e:?}"))?;
+    let kept = st.stage_checkpoint_bytes_on(StageOn::Music);
+    if kept > budget / 2 {
+        bail!(
+            "the music fold (reused) keeps {kept} bytes of checkpoints over its new share ({})",
+            budget / 2
+        );
+    }
+    Ok("a failed reload keeps the old folds; shares shrink at once".into())
+}

@@ -883,7 +883,7 @@ mod tests {
         fn the_checked_in_modules_are_their_wat() {
             let dir =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/films/stages/fx");
-            for name in ["echo", "counter", "trap", "duck"] {
+            for name in ["echo", "counter", "trap", "duck", "picky"] {
                 let wat = std::fs::read_to_string(dir.join(format!("{name}.wat"))).unwrap();
                 let built = wat::parse_str(&wat).unwrap();
                 let path = dir.join(format!("{name}.wasm"));
