@@ -886,10 +886,20 @@ pub(super) fn sound_stages(gl: &Gl, dir: &Path) -> Result<String> {
     let free = render_sound(gl, &unreset, crate::gfx::AUDIO_BLOCK)?;
     let cue = m.shots[1].start as f64;
     let at = (cue * 48000.0).round() as usize;
+    // Two renders of the GLSL input differ slightly on inexact renderers (the Apple
+    // Software Renderer): there a difference before the reset is a note, not a failure.
     match first_difference(&free, &whole) {
         Some(i) if i / 2 == at => {}
+        Some(i) if i / 2 < at => sound_mismatch(
+            gl,
+            &mut notes,
+            format!(
+                "the echo's reset at {cue} s (sample {at}) changed sample {} first",
+                i / 2
+            ),
+        )?,
         Some(i) => bail!(
-            "the echo's reset at {cue} s (sample {at}) changed sample {} first",
+            "the echo's reset at {cue} s (sample {at}) changed nothing until sample {}",
             i / 2
         ),
         None => bail!("the echo's reset at {cue} s changed nothing"),
