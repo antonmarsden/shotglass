@@ -62,6 +62,49 @@ Sound is synthesised in chunks of about 0.7 s, just ahead of the playhead (see
 [Long films](player.md#long-films)). Each chunk of each track is cached by its source and
 timing. Editing one shot's sound re-synthesises only that shot (and the mix), and
 picture-only edits don't touch the sound. Until the new chunks are ready, the
-previous version keeps playing. Recursive filters (resonant sweeps, feedback reverb) are the main
-thing GLSL sound can't do cheaply. Multi-tap delays in the mix get you most of
-the way.
+previous version keeps playing. Recursive filters (resonant sweeps, feedback reverb,
+compressors) can't be written in GLSL, where every sample is computed on its own: for
+those, use sound stages (below).
+
+## Sound stages
+
+A sound stage is an effect with memory (a filter, a reverb, a compressor or limiter) that
+runs on the CPU after the mix, as a WebAssembly module. Modules come from libraries (the
+kit) or the film folder; the engine doesn't compile them. [FAUST](https://faust.grame.fr)
+is the easiest way to write one (`faust2wasm`, from the faustwasm package), and Rust or
+C work too.
+
+```toml
+[[sound.stage]]
+id = "verb"
+module = "<kit/sound/zita_rev1.wasm>"   # or a film path, "fx/verb.wasm"
+on = "master"                           # after the mix (buses and shots come later)
+params = { mix = 0.3, decay = { keys = [[0, 2.0], [12, 6.0]] } }
+reset = ["CUE_ACT2_START", 30]          # optional: back to its start state here
+```
+
+- Stages run in file order, each reading the one before. The film's `volume` and the
+  final clamp come after the last stage.
+- `params` are the module's parameters by name, as constants or keyframes (like
+  `uniforms`), evaluated once per block of 128 samples. A name the module doesn't have,
+  or a value outside its range, refuses the film.
+- The module's parameters come from a JSON file next to it: `<module>.json` by default,
+  or `meta = "…"` (faust2wasm calls it `dsp-meta.json`).
+- **Deterministic:** a stage's state at a sample is the result of running it from the
+  start of the film (or its last `reset`) in blocks of 128 samples. Chunk sizes,
+  seeking, scrubbing and export all give the same samples. Seeks restore a checkpoint of
+  the module's memory, so they don't replay the whole film.
+- **Loop films:** stages run one warm-up period before the first play, like
+  `loop = "warm"` buffers, so a reverb tail rings over the seam into the first play too.
+- A module may only import maths functions (`sinf`, `expf`, `powf`, …) and has 16 MiB
+  of memory. Its state must be in its one memory or in exported globals, so checkpoints
+  can copy it. Memory can grow only in `init` (afterwards `memory.grow` fails). A second
+  memory, a private mutable global, or changing tables or dropping segments is refused (FAUST modules are fine; for Rust, export
+  `__stack_pointer`). One that runs away (an endless loop) or breaks the interface refuses the
+  edit, and the previous soundtrack keeps playing.
+- A stage can make sound on its own (a synth or noise module reading silence): a film
+  whose only sound is a stage still has a soundtrack.
+- Stages need the `sound-stages` feature (on by default; it brings wasmtime).
+
+For the module interface, see the module docs in `src/stage.rs` and
+[design/sound-state.md](design/sound-state.md).

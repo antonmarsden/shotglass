@@ -1,0 +1,33 @@
+# Golden film for sound stages (#200, tests/golden.rs): plucks every 0.5 s through two
+# WebAssembly stages on the master. "tone" is the echo module used as a plain lowpass
+# (mix 0) whose cutoff opens over the film; "echo" rings each pluck on, and resets at
+# 1.25 s, so the echo of the third pluck is cut there. The module is checked in
+# (fx/echo.wasm, assembled from fx/echo.wat), never from the kit.
+title = "stages"
+fps = 30
+
+[sound]
+music = "music.glsl"
+
+[[sound.stage]]
+id = "tone"
+module = "fx/echo.wasm"
+on = "master"
+params = { mix = 0.0, feedback = 0.0, cutoff = { keys = [[0, 300], [2, 6000]], ease = "linear" } }
+
+[[sound.stage]]
+id = "echo"
+module = "fx/echo.wasm"
+on = "master"
+params = { cutoff = 20000, feedback = 0.6, mix = 0.7 }
+reset = ["CUE_HOLD_START"]
+
+[[shot]]
+id = "open"
+scene = "scenes/plain.glsl"
+duration = 1.25
+
+[[shot]]
+id = "hold"
+scene = "scenes/plain.glsl"
+duration = 0.75

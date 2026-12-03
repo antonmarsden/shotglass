@@ -24,6 +24,14 @@ volume = 0.8
 # voice = "audio/line-01.flac"
 # score = { file = "music/score.flac", at = 12.0, gain = 0.8 }
 
+# Sound stages: effects with memory (reverb, filters, compressors) as WebAssembly modules,
+# run after the mix in file order (docs/sound.md):
+# [[sound.stage]]
+# id = "verb"
+# module = "fx/verb.wasm"     # its parameters in fx/verb.json (FAUST's dsp-meta.json)
+# on = "master"
+# params = { mix = 0.3 }
+
 [[shot]]
 id = "first"
 scene = "scenes/first.glsl"

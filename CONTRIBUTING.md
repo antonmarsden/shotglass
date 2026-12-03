@@ -253,7 +253,7 @@ contact sheet (`shotglass strip`, 8 frames at 320x180) and the soundtrack
   docker build -f docker/test.Dockerfile -t shotglass-test .
   docker run --init --rm -v "$PWD/tests/golden:/src/tests/golden" -e SHOTGLASS_BLESS=1 \
       shotglass-test xvfb-run -a cargo test --release --no-default-features \
-      --features strict-glsl,video --test golden
+      --features strict-glsl,video,sound-stages --test golden
   ```
 
   The image leaves out the `webm` feature (it needs CMake and the SVT-AV1 sources),

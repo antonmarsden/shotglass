@@ -23,3 +23,6 @@
 *.mp3 binary
 *.ogg binary
 *.opus binary
+
+# WebAssembly sound stages (#200).
+*.wasm binary

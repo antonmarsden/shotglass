@@ -53,6 +53,13 @@ mix = "mix.glsl"              # optional; without it, music and shot sounds are 
 mix_lookback = 1.0            # how far back (s) the mix may read music()/sfx(); default 1
 volume = 0.9
 
+# [[sound.stage]]             # optional, any number, run in order after the mix (docs/sound.md)
+# id = "verb"
+# module = "<kit/sound/zita_rev1.wasm>"   # WebAssembly; its parameters in <module>.json
+# on = "master"
+# params = { mix = 0.3 }      # by the module's parameter names; constants or keyframes
+# reset = ["CUE_WALL_END"]    # optional: cues or seconds
+
 [[shot]]
 id = "wall"
 scene = "scenes/shadow.glsl"

@@ -4,7 +4,7 @@
 //! tests/films/blends, the layer films, tests/films/footage, image sequences, tests/films/footage-places, footage in a shot, layer, comp and buffer, tests/films/footage-video, video channels, tests/films/glyphs, glyph runs and
 //! subtitles, tests/films/feedback, feedback buffers, tests/films/comp-feedback, buffers
 //! in comps, tests/films/warm-loop, `loop = "warm"`, tests/films/layer-feedback, buffers
-//! in the layer stack, and both
+//! in the layer stack, tests/films/stages, sound stages, and both
 //! of tests/films/loop, a `loop = true` film) and compares them with reference PNGs and WAVs in tests/golden/, so "compiles but looks (or sounds) wrong" fails `cargo test` (and
 //! CI, on software OpenGL).
 //!
@@ -625,6 +625,74 @@ fn sampled_soundtrack() {
         "sampled",
         &root().join("tests").join("films").join("sampled"),
     );
+}
+
+/// Sound stages (#200): tests/films/stages, plucks through two WebAssembly stages on the
+/// master (a lowpass opening over the film, then an echo that resets at 1.25 s). The
+/// module is checked in (fx/echo.wasm, from fx/echo.wat).
+#[test]
+fn stages_soundtrack() {
+    if skip() {
+        return;
+    }
+    if !cfg!(feature = "sound-stages") {
+        eprintln!("stages_soundtrack: skipped (needs the sound-stages feature)");
+        return;
+    }
+    golden_sound("stages", &root().join("tests").join("films").join("stages"));
+}
+
+/// A film whose only sound comes from a stage (#200): `shotglass wav` writes it (stages
+/// count as sound for `has_sound`, which wav, export and the player share). The
+/// counter module outputs its block count, 1, 2, …, from silence.
+#[test]
+fn stage_only_film_has_sound() {
+    if skip() || !cfg!(feature = "sound-stages") {
+        return;
+    }
+    let dir = out_dir().join("stage-only");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("fx")).unwrap();
+    let fx = root().join("tests").join("films").join("stages").join("fx");
+    for f in ["counter.wasm", "counter.json"] {
+        std::fs::copy(fx.join(f), dir.join("fx").join(f)).unwrap();
+    }
+    std::fs::write(
+        dir.join("s.glsl"),
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.0, 0.0, 0.0, 1.0); }
+",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("movie.toml"),
+        r#"
+fps = 30
+[[sound.stage]]
+id = "count"
+module = "fx/counter.wasm"
+on = "master"
+[[shot]]
+id = "a"
+scene = "s.glsl"
+duration = 0.1
+"#,
+    )
+    .unwrap();
+    let wav = dir.join("out.wav");
+    let out = shotglass(&[
+        "wav".as_ref(),
+        dir.as_os_str(),
+        "--out".as_ref(),
+        wav.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "wav refused a film whose sound is a stage"
+    );
+    // 16-bit PCM after a 44-byte header: the counter (1, 2, …) clamped to full scale.
+    let bytes = std::fs::read(&wav).unwrap();
+    let first = i16::from_le_bytes([bytes[44], bytes[45]]);
+    assert_eq!(first, i16::MAX, "the stage's output, not silence");
 }
 
 #[test]

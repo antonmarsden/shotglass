@@ -701,3 +701,480 @@ duration = 0.75
     }
     Ok("CPU sum, GLSL bus and loop seam agree bit for bit with whole-file PCM".into())
 }
+
+/// The checked-in test module (#200): a lowpass into a feedback echo, FAUST's ABI.
+const ECHO_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/echo.wasm");
+const ECHO_META: &str = include_str!("../../tests/films/stages/fx/echo.json");
+
+/// Two stages on the master: a lowpass whose cutoff moves (keyframes per block) and an
+/// echo that resets when shot b starts (`reset_echo`).
+fn stages_toml(reset_echo: bool) -> String {
+    format!(
+        r#"
+[[sound.stage]]
+id = "tone"
+module = "fx/echo.wasm"
+on = "master"
+params = {{ mix = 0.0, feedback = 0.0, cutoff = {{ keys = [[0, 400], [2, 8000]], ease = "linear" }} }}
+
+[[sound.stage]]
+id = "echo"
+module = "fx/echo.wasm"
+on = "master"
+params = {{ cutoff = 20000, feedback = 0.7, mix = 0.8 }}
+{}
+"#,
+        if reset_echo {
+            "reset = [\"CUE_B_START\"]"
+        } else {
+            ""
+        }
+    )
+}
+
+const COUNTER_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/counter.wasm");
+const TRAP_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/trap.wasm");
+
+fn write_echo(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir.join("fx"))?;
+    std::fs::write(dir.join("fx/echo.wasm"), ECHO_WASM)?;
+    std::fs::write(dir.join("fx/echo.json"), ECHO_META)?;
+    Ok(())
+}
+
+fn first_difference(a: &[f32], b: &[f32]) -> Option<usize> {
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| x.to_bits() != y.to_bits())
+        .or((a.len() != b.len()).then_some(a.len().min(b.len())))
+}
+
+/// Sound stages (#200): the fold over fixed blocks gives the same samples whatever the
+/// chunk size, the order chunks are asked for (seeks restore checkpoints or start over)
+/// and streamed or blocking synthesis; stages change the sound; a reset cuts the echo
+/// exactly at its sample and changes nothing before it.
+pub(super) fn sound_stages(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    let plain = sound_fixture(dir)?;
+    write_echo(dir)?;
+    let m = movie(dir, &format!("{SOUND_MOVIE}{}", stages_toml(true)))?;
+    let whole = render_sound(gl, &m, crate::gfx::AUDIO_BLOCK)?;
+    let dry = render_sound(gl, &plain, crate::gfx::AUDIO_BLOCK)?;
+    if whole.len() != dry.len() {
+        bail!(
+            "stages changed the length: {} vs {}",
+            whole.len(),
+            dry.len()
+        );
+    }
+    let moved = whole
+        .iter()
+        .zip(&dry)
+        .filter(|(a, b)| (*a - *b).abs() > 1e-3)
+        .count();
+    if moved < whole.len() / 4 {
+        bail!(
+            "the stages hardly changed the sound ({moved} of {} samples)",
+            whole.len()
+        );
+    }
+    for chunk in [32768, 7919, 128 * 3 + 1] {
+        let parts = render_sound(gl, &m, chunk)?;
+        if let Some(i) = first_difference(&parts, &whole) {
+            let msg = format!(
+                "chunk {chunk}: staged sound differs at {:.4}s",
+                (i / 2) as f32 / 48000.0
+            );
+            sound_mismatch(gl, &mut notes, msg)?;
+        }
+    }
+
+    // Seeks: ask for chunks out of order (a late one, back to an earlier one past a
+    // checkpoint, the start, …) on one soundtrack; with the default checkpoint budget,
+    // room for two checkpoints of both stages (one page of memory each), and none.
+    let chunk = 7919;
+    let one = 2 * 65536;
+    for budget in [None, Some(2 * one + one / 2), Some(one - 1)] {
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(chunk);
+        if let Some(b) = budget {
+            st.set_stage_checkpoint_budget(b);
+        }
+        st.set_movie(&mut r, &m, 48000)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let n = st.total_chunks();
+        let mut order = vec![n - 1, 6, 0, n / 2, 1];
+        order.extend((0..n).filter(|c| ![n - 1, 6, 0, n / 2, 1].contains(c)));
+        for c in order {
+            if let Some(b) = budget
+                && st.stage_checkpoint_bytes() > b
+            {
+                bail!(
+                    "stage checkpoints take {} bytes, over the {b}-byte budget",
+                    st.stage_checkpoint_bytes()
+                );
+            }
+            let d = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+            let want = &whole[c * chunk * 2..(c * chunk * 2 + d.len())];
+            if let Some(i) = first_difference(&d, want) {
+                let msg = format!(
+                    "seeking to chunk {c}: differs from the straight run at {:.4}s",
+                    (c * chunk + i / 2) as f32 / 48000.0
+                );
+                sound_mismatch(gl, &mut notes, msg)?;
+            }
+            // The player drops chunks it has played; the fold must not need them.
+            st.evict(c..c + 1);
+        }
+        if budget.is_none() && st.stage_checkpoint_bytes() == 0 {
+            bail!("no stage checkpoints were kept: seeks were all cold starts");
+        }
+    }
+
+    // Streaming: never waits for the GPU, same bits.
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    st.set_movie(&mut r, &m, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let n = st.total_chunks();
+    let mut got: Vec<Option<Arc<Vec<f32>>>> = vec![None; n];
+    let start = Instant::now();
+    let mut frames = 0;
+    while got.iter().any(|c| c.is_none()) {
+        if start.elapsed().as_secs() > 60 {
+            bail!("streaming staged sound didn't finish in 60 s ({frames} frames)");
+        }
+        let wanted: Vec<usize> = (0..n).filter(|&c| got[c].is_none()).collect();
+        let deadline = Instant::now() + std::time::Duration::from_millis(4);
+        for (c, d) in st
+            .stream(&mut r, &wanted, 2, deadline)
+            .map_err(|e| anyhow!(e))?
+        {
+            got[c] = Some(d);
+        }
+        frames += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Streaming in order never makes the fold go back: a chunk that stops early (its
+    // input still on the GPU) holds the fold until it's done.
+    if st.stage_restarts() != 0 {
+        bail!(
+            "streaming in order made the stage fold go back {} time(s)",
+            st.stage_restarts()
+        );
+    }
+    if r.blocking_audio_reads != 0 {
+        bail!(
+            "streaming staged sound waited for the GPU {} time(s)",
+            r.blocking_audio_reads
+        );
+    }
+    let streamed: Vec<f32> = got.into_iter().flat_map(|c| c.unwrap().to_vec()).collect();
+    if let Some(i) = first_difference(&streamed, &whole) {
+        let msg = format!(
+            "streamed staged sound differs at {:.4}s",
+            (i / 2) as f32 / 48000.0
+        );
+        sound_mismatch(gl, &mut notes, msg)?;
+    }
+
+    // A reset: identical before its sample, the echo cut after it.
+    let unreset = movie(dir, &format!("{SOUND_MOVIE}{}", stages_toml(false)))?;
+    let free = render_sound(gl, &unreset, crate::gfx::AUDIO_BLOCK)?;
+    let cue = m.shots[1].start as f64;
+    let at = (cue * 48000.0).round() as usize;
+    // Two renders of the GLSL input differ slightly on inexact renderers (the Apple
+    // Software Renderer): there a difference before the reset is a note, not a failure.
+    match first_difference(&free, &whole) {
+        Some(i) if i / 2 == at => {}
+        Some(i) if i / 2 < at => sound_mismatch(
+            gl,
+            &mut notes,
+            format!(
+                "the echo's reset at {cue} s (sample {at}) changed sample {} first",
+                i / 2
+            ),
+        )?,
+        Some(i) => bail!(
+            "the echo's reset at {cue} s (sample {at}) changed nothing until sample {}",
+            i / 2
+        ),
+        None => bail!("the echo's reset at {cue} s changed nothing"),
+    }
+    notes.push(format!("{frames} streaming frames"));
+    Ok(notes.join("; "))
+}
+
+/// Sound stages in a loop film (#200): the fold is warm, like `loop = "warm"` buffers.
+/// One period of a 0.5 s loop equals the second period of the same material played
+/// twice without `loop`, so an echo rings over the seam into the first play too;
+/// chunk sizes agree, and asking for chunk 0 after the last restores the seam.
+pub(super) fn sound_stages_loop(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    write(
+        dir,
+        &[
+            ("s.glsl", &scene("fragColor = vec4(0.0, 0.0, 0.0, 1.0);")),
+            // Exactly periodic in samples (24000 = 0.5 s): a pluck at the start of each period.
+            (
+                "music.glsl",
+                "vec2 mainSound(int samp, float time) {\n  float t = float(samp % 24000) / 48000.0;\n  float s = 0.3 * exp(-25.0 * t) * sin(6.2831853 * float(samp % 160) / 160.0);\n  return vec2(s, s * 0.8);\n}\n",
+            ),
+        ],
+    )?;
+    write_echo(dir)?;
+    let stage = r#"
+[[sound.stage]]
+id = "echo"
+module = "fx/echo.wasm"
+on = "master"
+params = { cutoff = 20000, feedback = 0.75, mix = 0.8 }
+"#;
+    let looped = movie(
+        dir,
+        &format!(
+            "fps = 30\nloop = true\n[sound]\nmusic = \"music.glsl\"\n{stage}\n[[shot]]\nid = \"a\"\nscene = \"s.glsl\"\nduration = 0.5\n"
+        ),
+    )?;
+    let twice = movie(
+        dir,
+        &format!(
+            "fps = 30\n[sound]\nmusic = \"music.glsl\"\n{stage}\n[[shot]]\nid = \"a\"\nscene = \"s.glsl\"\nduration = 1.0\n"
+        ),
+    )?;
+    let long = render_sound(gl, &twice, crate::gfx::AUDIO_BLOCK)?;
+    let period = render_sound(gl, &looped, crate::gfx::AUDIO_BLOCK)?;
+    if period.len() * 2 != long.len() {
+        bail!("{} samples looped vs {} unlooped", period.len(), long.len());
+    }
+    if let Some(i) = first_difference(&period, &long[period.len()..]) {
+        sound_mismatch(
+            gl,
+            &mut notes,
+            format!(
+                "the looped period differs from the second unlooped one at {:.4}s",
+                (i / 2) as f32 / 48000.0
+            ),
+        )?;
+    }
+    // The first play already rings with the end's echo: it differs from a cold start.
+    if first_difference(&period, &long[..period.len()]).is_none() {
+        bail!("the loop's first period is the cold one: no echo over the seam");
+    }
+    for chunk in [7919, 4096] {
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(chunk);
+        st.set_movie(&mut r, &looped, 48000)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let n = st.total_chunks();
+        // Play to the end, then wrap to the start (the seam checkpoint), then again.
+        for c in (0..n).chain([0, 1, n - 1, 0]) {
+            let d = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+            let want = &period[c * chunk * 2..c * chunk * 2 + d.len()];
+            if let Some(i) = first_difference(&d, want) {
+                sound_mismatch(
+                    gl,
+                    &mut notes,
+                    format!(
+                        "chunk {chunk}, chunk {c}: differs at {:.4}s",
+                        (c * chunk + i / 2) as f32 / 48000.0
+                    ),
+                )?;
+            }
+            st.evict(c..c + 1);
+        }
+    }
+    Ok(notes.join("; "))
+}
+
+/// Live reload across the last stage (#200): a film at volume 0.6 without stages, then
+/// with one, then without again, on one soundtrack (cached and queued chunks carried
+/// over), equals a fresh soundtrack each time: raw and finished audio never share a key.
+pub(super) fn sound_stages_reload(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    sound_fixture(dir)?;
+    write_echo(dir)?;
+    let quiet = SOUND_MOVIE.replacen(
+        "[sound]
+",
+        "[sound]
+volume = 0.6
+",
+        1,
+    );
+    let plain = movie(dir, &quiet)?;
+    let staged = movie(dir, &format!("{quiet}{}", stages_toml(false)))?;
+    let chunk = 7919;
+    let fresh_plain = render_sound(gl, &plain, chunk)?;
+    let fresh_staged = render_sound(gl, &staged, chunk)?;
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    for (step, (m, want)) in [
+        (&plain, &fresh_plain),
+        (&staged, &fresh_staged),
+        (&plain, &fresh_plain),
+        (&staged, &fresh_staged),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        st.set_movie(&mut r, m, 48000)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        // Stream a little first, so blocks are in flight across the next edit too.
+        let deadline = Instant::now() + std::time::Duration::from_millis(2);
+        st.stream(&mut r, &[0, 1, 2], 4, deadline)
+            .map_err(|e| anyhow!(e))?;
+        let mut got = vec![];
+        for c in 0..st.total_chunks() {
+            got.extend_from_slice(&st.chunk(&mut r, c).map_err(|e| anyhow!(e))?);
+        }
+        if let Some(i) = first_difference(&got, want) {
+            sound_mismatch(
+                gl,
+                &mut notes,
+                format!(
+                    "edit {step}: differs from a fresh soundtrack at {:.4}s",
+                    (i / 2) as f32 / 48000.0
+                ),
+            )?;
+        }
+    }
+    st.release(&mut r);
+    Ok(notes.join("; "))
+}
+
+/// A block that fails (#200) leaves the fold safe to retry: a counter stage feeds a stage
+/// that traps on its sixth block. Asking again must fail the same way (the counter
+/// rebuilt, not stepped twice), and an earlier chunk afterwards is still exact.
+pub(super) fn sound_stages_failure(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    std::fs::create_dir_all(dir.join("fx"))?;
+    for (name, wasm) in [("counter", COUNTER_WASM), ("trap", TRAP_WASM)] {
+        std::fs::write(dir.join(format!("fx/{name}.wasm")), wasm)?;
+        std::fs::write(
+            dir.join(format!("fx/{name}.json")),
+            r#"{ "size": 16, "inputs": 2, "outputs": 2, "ui": [] }"#,
+        )?;
+    }
+    write(
+        dir,
+        &[("s.glsl", &scene("fragColor = vec4(0.0, 0.0, 0.0, 1.0);"))],
+    )?;
+    let m = movie(
+        dir,
+        r#"
+fps = 30
+[[sound.stage]]
+id = "count"
+module = "fx/counter.wasm"
+on = "master"
+[[sound.stage]]
+id = "trap"
+module = "fx/trap.wasm"
+on = "master"
+[[shot]]
+id = "a"
+scene = "s.glsl"
+duration = 0.1
+"#,
+    )?;
+    let chunk = 256; // blocks 0-1 in chunk 0, block 5 (the trap) in chunk 2
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    st.set_movie(&mut r, &m, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let first = st.chunk(&mut r, 0).map_err(|e| anyhow!(e))?;
+    if first
+        .iter()
+        .step_by(2)
+        .take(256)
+        .any(|&x| !(1.0..=2.0).contains(&x))
+    {
+        bail!("the counter's first chunk isn't blocks 1 and 2");
+    }
+    st.chunk(&mut r, 1).map_err(|e| anyhow!(e))?;
+    for attempt in 1..=3 {
+        match st.chunk(&mut r, 2) {
+            Err(e) if e.contains("unreachable") || e.contains("trap") => {}
+            Err(e) => bail!("attempt {attempt}: an unexpected error: {e}"),
+            Ok(_) => bail!(
+                "attempt {attempt}: the trapping block went through (the counter stepped twice after the failure)"
+            ),
+        }
+    }
+    // Streaming starts no block once its deadline has passed (the input here is ready
+    // at once: no sound shaders, so only the deadline can stop the fold).
+    let solo = movie(
+        dir,
+        r#"
+fps = 30
+[[sound.stage]]
+id = "count"
+module = "fx/counter.wasm"
+on = "master"
+[[shot]]
+id = "a"
+scene = "s.glsl"
+duration = 0.1
+"#,
+    )?;
+    let mut r2 = Renderer::new(gl.clone())?;
+    let mut fresh = Soundtrack::with_chunk(4096);
+    fresh
+        .set_movie(&mut r2, &solo, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let past = Instant::now() - std::time::Duration::from_millis(1);
+    fresh
+        .stream(&mut r2, &[0], 4, past)
+        .map_err(|e| anyhow!(e))?;
+    if fresh.stage_blocks() != 0 {
+        bail!(
+            "an expired deadline still ran {} stage block(s)",
+            fresh.stage_blocks()
+        );
+    }
+    let later = Instant::now() + std::time::Duration::from_secs(5);
+    let done = fresh
+        .stream(&mut r2, &[0], 4, later)
+        .map_err(|e| anyhow!(e))?;
+    if done.len() != 1 || fresh.stage_blocks() != 4096 / 128 {
+        bail!(
+            "with time left, streaming ran {} blocks and finished {} chunk(s)",
+            fresh.stage_blocks(),
+            done.len()
+        );
+    }
+    // A seek with an expired deadline doesn't restore either (that copies every stage's
+    // memory): the fold is past chunk 0, so asking for it again would go back.
+    fresh.evict(0..0);
+    let (blocks, restarts) = (fresh.stage_blocks(), fresh.stage_restarts());
+    let past = Instant::now() - std::time::Duration::from_millis(1);
+    fresh
+        .stream(&mut r2, &[0], 4, past)
+        .map_err(|e| anyhow!(e))?;
+    if (fresh.stage_blocks(), fresh.stage_restarts()) != (blocks, restarts) {
+        bail!(
+            "an expired deadline still went back ({} restarts) or ran blocks ({})",
+            fresh.stage_restarts() - restarts,
+            fresh.stage_blocks() - blocks
+        );
+    }
+    // Back before the failure: exact again.
+    st.evict(0..0);
+    let again = st.chunk(&mut r, 0).map_err(|e| anyhow!(e))?;
+    if first_difference(&again, &first).is_some() {
+        bail!("chunk 0 after the failure differs from before it");
+    }
+    Ok(String::new())
+}
