@@ -13,8 +13,11 @@ pub(super) struct StageFile {
     module: String,
     /// Its parameters' JSON (FAUST's `dsp-meta.json`); default: the module with `.json`.
     meta: Option<String>,
-    /// Where it runs: "master" (after the mix). Buses and shots come later.
+    /// Where it runs: "music", "sfx" or "files" (a bus, before the mix) or "master"
+    /// (after it). Shots come later.
     on: String,
+    /// A second input: a bus as it is before its own stages (ducking, gating).
+    sidechain: Option<String>,
     /// Constants or keyframes, by the module's parameter names.
     #[serde(default)]
     params: BTreeMap<String, toml::Value>,
@@ -27,6 +30,9 @@ pub(super) struct StageFile {
 #[derive(Clone, Debug)]
 pub struct SoundStage {
     pub id: String,
+    pub on: StageOn,
+    /// A bus read as a second stereo input (the module then has 4 inputs).
+    pub sidechain: Option<StageOn>,
     pub module: FileRef,
     pub meta: FileRef,
     /// By the module's parameter names (checked at load), in name order.
@@ -45,9 +51,44 @@ pub struct LoadedStage {
     pub hash: String,
 }
 
-/// Stage places that will come with later phases of #200.
-const LATER_PLACES: &str = "\"master\" (stages on the music, sfx and files buses and on \
-                            shots arrive in a later version)";
+/// Where a stage runs (#200): on a bus before the mix, or on the master after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StageOn {
+    Music,
+    Sfx,
+    Files,
+    Master,
+}
+
+impl StageOn {
+    pub const ALL: [StageOn; 4] = [
+        StageOn::Music,
+        StageOn::Sfx,
+        StageOn::Files,
+        StageOn::Master,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StageOn::Music => "music",
+            StageOn::Sfx => "sfx",
+            StageOn::Files => "files",
+            StageOn::Master => "master",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    fn bus(name: &str) -> Option<StageOn> {
+        StageOn::ALL[..3].iter().copied().find(|b| b.name() == name)
+    }
+}
+
+/// Where stages may run so far.
+const PLACES: &str = "\"music\", \"sfx\", \"files\" or \"master\" (stages on shots arrive in \
+                      a later version)";
 
 pub(super) fn parse_stages(
     files: &[StageFile],
@@ -56,7 +97,16 @@ pub(super) fn parse_stages(
     shots: &[Shot],
     layers: &[Layer],
     duration: f32,
+    buses: &[StageOn],
 ) -> Result<Vec<SoundStage>> {
+    let missing = |b: StageOn| match b {
+        _ if buses.contains(&b) => None,
+        StageOn::Music => Some("the film has no music track ([sound] music)"),
+        StageOn::Files => {
+            Some("the film places no audio files on its timeline ([audio] with `at`)")
+        }
+        _ => None,
+    };
     let mut out: Vec<SoundStage> = vec![];
     for f in files {
         let what = format!("[[sound.stage]] {}", f.id);
@@ -70,12 +120,35 @@ pub(super) fn parse_stages(
         if out.iter().any(|s| s.id == f.id) {
             bail!("{what}: two stages have this id");
         }
-        if f.on != "master" {
-            bail!(
-                "{what}: on = \"{}\": the place must be {LATER_PLACES}",
-                f.on
-            );
+        let on = match f.on.as_str() {
+            "master" => StageOn::Master,
+            o => StageOn::bus(o)
+                .ok_or_else(|| anyhow!("{what}: on = \"{o}\": the place must be {PLACES}"))?,
+        };
+        if let Some(why) = missing(on) {
+            bail!("{what}: on = \"{}\", but {why}", f.on);
         }
+        let sidechain = match &f.sidechain {
+            None => None,
+            Some(b) => {
+                let side = StageOn::bus(b).ok_or_else(|| {
+                    anyhow!(
+                        "{what}: sidechain = \"{b}\": it must be a bus: \"music\", \"sfx\" or \
+                         \"files\""
+                    )
+                })?;
+                if side == on {
+                    bail!(
+                        "{what}: sidechain = \"{b}\" is the bus the stage is on; a side-chain \
+                         is another bus"
+                    );
+                }
+                if let Some(why) = missing(side) {
+                    bail!("{what}: sidechain = \"{b}\", but {why}");
+                }
+                Some(side)
+            }
+        };
         let module = file_ref(&format!("{what} module"), &f.module, specs, root)?;
         let meta_text = match &f.meta {
             Some(m) => m.clone(),
@@ -127,6 +200,8 @@ pub(super) fn parse_stages(
         resets.dedup();
         out.push(SoundStage {
             id: f.id.clone(),
+            on,
+            sidechain,
             module,
             meta,
             params,
@@ -210,6 +285,19 @@ impl Movie {
                         p.max
                     );
                 }
+            }
+            let want = if s.sidechain.is_some() { 4 } else { 2 };
+            if meta.inputs != want {
+                bail!(
+                    "{what}: the module has {} inputs; {}",
+                    meta.inputs,
+                    if want == 4 {
+                        "with a sidechain it needs 4 (the stage's input, then the side-chain)"
+                    } else {
+                        "without a sidechain it needs 2 (4 are for a side-chain: set \
+                         sidechain = \"<bus>\")"
+                    }
+                );
             }
             let module = crate::stage::Module::load(&wasm, meta)
                 .with_context(|| format!("{what}: module \"{}\"", s.module.label))?;

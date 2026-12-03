@@ -1,13 +1,28 @@
 # Golden film for sound stages (#200, tests/golden.rs): plucks every 0.5 s through two
 # WebAssembly stages on the master. "tone" is the echo module used as a plain lowpass
 # (mix 0) whose cutoff opens over the film; "echo" rings each pluck on, and resets at
-# 1.25 s, so the echo of the third pluck is cut there. The module is checked in
-# (fx/echo.wasm, assembled from fx/echo.wat), never from the kit.
+# 1.25 s, so the echo of the third pluck is cut there. On the buses: knocks during
+# "hold" ring in a short room ("room", on sfx) and duck the music ("duck", on music,
+# keyed by the sfx bus as it is). The modules are checked in (fx/*.wasm, assembled
+# from fx/*.wat), never from the kit.
 title = "stages"
 fps = 30
 
 [sound]
 music = "music.glsl"
+
+[[sound.stage]]
+id = "duck"
+module = "fx/duck.wasm"
+on = "music"
+sidechain = "sfx"
+params = { depth = 0.85 }
+
+[[sound.stage]]
+id = "room"
+module = "fx/echo.wasm"
+on = "sfx"
+params = { cutoff = 2500, feedback = 0.4, mix = 0.5 }
 
 [[sound.stage]]
 id = "tone"
@@ -31,3 +46,4 @@ duration = 1.25
 id = "hold"
 scene = "scenes/plain.glsl"
 duration = 0.75
+sound = "sfx/knock.glsl"

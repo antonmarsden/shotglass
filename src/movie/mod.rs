@@ -23,7 +23,7 @@ use comps::*;
 pub use sequence::wrap_time;
 use sequence::*;
 use stages::*;
-pub use stages::{LoadedStage, SoundStage};
+pub use stages::{LoadedStage, SoundStage, StageOn};
 
 // ---------------------------------------------------------------- file format
 
@@ -2650,6 +2650,18 @@ impl Movie {
             &shots,
             &layers,
             duration,
+            &[
+                (
+                    f.sound.as_ref().is_some_and(|s| s.music.is_some()),
+                    StageOn::Music,
+                ),
+                (true, StageOn::Sfx),
+                (audio.iter().any(|a| a.at.is_some()), StageOn::Files),
+                (true, StageOn::Master),
+            ]
+            .into_iter()
+            .filter_map(|(has, b)| has.then_some(b))
+            .collect::<Vec<_>>(),
         )?;
         let mut library_refs = library_refs;
         library_refs.extend(

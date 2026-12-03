@@ -9,7 +9,8 @@
 //! init(dsp: i32, sample_rate: i32)              state to its start value
 //! setParamValue(dsp: i32, index: i32, v: f32)   a parameter (index from the metadata)
 //! compute(dsp: i32, frames: i32, ins: i32, outs: i32)   planar f32, pointer arrays
-//! getNumInputs(dsp: i32) -> i32                 2
+//! getNumInputs(dsp: i32) -> i32                 2, or 4 with a side-chain (its input, then
+//!                                               the side-chain bus, each left, right)
 //! getNumOutputs(dsp: i32) -> i32                2
 //! ```
 //!
@@ -267,7 +268,12 @@ mod stub {
         pub fn set_param(&mut self, _index: i32, _v: f32) -> Result<()> {
             match *self {}
         }
-        pub fn process(&mut self, _input: &[f32], _out: &mut [f32]) -> Result<()> {
+        pub fn process_side(
+            &mut self,
+            _input: &[f32],
+            _side: Option<&[f32]>,
+            _out: &mut [f32],
+        ) -> Result<()> {
             match *self {}
         }
         pub fn reset(&mut self) {
@@ -409,9 +415,10 @@ mod imp {
             check_restorable(wasm)?;
             let module = wasmtime::Module::new(engine(), wasm)
                 .map_err(|e| anyhow!("not a WebAssembly module the engine can compile: {e:#}"))?;
-            if (meta.inputs, meta.outputs) != (2, 2) {
+            if !matches!((meta.inputs, meta.outputs), (2, 2) | (4, 2)) {
                 bail!(
-                    "has {} inputs and {} outputs; a stage is stereo in, stereo out (2 and 2)",
+                    "has {} inputs and {} outputs; a stage is stereo in, stereo out (2 and 2), \
+                     or 4 inputs and 2 outputs with a side-chain",
                     meta.inputs,
                     meta.outputs
                 );
@@ -520,7 +527,9 @@ mod imp {
         /// Pointer arrays, then planar buffers: in L, in R, out L, out R.
         ins: i32,
         outs: i32,
-        bufs: [usize; 4],
+        /// Planar buffers: the inputs (2 or 4), then the 2 outputs.
+        bufs: Vec<usize>,
+        n_in: usize,
         start: Snapshot,
     }
 
@@ -597,8 +606,9 @@ mod imp {
             let ins = (m.meta.size as usize).next_multiple_of(16);
             let outs = ins + 16;
             let b0 = outs + 16;
-            let bufs = [0, 1, 2, 3].map(|i| b0 + i * BLOCK * 4);
-            let end = bufs[3] + BLOCK * 4;
+            let n_in = m.meta.inputs as usize;
+            let bufs: Vec<usize> = (0..n_in + 2).map(|i| b0 + i * BLOCK * 4).collect();
+            let end = bufs[n_in + 1] + BLOCK * 4;
             if end > memory.data_size(&store) {
                 let pages = (end - memory.data_size(&store)).div_ceil(PAGE);
                 memory.grow(&mut store, pages as u64).map_err(|_| {
@@ -611,7 +621,7 @@ mod imp {
             }
             {
                 let d = memory.data_mut(&mut store);
-                for (at, ptrs) in [(ins, &bufs[0..2]), (outs, &bufs[2..4])] {
+                for (at, ptrs) in [(ins, &bufs[..n_in]), (outs, &bufs[n_in..])] {
                     for (k, p) in ptrs.iter().enumerate() {
                         d[at + 4 * k..at + 4 * k + 4].copy_from_slice(&(*p as u32).to_le_bytes());
                     }
@@ -619,20 +629,21 @@ mod imp {
             }
             let call_err = |what: &str, e: wasmtime::Error| anyhow!("{what} failed: {e:#}");
             let init: TypedFunc<(i32, i32), ()> = inst.get_typed_func(&mut store, "init")?;
-            let n_in: TypedFunc<i32, i32> = inst.get_typed_func(&mut store, "getNumInputs")?;
+            let num_in: TypedFunc<i32, i32> = inst.get_typed_func(&mut store, "getNumInputs")?;
             let n_out: TypedFunc<i32, i32> = inst.get_typed_func(&mut store, "getNumOutputs")?;
             init.call(&mut store, (0, rate as i32))
                 .map_err(|e| call_err("init", e))?;
             let io = (
-                n_in.call(&mut store, 0)
+                num_in
+                    .call(&mut store, 0)
                     .map_err(|e| call_err("getNumInputs", e))?,
                 n_out
                     .call(&mut store, 0)
                     .map_err(|e| call_err("getNumOutputs", e))?,
             );
-            if io != (2, 2) {
+            if io != (n_in as i32, 2) {
                 bail!(
-                    "says it has {} inputs and {} outputs; a stage is stereo (2 and 2)",
+                    "says it has {} inputs and {} outputs; its metadata says {n_in} and 2",
                     io.0,
                     io.1
                 );
@@ -656,6 +667,7 @@ mod imp {
                 ins: ins as i32,
                 outs: outs as i32,
                 bufs,
+                n_in,
                 start: Snapshot {
                     mem: vec![],
                     globals: vec![],
@@ -695,16 +707,41 @@ mod imp {
         }
 
         /// Run one block: `input` interleaved stereo, `out` the same length (≤ BLOCK
-        /// frames). NaNs come out as 0.
+        /// frames). NaNs come out as 0. A side-chain module reads silence as its side-chain.
         pub fn process(&mut self, input: &[f32], out: &mut [f32]) -> Result<()> {
+            self.process_side(input, None, out)
+        }
+
+        /// `process` with a side-chain: `side` interleaved stereo, as long as `input`
+        /// (ignored by a module without one; None is silence).
+        pub fn process_side(
+            &mut self,
+            input: &[f32],
+            side: Option<&[f32]>,
+            out: &mut [f32],
+        ) -> Result<()> {
             let n = input.len() / 2;
             debug_assert!(n <= BLOCK && out.len() == input.len());
+            debug_assert!(side.is_none_or(|s| s.len() == input.len()));
             {
                 let d = self.memory.data_mut(&mut self.store);
-                for (i, x) in input.as_chunks::<2>().0.iter().enumerate() {
-                    for (ch, v) in x.iter().enumerate() {
-                        let at = self.bufs[ch] + 4 * i;
-                        d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                let mut put = |first: usize, x: &[f32]| {
+                    for (i, x) in x.as_chunks::<2>().0.iter().enumerate() {
+                        for (ch, v) in x.iter().enumerate() {
+                            let at = self.bufs[first + ch] + 4 * i;
+                            d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                };
+                put(0, input);
+                if self.n_in == 4 {
+                    match side {
+                        Some(side) => put(2, side),
+                        None => {
+                            for &b in &self.bufs[2..4] {
+                                d[b..b + n * 4].fill(0);
+                            }
+                        }
                     }
                 }
             }
@@ -725,7 +762,7 @@ mod imp {
             let d = self.memory.data(&self.store);
             for (i, o) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 for (ch, v) in o.iter_mut().enumerate() {
-                    let at = self.bufs[2 + ch] + 4 * i;
+                    let at = self.bufs[self.n_in + ch] + 4 * i;
                     let x = f32::from_le_bytes(d[at..at + 4].try_into().unwrap());
                     *v = if x.is_nan() { 0.0 } else { x };
                 }
@@ -846,7 +883,7 @@ mod tests {
         fn the_checked_in_modules_are_their_wat() {
             let dir =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/films/stages/fx");
-            for name in ["echo", "counter", "trap"] {
+            for name in ["echo", "counter", "trap", "duck", "picky"] {
                 let wat = std::fs::read_to_string(dir.join(format!("{name}.wat"))).unwrap();
                 let built = wat::parse_str(&wat).unwrap();
                 let path = dir.join(format!("{name}.wasm"));
@@ -856,7 +893,7 @@ mod tests {
                 let file = std::fs::read(&path).unwrap_or_default();
                 assert!(
                     built == file,
-                    "tests/films/stages/fx/{name}.wasm is stale: rebuild it from {name}.wat                      (SHOTGLASS_BLESS=1 cargo test the_checked_in_modules) and re-bless                      the stages golden if it's the echo"
+                    "tests/films/stages/fx/{name}.wasm is stale: rebuild it from {name}.wat \n                     (SHOTGLASS_BLESS=1 cargo test the_checked_in_modules) and re-bless \n                     the stages golden if it's the echo or the duck"
                 );
                 let meta = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
                 Instance::new(

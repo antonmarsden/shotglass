@@ -69,7 +69,8 @@ those, use sound stages (below).
 ## Sound stages
 
 A sound stage is an effect with memory (a filter, a reverb, a compressor or limiter) that
-runs on the CPU after the mix, as a WebAssembly module. Modules come from libraries (the
+runs on the CPU, on a bus before the mix or on the master after it, as a WebAssembly
+module. Modules come from libraries (the
 kit) or the film folder; the engine doesn't compile them. [FAUST](https://faust.grame.fr)
 is the easiest way to write one (`faust2wasm`, from the faustwasm package), and Rust or
 C work too.
@@ -78,13 +79,31 @@ C work too.
 [[sound.stage]]
 id = "verb"
 module = "<kit/sound/zita_rev1.wasm>"   # or a film path, "fx/verb.wasm"
-on = "master"                           # after the mix (buses and shots come later)
+on = "master"                           # or "music", "sfx", "files" (shots come later)
 params = { mix = 0.3, decay = { keys = [[0, 2.0], [12, 6.0]] } }
 reset = ["CUE_ACT2_START", 30]          # optional: back to its start state here
 ```
 
-- Stages run in file order, each reading the one before. The film's `volume` and the
-  final clamp come after the last stage.
+- `on` is where it runs. `"music"`, `"sfx"` (every shot sound, faded) and `"files"`
+  (audio files placed with `at`) are the buses, before the mix: `music(samp)`,
+  `sfx(samp)` and `files(samp)` in `mainMix` read them processed (or, without a mix
+  shader, their sum is). `"master"` is after the mix. `"music"` needs a music track and
+  `"files"` placed audio files.
+- Stages on one place run in file order, each reading the one before. The film's
+  `volume` and the final clamp come after the last master stage.
+- **Side-chain:** `sidechain = "sfx"` (or `"music"`, `"files"`) gives the stage a second
+  input, another bus as it is before its own stages: ducking music under effects,
+  gating, keyed compression. The module then has 4 inputs (its own left and right, then
+  the side-chain's); a stage on the master can be keyed by a bus too.
+
+```toml
+[[sound.stage]]
+id = "duck"
+module = "fx/duck.wasm"
+on = "music"
+sidechain = "sfx"                       # the music drops while effects play
+```
+
 - `params` are the module's parameters by name, as constants or keyframes (like
   `uniforms`), evaluated once per block of 128 samples. A name the module doesn't have,
   or a value outside its range, refuses the film.

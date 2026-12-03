@@ -401,6 +401,18 @@ const CHECKS: &[Check] = &[
         run: sound_stages_loop,
     },
     Check {
+        name: "sound stages: on the music and sfx buses with a side-chain (= the CPU reference), under a mix and a keyed master stage",
+        run: sound_stages_buses,
+    },
+    Check {
+        name: "sound stages: on the files bus of a loop film (= the CPU reference, warm over the seam)",
+        run: sound_stages_files,
+    },
+    Check {
+        name: "sound stages: a live reload that fails at the device rate keeps every old fold; budget shares shrink at once",
+        run: sound_stages_reload_places,
+    },
+    Check {
         name: "export writes every frame and sample, matching still and wav",
         run: export_lossless,
     },

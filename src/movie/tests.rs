@@ -3991,11 +3991,13 @@ on = \"master\"
     assert!(err(&one("reset = [\"CUE_NOPE_START\"]")).contains("isn't a cue"));
     assert!(err(&one("params = { a = [1, 2] }")).contains("must be a number"));
     assert!(err(&one("bypass = true")).contains("unknown field"));
-    let e = err("[[sound.stage]]
-id = \"x\"
-module = \"fx/x.wasm\"
-on = \"music\"");
+    let e = err(&one("").replace("master", "shot"));
     assert!(e.contains("later version"), "{e}");
+    let e = err(&one("").replace("master", "music"));
+    assert!(e.contains("no music track"), "{e}");
+    let e = err(&one("").replace("master", "files"));
+    assert!(e.contains("places no audio files"), "{e}");
+    assert_eq!(film(&one("")).unwrap().stages[0].on, StageOn::Master);
     assert!(
         err("[[sound.stage]]
 id = \"x\"
@@ -4014,6 +4016,46 @@ module = \"fx/x.wasm\"")
     assert!(err(&one("").replace("\"x\"", "\"2x\"")).contains("an id may only"));
     let e = err(&one("").replace("fx/x.wasm", "<kit/x.wasm>"));
     assert!(e.contains("[[sound.stage]] x module"), "{e}");
+}
+
+#[test]
+fn sound_stages_on_buses_and_side_chains() {
+    let film = |stages: &str| {
+        fixture(
+            &format!("{M}\n[sound]\nmusic = \"m.glsl\"\n{stages}\n"),
+            Path::new("/f"),
+        )
+    };
+    let stage = |on: &str, extra: &str| {
+        format!("[[sound.stage]]\nid = \"x\"\nmodule = \"fx/x.wasm\"\non = \"{on}\"\n{extra}\n")
+    };
+    let m = film(&format!(
+        "{}{}",
+        stage("music", "sidechain = \"sfx\""),
+        stage("sfx", "").replace("\"x\"", "\"y\"")
+    ))
+    .unwrap();
+    assert_eq!(
+        m.stages
+            .iter()
+            .map(|s| (s.on, s.sidechain))
+            .collect::<Vec<_>>(),
+        [(StageOn::Music, Some(StageOn::Sfx)), (StageOn::Sfx, None)]
+    );
+    let m = film(&stage("master", "sidechain = \"music\"")).unwrap();
+    assert_eq!(m.stages[0].sidechain, Some(StageOn::Music));
+    let err = |s: &str| format!("{:#}", film(s).unwrap_err());
+    let e = err(&stage("sfx", "sidechain = \"sfx\""));
+    assert!(e.contains("the bus the stage is on"), "{e}");
+    let e = err(&stage("sfx", "sidechain = \"master\""));
+    assert!(e.contains("it must be a bus"), "{e}");
+    let e = err(&stage("sfx", "sidechain = \"files\""));
+    assert!(e.contains("places no audio files"), "{e}");
+    let e = err(&stage("bus", ""));
+    assert!(
+        e.contains("\"music\", \"sfx\", \"files\" or \"master\""),
+        "{e}"
+    );
 }
 
 #[test]
@@ -4052,6 +4094,31 @@ fn sound_stage_modules_load_and_check_params() {
     assert!(e.contains("outside the module's range 0..0.95"), "{e}");
     let e = load("cutoff = { keys = [[0, 100], [3, 30000]] }").unwrap_err();
     assert!(e.contains("outside"), "{e}");
+    // A side-chain needs a 4-input module, and a 4-input module a side-chain.
+    let e = load("mix = 0.2 }\nsidechain = \"sfx\"\n#").unwrap_err();
+    assert!(e.contains("has 2 inputs") && e.contains("needs 4"), "{e}");
+    std::fs::copy(root.join("duck.wasm"), d.join("fx/duck.wasm")).unwrap();
+    std::fs::copy(root.join("duck.json"), d.join("fx/duck.json")).unwrap();
+    let duck = |extra: &str| {
+        std::fs::write(
+            d.join("movie.toml"),
+            format!(
+                "{M}\n[[sound.stage]]\nid = \"d\"\nmodule = \"fx/duck.wasm\"\non = \"master\"\n{extra}\n"
+            ),
+        )
+        .unwrap();
+        Movie::load(d).map_err(|e| format!("{e:#}"))
+    };
+    let e = duck("").unwrap_err();
+    assert!(
+        e.contains("has 4 inputs") && e.contains("set sidechain"),
+        "{e}"
+    );
+    assert!(
+        duck("sidechain = \"sfx\"").unwrap().stages[0]
+            .loaded
+            .is_some()
+    );
     std::fs::remove_file(d.join("fx/echo.json")).unwrap();
     let e = load("").unwrap_err();
     assert!(e.contains("fx/echo.json") && e.contains("meta"), "{e}");
