@@ -99,6 +99,7 @@ The detailed user documentation lives in [`docs/`](docs/):
 - [The player](docs/player.md): The interactive player, avoiding frame drops, and how long films stay fast.
 - [Player control channel](docs/control.md): Driving the player from a script or another program (JSON lines over stdio or TCP): seek, scrub, wait, screenshots, playback stats and a report.
 - [Projects and libraries](docs/libraries.md): Projects (`shotglass.toml`), shared GLSL libraries, `shotglass.lock`, local overrides, licences, freezing and bundling.
+- [Versioning](docs/versioning.md): the engine contract and its semver policy; changes are in [CHANGELOG.md](CHANGELOG.md).
 - [Testing GLSL and quality metrics](docs/testing-and-quality.md): `shotglass test` (GLSL unit/property tests, metric tests) and `shotglass quality` (picture and sound metrics with limits).
 - [Command line and export](docs/cli.md): Every `shotglass` command and its options, and exporting a film to video (WebM built in, other formats with ffmpeg).
 - [Testing shotglass](docs/testing.md): How shotglass itself is tested (unit, property, selftest, golden images and sounds) and its robustness measures.

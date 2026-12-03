@@ -346,6 +346,7 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   `movie.toml`; `shotglass.lock` and overrides sit next to `shotglass.toml`. A frozen
   film is a project of its own. Test films written as one text go through
   `project::write_fixture` / `split_fixture`.
+- **Contract change** (uniform, entry point, header, transition interface, define, schema field or default; see `docs/versioning.md`): in the same PR, add a `CHANGELOG.md` entry under `[Unreleased]` (breaking ones under **Breaking**, with the replacement) and bump `Cargo.toml`'s version (minor for breaking before 1.0, patch otherwise).
 - **`movie.toml` field:** add it to the serde struct (`deny_unknown_fields`) and the resolved
   struct, validate it in `Movie::parse`, add a unit test, and update `docs/movies.md` (or the topic page under `docs/`) and
   `templates/new/movie.toml`.
