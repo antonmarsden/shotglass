@@ -1956,7 +1956,9 @@ fn wav(
         writer.finish()?;
         frames
     } else {
-        bail!("this movie has no sound (no [sound] music and no shot sounds)");
+        bail!(
+            "this movie has no sound (no [sound] music, shot sounds, placed audio or sound stages)"
+        );
     };
     println!(
         "wrote {} ({:.1}s at {rate} Hz)",
@@ -2292,7 +2294,7 @@ duration = 0.375
         let rate = 11025;
         assert_eq!(
             wav(&dir, &out, rate, false, None).unwrap_err().to_string(),
-            "this movie has no sound (no [sound] music and no shot sounds)"
+            "this movie has no sound (no [sound] music, shot sounds, placed audio or sound stages)"
         );
         let golden = |bless| GoldenSound {
             reference: reference.clone(),

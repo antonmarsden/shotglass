@@ -1751,12 +1751,15 @@ impl Soundtrack {
         lo_v: u64,
         hi_v: u64,
     ) -> Result<bool, String> {
+        // Streaming: nothing starts after the deadline, a restore (it copies every
+        // stage's memory) or a block (it runs every stage).
+        let late = |mode: &Mode| matches!(mode, Mode::Async { deadline, .. } if Instant::now() > *deadline);
+        if late(mode) {
+            return Ok(false);
+        }
         fold.seek(lo_v)?;
         while fold.at < hi_v {
-            // Streaming: no block starts after the deadline (each runs every stage).
-            if let Mode::Async { deadline, .. } = mode
-                && Instant::now() > *deadline
-            {
+            if late(mode) {
                 return Ok(false);
             }
             let end = chain.block_end(fold.at).min(chain.end());
@@ -1770,6 +1773,10 @@ impl Soundtrack {
             input.clear();
             self.append_range(&mut input, &parts, a, b);
             fold.input = input;
+            // Getting the input may have queued GPU work and copied samples.
+            if late(mode) {
+                return Ok(false);
+            }
             fold.step(chain)?;
             // Output before lo_v is only state.
             if fold.carry_start < lo_v {

@@ -642,6 +642,59 @@ fn stages_soundtrack() {
     golden_sound("stages", &root().join("tests").join("films").join("stages"));
 }
 
+/// A film whose only sound comes from a stage (#200): `shotglass wav` writes it (stages
+/// count as sound for `has_sound`, which wav, export and the player share). The
+/// counter module outputs its block count, 1, 2, …, from silence.
+#[test]
+fn stage_only_film_has_sound() {
+    if skip() || !cfg!(feature = "sound-stages") {
+        return;
+    }
+    let dir = out_dir().join("stage-only");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("fx")).unwrap();
+    let fx = root().join("tests").join("films").join("stages").join("fx");
+    for f in ["counter.wasm", "counter.json"] {
+        std::fs::copy(fx.join(f), dir.join("fx").join(f)).unwrap();
+    }
+    std::fs::write(
+        dir.join("s.glsl"),
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.0, 0.0, 0.0, 1.0); }
+",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("movie.toml"),
+        r#"
+fps = 30
+[[sound.stage]]
+id = "count"
+module = "fx/counter.wasm"
+on = "master"
+[[shot]]
+id = "a"
+scene = "s.glsl"
+duration = 0.1
+"#,
+    )
+    .unwrap();
+    let wav = dir.join("out.wav");
+    let out = shotglass(&[
+        "wav".as_ref(),
+        dir.as_os_str(),
+        "--out".as_ref(),
+        wav.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "wav refused a film whose sound is a stage"
+    );
+    // 16-bit PCM after a 44-byte header: the counter (1, 2, …) clamped to full scale.
+    let bytes = std::fs::read(&wav).unwrap();
+    let first = i16::from_le_bytes([bytes[44], bytes[45]]);
+    assert_eq!(first, i16::MAX, "the stage's output, not silence");
+}
+
 #[test]
 fn demo_soundtrack() {
     if skip() {

@@ -1145,6 +1145,21 @@ duration = 0.1
             done.len()
         );
     }
+    // A seek with an expired deadline doesn't restore either (that copies every stage's
+    // memory): the fold is past chunk 0, so asking for it again would go back.
+    fresh.evict(0..0);
+    let (blocks, restarts) = (fresh.stage_blocks(), fresh.stage_restarts());
+    let past = Instant::now() - std::time::Duration::from_millis(1);
+    fresh
+        .stream(&mut r2, &[0], 4, past)
+        .map_err(|e| anyhow!(e))?;
+    if (fresh.stage_blocks(), fresh.stage_restarts()) != (blocks, restarts) {
+        bail!(
+            "an expired deadline still went back ({} restarts) or ran blocks ({})",
+            fresh.stage_restarts() - restarts,
+            fresh.stage_blocks() - blocks
+        );
+    }
     // Back before the failure: exact again.
     st.evict(0..0);
     let again = st.chunk(&mut r, 0).map_err(|e| anyhow!(e))?;

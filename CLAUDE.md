@@ -343,9 +343,12 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   `stream`'s deadline before every block, and a chunk that stops early holds the fold for
   the rest of that pass (later chunks only queue input); `fill` never sees it. A failed
   block invalidates the fold (the next run restores a checkpoint or starts over).
-  Checkpoints are sized before copying and kept under the budget. A module's state must
-  be restorable: memory (grown only in `init`) and exported mutable globals; private
-  mutable globals and table/segment mutation are refused at load, and each module runs a
+  Checkpoints (memory + global values) are sized before copying and kept under the
+  budget. Streaming starts no restore or block after the deadline. A film whose only sound
+  is a stage has sound (`has_sound`). A module's state must
+  be restorable: one memory (`memory.grow` fails after `init`: the store's limiter) and
+  exported mutable globals; a second memory, private mutable globals and table/segment
+  mutation are refused at load, and each module runs a
   trial block of silence at load. Selftests "sound stages: …".
 - **Text blocks are deterministic and laid out off the render thread.** Bytes depend only on
   the font files, the `[texts]` entry and the engine (no system fonts, no hinting, plain

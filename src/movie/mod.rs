@@ -3042,6 +3042,8 @@ impl Movie {
         self.music.is_some()
             || self.shots.iter().any(|s| s.sound.is_some())
             || self.audio.iter().any(|a| a.at.is_some())
+            // A stage makes sound from silence too (#200): a synth, a noise bed.
+            || !self.stages.is_empty()
     }
 
     /// Where a shot's sound plays: (from, to) in movie seconds.

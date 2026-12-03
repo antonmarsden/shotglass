@@ -3949,7 +3949,15 @@ fn sound_stages_parse() {
     assert!(refs.contains(&PathBuf::from("/f/fx/lim-meta.json")));
     assert!(m.contract_warning().unwrap().contains("[[sound.stage]]"));
     // Without stages, nothing changes.
-    assert!(fixture(M, Path::new("/f")).unwrap().stages.is_empty());
+    let none = fixture(M, Path::new("/f")).unwrap();
+    assert!(none.stages.is_empty() && !none.has_sound());
+    let solo = film(
+        "[[sound.stage]]
+id = \"x\"
+module = \"fx/x.wasm\"
+on = \"master\"",
+    );
+    assert!(solo.unwrap().has_sound(), "a stage alone is sound");
 
     // A library module: `<lib/path>`, its meta beside it.
     let lib = fixture(

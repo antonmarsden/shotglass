@@ -223,8 +223,13 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// What it holds: memory, plus its exported globals' values.
     pub fn bytes(&self) -> usize {
-        self.mem.len()
+        #[cfg(feature = "sound-stages")]
+        let globals = self.globals.len() * std::mem::size_of::<wasmtime::Val>();
+        #[cfg(not(feature = "sound-stages"))]
+        let globals = 0;
+        self.mem.len() + globals
     }
 }
 
@@ -285,8 +290,7 @@ mod imp {
     use super::*;
     use std::sync::OnceLock;
     use wasmtime::{
-        Config, Engine, ExternType, Global, Linker, Memory, Mutability, Store, StoreLimits,
-        StoreLimitsBuilder, TypedFunc, ValType,
+        Config, Engine, ExternType, Global, Linker, Memory, Mutability, Store, TypedFunc, ValType,
     };
 
     fn engine() -> &'static Engine {
@@ -294,6 +298,8 @@ mod imp {
         E.get_or_init(|| {
             let mut c = Config::new();
             c.consume_fuel(true);
+            // Checkpoints copy one memory: a second one would be hidden state.
+            c.wasm_multi_memory(false);
             // NaN bit patterns are the one thing that may differ between CPUs.
             c.cranelift_nan_canonicalization(true);
             Engine::new(&c).expect("a Cranelift engine for this CPU")
@@ -330,15 +336,19 @@ mod imp {
         let mut mutable = vec![];
         let mut exported = std::collections::HashSet::new();
         let mut imported_globals = 0u32;
+        let mut memories = 0u32;
         for payload in Parser::new(0).parse_all(wasm) {
             match payload? {
                 Payload::ImportSection(r) => {
                     for imp in r.into_imports() {
-                        if matches!(imp?.ty, wasmparser::TypeRef::Global(_)) {
-                            imported_globals += 1;
+                        match imp?.ty {
+                            wasmparser::TypeRef::Global(_) => imported_globals += 1,
+                            wasmparser::TypeRef::Memory(_) => memories += 1,
+                            _ => {}
                         }
                     }
                 }
+                Payload::MemorySection(r) => memories += r.count(),
                 Payload::GlobalSection(r) => {
                     for (i, g) in r.into_iter().enumerate() {
                         if g?.ty.mutable {
@@ -377,6 +387,12 @@ mod imp {
                 _ => {}
             }
         }
+        if memories > 1 {
+            bail!(
+                "has {memories} memories; a stage has one (exported as \"memory\"), the \
+                 one checkpoints copy"
+            );
+        }
         if let Some(g) = mutable.iter().find(|g| !exported.contains(g)) {
             bail!(
                 "has a private mutable global (global {g}): checkpoints can't copy it, so \
@@ -390,9 +406,9 @@ mod imp {
     impl Module {
         /// Compile and check the module against the ABI (exports, imports, stereo).
         pub fn load(wasm: &[u8], meta: Meta) -> Result<Module> {
+            check_restorable(wasm)?;
             let module = wasmtime::Module::new(engine(), wasm)
                 .map_err(|e| anyhow!("not a WebAssembly module the engine can compile: {e:#}"))?;
-            check_restorable(wasm)?;
             if (meta.inputs, meta.outputs) != (2, 2) {
                 bail!(
                     "has {} inputs and {} outputs; a stage is stereo in, stereo out (2 and 2)",
@@ -464,8 +480,34 @@ mod imp {
         }
     }
 
+    /// Memory up to `MAX_MEMORY` while starting; after `init` nothing grows (memory.grow
+    /// and table.grow return -1), so every state has the size a checkpoint copies.
     struct Host {
-        limits: StoreLimits,
+        frozen: bool,
+    }
+
+    impl wasmtime::ResourceLimiter for Host {
+        fn memory_growing(
+            &mut self,
+            _current: usize,
+            desired: usize,
+            _maximum: Option<usize>,
+        ) -> wasmtime::Result<bool> {
+            Ok(!self.frozen && desired <= MAX_MEMORY)
+        }
+
+        fn table_growing(
+            &mut self,
+            _current: usize,
+            _desired: usize,
+            _maximum: Option<usize>,
+        ) -> wasmtime::Result<bool> {
+            Ok(!self.frozen)
+        }
+
+        fn instances(&self) -> usize {
+            1
+        }
     }
 
     /// A running module: one per stage in a soundtrack.
@@ -536,16 +578,8 @@ mod imp {
     impl Instance {
         /// Instantiate, place the buffers, `init(0, rate)`: that state is the reset value.
         pub fn new(m: &Module, rate: u32) -> Result<Instance> {
-            let mut store = Store::new(
-                engine(),
-                Host {
-                    limits: StoreLimitsBuilder::new()
-                        .memory_size(MAX_MEMORY)
-                        .instances(1)
-                        .build(),
-                },
-            );
-            store.limiter(|h| &mut h.limits);
+            let mut store = Store::new(engine(), Host { frozen: false });
+            store.limiter(|h| h);
             store.set_fuel(FUEL_PER_BLOCK)?;
             let mut linker = Linker::new(engine());
             for imp in m.module.imports() {
@@ -627,6 +661,7 @@ mod imp {
                     globals: vec![],
                 },
             };
+            me.store.data_mut().frozen = true;
             me.start = me.snapshot();
             // A trial block of silence, so a module that runs away or grows its memory
             // refuses the edit at load instead of failing during playback.
@@ -715,6 +750,7 @@ mod imp {
         /// What a snapshot of this instance takes, without making one.
         pub fn state_bytes(&self) -> usize {
             self.memory.data_size(&self.store)
+                + self.globals.len() * std::mem::size_of::<wasmtime::Val>()
         }
 
         pub fn snapshot(&mut self) -> Snapshot {
@@ -967,6 +1003,10 @@ mod tests {
             let mut o = [0.0; 2];
             i.process(&x, &mut o).unwrap();
             let snap = i.snapshot();
+            assert!(
+                snap.bytes() > 65536 && snap.bytes() == i.state_bytes(),
+                "the budget counts the global's value too"
+            );
             i.process(&x, &mut o).unwrap();
             assert_eq!(o[0], 2.0, "the trial block didn't leave state behind");
             i.restore(&snap).unwrap();
@@ -989,8 +1029,11 @@ mod tests {
             }
         }
 
+        /// Memory may grow in `init`; afterwards `memory.grow` fails (-1) for good, so a
+        /// module that tries later (here: only on loud input, after the trial block)
+        /// keeps one size, and restores and resets still work.
         #[test]
-        fn growing_memory_while_running_is_refused() {
+        fn memory_grows_only_in_init() {
             let meta = Meta::parse(r#"{"size":0,"inputs":2,"outputs":2}"#).unwrap();
             let m = Module::load(
                 &wat::parse_str(
@@ -1001,15 +1044,48 @@ mod tests {
                 (func (export "getNumInputs") (param i32) (result i32) i32.const 2)
                 (func (export "getNumOutputs") (param i32) (result i32) i32.const 2)
                 (func (export "compute") (param i32 i32 i32 i32)
-                  (drop (memory.grow (i32.const 1)))))"#,
+                  (local $g f32)
+                  (local.set $g (f32.const 0))
+                  (if (f32.gt (f32.load (i32.load (local.get 2))) (f32.const 0.5))
+                    (then (local.set $g (f32.convert_i32_s (memory.grow (i32.const 1))))))
+                  (f32.store (i32.load (local.get 3)) (local.get $g))
+                  (f32.store (i32.load offset=4 (local.get 3)) (f32.convert_i32_s (memory.size)))))"#,
                 )
                 .unwrap(),
                 meta,
             )
             .unwrap();
-            // Growing in init is fine; in compute it isn't.
-            let e = format!("{:#}", Instance::new(&m, 48000).err().unwrap());
-            assert!(e.contains("grew its memory"), "{e}");
+            let mut i = Instance::new(&m, 48000).unwrap();
+            let size = i.state_bytes();
+            let snap = i.snapshot();
+            assert_eq!(snap.bytes(), size);
+            let mut o = [0.0; 2];
+            i.process(&[0.9, 0.9], &mut o).unwrap();
+            assert_eq!(o, [-1.0, 2.0], "the grow fails; still 2 pages (1 + init's)");
+            assert_eq!(i.state_bytes(), size);
+            i.restore(&snap).unwrap();
+            i.reset();
+            i.process(&[0.9, 0.9], &mut o).unwrap();
+            assert_eq!(o, [-1.0, 2.0]);
+        }
+
+        #[test]
+        fn a_second_memory_is_refused() {
+            let meta = Meta::parse(r#"{"size":0,"inputs":2,"outputs":2}"#).unwrap();
+            let w = r#"(module
+                (memory (export "memory") 1)
+                (memory $hidden 1)
+                (func (export "init") (param i32 i32))
+                (func (export "setParamValue") (param i32 i32 f32))
+                (func (export "getNumInputs") (param i32) (result i32) i32.const 2)
+                (func (export "getNumOutputs") (param i32) (result i32) i32.const 2)
+                (func (export "compute") (param i32 i32 i32 i32)
+                  (i32.store $hidden (i32.const 0)
+                    (i32.add (i32.load $hidden (i32.const 0)) (i32.const 1)))))"#;
+            let e = Module::load(&wat::parse_str(w).unwrap(), meta)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("2 memories"), "{e}");
         }
 
         #[test]
