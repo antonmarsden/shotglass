@@ -245,7 +245,12 @@ pub(super) fn parse_stages(
                         let s = &shots[i];
                         let snd = s.sound.as_ref().unwrap();
                         let t = if cue { t - f64::from(s.start) } else { t };
-                        let (lo, hi) = (-f64::from(snd.lead), f64::from(s.duration + snd.tail));
+                        // The window `Movie::sound_window` renders: lead and tail clipped
+                        // to the film.
+                        let (lo, hi) = (
+                            f64::from((s.start - snd.lead).max(0.0) - s.start),
+                            f64::from((s.end() + snd.tail).min(duration) - s.start),
+                        );
                         if !t.is_finite() || t < lo || t >= hi {
                             bail!(
                                 "{what}: reset at {t} s (shot \"{}\" time) is outside its sound \
@@ -318,7 +323,16 @@ impl Movie {
     /// the version, like a missing sound shader.
     pub(super) fn load_stages(&mut self) -> Result<()> {
         use sha2::Digest;
+        // Copies of one declaration (a list of shots) share one compiled module.
+        let mut done: Vec<(String, PathBuf, PathBuf, Arc<LoadedStage>)> = vec![];
         for s in &mut self.stages {
+            if let Some((.., l)) = done
+                .iter()
+                .find(|(id, m, j, _)| *id == s.id && *m == s.module.file && *j == s.meta.file)
+            {
+                s.loaded = Some(l.clone());
+                continue;
+            }
             let what = format!("[[sound.stage]] {}", s.id);
             let wasm = std::fs::read(&s.module.file)
                 .with_context(|| format!("{what}: reading module \"{}\"", s.module.label))?;
@@ -387,7 +401,14 @@ impl Movie {
                 .take(12)
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            s.loaded = Some(Arc::new(LoadedStage { module, hash }));
+            let l = Arc::new(LoadedStage { module, hash });
+            done.push((
+                s.id.clone(),
+                s.module.file.clone(),
+                s.meta.file.clone(),
+                l.clone(),
+            ));
+            s.loaded = Some(l);
         }
         Ok(())
     }

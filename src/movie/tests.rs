@@ -4104,6 +4104,37 @@ fn sound_stages_on_shots() {
     assert!(err(&stage("[]", "")).contains("at least one shot"));
     assert!(err(&stage("[\"a\", \"master\"]", "")).contains("no shot has that id"));
     assert!(err(&stage("\"b\"", "reset = [4.5]")).contains("outside its sound"));
+    // Clipped to the film, as `sound_window`: a lead on the first shot or a tail on the
+    // last one isn't rendered, so a reset there is refused, not silently dropped.
+    let edges = M
+        .replace(
+            "duration = 5\n",
+            "duration = 5\n        sound = \"a.glsl\"\n        sound_lead = 0.5\n",
+        )
+        .replace(
+            "duration = 3\n",
+            "duration = 3\n        sound = \"c.glsl\"\n        sound_tail = 0.5\n",
+        );
+    let edge = |on: &str, reset: &str| {
+        fixture(
+            &format!("{edges}\n{}", stage(on, &format!("reset = [{reset}]"))),
+            Path::new("/f"),
+        )
+        .map(|m| m.stages[0].resets.clone())
+        .map_err(|e| format!("{e:#}"))
+    };
+    assert!(
+        edge("\"a\"", "-0.25")
+            .unwrap_err()
+            .contains("outside its sound (0..5")
+    );
+    assert_eq!(edge("\"a\"", "0.25").unwrap(), [0.25]);
+    assert!(
+        edge("\"c\"", "3.25")
+            .unwrap_err()
+            .contains("outside its sound")
+    );
+    assert_eq!(edge("\"c\"", "2.75").unwrap(), [2.75]);
     let e = err(&stage("\"b\"", "sidechain = \"sfx\""));
     assert!(e.contains("includes this shot's own sound"), "{e}");
     let e = err(&stage("\"b\"", "sidechain = \"music\""));
@@ -4137,6 +4168,26 @@ fn sound_stage_modules_load_and_check_params() {
     }
     let m = load("mix = 0.2, cutoff = { keys = [[0, 100], [3, 9000]] }").unwrap();
     assert!(m.stages[0].loaded.is_some());
+    // One declaration on a list of shots compiles its module once.
+    let shots = M
+        .replace(
+            "duration = 5\n",
+            "duration = 5\n        sound = \"a.glsl\"\n",
+        )
+        .replace(
+            "duration = 4\n",
+            "duration = 4\n        sound = \"b.glsl\"\n",
+        );
+    std::fs::write(
+        d.join("movie.toml"),
+        format!(
+            "{shots}\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = [\"a\", \"b\"]\n"
+        ),
+    )
+    .unwrap();
+    let m = Movie::load(d).unwrap();
+    let (x, y) = (m.stages[0].loaded.as_ref(), m.stages[1].loaded.as_ref());
+    assert!(std::sync::Arc::ptr_eq(x.unwrap(), y.unwrap()));
     let e = load("wet = 0.2").unwrap_err();
     assert!(
         e.contains("no such parameter") && e.contains("cutoff, feedback, mix"),
