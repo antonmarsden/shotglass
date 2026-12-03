@@ -31,6 +31,9 @@ breaking, the next release should be **0.2.0** (see the policy).
 - `working = "linear-hdr"`: linear HDR working space and an output pass (#184).
 - `[audio]`: audio files readable from sound shaders (`audio_<name>()`), WAV, FLAC, MP3,
   Ogg Vorbis/Opus (#32); timeline-placed audio mixed on the CPU (#199).
+- `[[sound.stage]]`: sound stages, WebAssembly effects with memory (FAUST's ABI) on the
+  master after the mix, with keyframed `params` and `reset` points; a deterministic
+  fold over fixed blocks. Behind the `sound-stages` feature (on by default) (#200).
 - Depth and velocity outputs: scene MRT, `@depth` / `@velocity` (#177).
 - Player: sub-frame preview with an adaptive count (#176); control channel (#146).
 - `shotglass quality`: temporal metrics, `@prev_reference`, cuts skipped (#164).
