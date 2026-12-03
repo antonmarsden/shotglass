@@ -1579,11 +1579,13 @@ pub(super) fn sound_stages_reload_places(gl: &Gl, dir: &Path) -> Result<String> 
     for c in 1..st.total_chunks() {
         got.extend_from_slice(&st.chunk(&mut r, c).map_err(|e| anyhow!(e))?);
     }
+    let mut notes = vec![];
     if let Some(i) = first_difference(&got, &want) {
-        bail!(
+        let msg = format!(
             "after a failed reload the previous version differs at {:.4}s",
             (i / 2) as f32 / sr as f32
         );
+        sound_mismatch(gl, &mut notes, msg)?;
     }
 
     // Budget shares: a loop film whose music fold's seam checkpoint fits the whole
@@ -1630,7 +1632,11 @@ pub(super) fn sound_stages_reload_places(gl: &Gl, dir: &Path) -> Result<String> 
             budget / 2
         );
     }
-    Ok("a failed reload keeps the old folds; shares shrink at once".into())
+    notes.insert(
+        0,
+        "a failed reload keeps the old folds; shares shrink at once".into(),
+    );
+    Ok(notes.join("; "))
 }
 
 /// Stages on shots (#200): each listed shot's own sound runs through its own copy, in
