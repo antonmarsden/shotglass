@@ -1,9 +1,10 @@
 # Design: sound effects with memory (#200)
 
-Status: **accepted; phase 1 built** (master stages: `src/stage.rs`, the fold in
-`src/sound.rs`, `[[sound.stage]]` in `src/movie/stages.rs`; user docs in
-[sound.md](../sound.md#sound-stages)). Bus and per-shot stages, side-chain, latency and
-the tail shortcut are next (Plan, step 3). Answers the questions in #200. Builds on the GLSL
+Status: **accepted; phases 1 and 2a built** (master stages: `src/stage.rs`, the fold in
+`src/sound.rs`, `[[sound.stage]]` in `src/movie/stages.rs`; then stages on the music, sfx
+and files buses and side-chains, one fold per place; user docs in
+[sound.md](../sound.md#sound-stages)). Per-shot stages, latency and the tail shortcut
+are next (Plan, step 3). Answers the questions in #200. Builds on the GLSL
 soundtrack (`sound.rs`), the CPU files bus of #199, and the fold model of feedback buffers
 ([feedback.md](feedback.md)).
 
@@ -254,6 +255,12 @@ keyframes with the picture. Put only the stateful stages on the CPU, as proposed
 - Phase 1 runs the fold in `Soundtrack::stream` on the main thread, sliced by its
   deadline (the previous chunk keeps playing; the fold keeps its progress), and blocking
   for headless commands and the paused playhead. A worker thread is a later step.
+- Bus stages (phase 2a) fold over the bus as it is (the music track, the faded sum of
+  shot sounds, the placed files), one fold per place with its own blocks, checkpoints
+  and share of the budget; the mix (or the sum) reads their output. A side-chain is
+  another bus *before* its stages, so the graph stays acyclic whatever stages read
+  what; modules with a side-chain have 4 inputs (FAUST's order: input L, R, then side
+  L, R).
 - Per-stage resets don't make a common restart point, so a cold seek with no checkpoint
   before it runs from the film's start (block 0 resets every stage).
 
