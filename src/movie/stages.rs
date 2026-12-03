@@ -246,19 +246,28 @@ pub(super) fn parse_stages(
                         let snd = s.sound.as_ref().unwrap();
                         let t = if cue { t - f64::from(s.start) } else { t };
                         // The window `Movie::sound_window` renders: lead and tail clipped
-                        // to the film.
-                        let (lo, hi) = (
-                            f64::from((s.start - snd.lead).max(0.0) - s.start),
-                            f64::from((s.end() + snd.tail).min(duration) - s.start),
-                        );
-                        if !t.is_finite() || t < lo || t >= hi {
+                        // to the film. Bounds are the authored shot-relative values where
+                        // they don't clip, compared in f32 (the fields' type), so
+                        // `reset = [-0.2]` with `sound_lead = 0.2` is the sound's start.
+                        let lo = if s.start - snd.lead < 0.0 {
+                            0.0 - s.start
+                        } else {
+                            -snd.lead
+                        };
+                        let hi = if s.end() + snd.tail > duration {
+                            duration - s.start
+                        } else {
+                            s.duration + snd.tail
+                        };
+                        let t32 = t as f32;
+                        if !t.is_finite() || t32 < lo || t32 >= hi {
                             bail!(
                                 "{what}: reset at {t} s (shot \"{}\" time) is outside its sound \
                                  ({lo}..{hi} s)",
                                 s.id
                             );
                         }
-                        if t > lo {
+                        if t32 > lo {
                             resets.push(t);
                         }
                     }

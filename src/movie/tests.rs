@@ -4135,6 +4135,25 @@ fn sound_stages_on_shots() {
             .contains("outside its sound")
     );
     assert_eq!(edge("\"c\"", "2.75").unwrap(), [2.75]);
+    // An unclipped fractional lead: b starts at 4 with a 0.2 s lead (f32: lo isn't
+    // exactly −0.2), and `reset = [-0.2]` is its sound's start (the implicit reset).
+    let frac = M.replace(
+        "duration = 4\n",
+        "duration = 4\n        sound = \"b.glsl\"\n        sound_lead = 0.2\n        sound_tail = 0.3\n",
+    );
+    let frac = |reset: &str| {
+        fixture(
+            &format!("{frac}\n{}", stage("\"b\"", &format!("reset = [{reset}]"))),
+            Path::new("/f"),
+        )
+        .map(|m| m.stages[0].resets.clone())
+        .map_err(|e| format!("{e:#}"))
+    };
+    assert_eq!(frac("-0.2").unwrap(), Vec::<f64>::new());
+    assert_eq!(frac("-0.1").unwrap(), [-0.1]);
+    assert!(frac("-0.3").unwrap_err().contains("outside its sound"));
+    assert_eq!(frac("4.2").unwrap(), [4.2]);
+    assert!(frac("4.3").unwrap_err().contains("outside its sound"));
     let e = err(&stage("\"b\"", "sidechain = \"sfx\""));
     assert!(e.contains("includes this shot's own sound"), "{e}");
     let e = err(&stage("\"b\"", "sidechain = \"music\""));
