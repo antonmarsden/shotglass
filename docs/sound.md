@@ -126,8 +126,9 @@ sidechain = "sfx"                       # the music drops while effects play
 - **Latency:** a module with look-ahead (a limiter, say) exports
   `sg_latency_frames(dsp) -> i32`, the frames its output lags its input, read after
   `init` (0 to one second). The engine runs the stages that far ahead, so their output
-  stays in step with the picture and with every other bus; a later stage's side-chain is
-  delayed by the latency of the stages before it. Past the end the stages read silence
+  stays in step with the picture and with every other bus; a later stage's side-chain,
+  parameter keyframes and resets are delayed by the latency of the stages before it, so
+  they meet the audio they were written against. Past the end the stages read silence
   (a loop film: the next period), so the last samples come out too.
 - **Tail:** a module whose output depends only on its last T seconds of input (a
   delay, an FIR filter, a look-ahead window) may export `sg_tail_seconds(dsp) -> f32`

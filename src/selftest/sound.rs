@@ -1184,11 +1184,15 @@ const DUCK_META: &str = include_str!("../../tests/films/stages/fx/duck.json");
 
 const LAG_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/lag.wasm");
 const LAG_META: &str = include_str!("../../tests/films/stages/fx/lag.json");
+const LONGLAG_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/longlag.wasm");
+const LONGLAG_META: &str = include_str!("../../tests/films/stages/fx/longlag.json");
 
 fn write_lag(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir.join("fx"))?;
     std::fs::write(dir.join("fx/lag.wasm"), LAG_WASM)?;
     std::fs::write(dir.join("fx/lag.json"), LAG_META)?;
+    std::fs::write(dir.join("fx/longlag.wasm"), LONGLAG_WASM)?;
+    std::fs::write(dir.join("fx/longlag.json"), LONGLAG_META)?;
     Ok(())
 }
 
@@ -1255,6 +1259,62 @@ pub(super) fn sound_stages_latency(gl: &Gl, dir: &Path) -> Result<String> {
         if want.iter().all(|x| x.abs() < 1e-4) {
             bail!("{what}: the reference is silence");
         }
+    }
+    // A stage after the lag takes its keyframes and resets at its (delayed) input's
+    // time: lag + a keyed, reset echo = the echo alone, run on the CPU over the input
+    // shifted by the latency, blocks on the fold's grid (0, the reset + 100, the end).
+    write_echo(dir)?;
+    let keys = "{ keys = [[0, 0.0], [2, 1.0]] }";
+    let plain = movie(dir, SOUND_MOVIE)?;
+    let x = render_sound(gl, &plain, crate::gfx::AUDIO_BLOCK)?;
+    let keyed = movie(
+        dir,
+        &format!(
+            "{SOUND_MOVIE}{}\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = \"master\"\nparams = {{ mix = {keys} }}\nreset = [1.0]\n",
+            lag("l", "\"master\"")
+        ),
+    )?;
+    let mix =
+        crate::anim::Anim::from_toml(&toml::from_str::<toml::Value>(&format!("v = {keys}"))?["v"])?;
+    let (lat, n) = (100usize, x.len() / 2);
+    let mut inst = stage_instance(ECHO_WASM, ECHO_META)?;
+    let mut y = vec![0.0f32; (n + lat) * 2];
+    let input = |u: usize, ch: usize| {
+        if u >= lat && u - lat < n {
+            x[(u - lat) * 2 + ch]
+        } else {
+            0.0
+        }
+    };
+    let grid = [0, 48000 + lat, n + lat];
+    for w in grid.windows(2) {
+        let mut b = w[0];
+        while b < w[1] {
+            let e = (b + crate::stage::BLOCK).min(w[1]);
+            if b == 48000 + lat {
+                inst.reset();
+            }
+            let t = ((b as i64 - lat as i64) as f64 / 48000.0) as f32;
+            inst.set_param(12, mix.eval(t)[0])?;
+            let block: Vec<f32> = (b..e).flat_map(|u| [input(u, 0), input(u, 1)]).collect();
+            inst.process_side(&block, None, &mut y[b * 2..e * 2])?;
+            b = e;
+        }
+    }
+    let want: Vec<f32> = y[lat * 2..].iter().map(|v| v.clamp(-1.0, 1.0)).collect();
+    for chunk in [crate::gfx::AUDIO_BLOCK, 7919] {
+        let got = render_sound(gl, &keyed, chunk)?;
+        if let Some(i) = first_unequal(&got, &want) {
+            sound_mismatch(
+                gl,
+                &mut notes,
+                format!(
+                    "a keyed, reset echo after the lag, chunk {chunk}: differs from the CPU reference at {:.4}s",
+                    (i / 2) as f32 / 48000.0
+                ),
+            )?;
+        }
+        checked += 1;
     }
     // A loop film: the fold reads past the seam into the next period.
     write(
@@ -1358,6 +1418,54 @@ pub(super) fn sound_stages_tail(gl: &Gl, dir: &Path) -> Result<String> {
         }
         if st.stage_checkpoint_bytes() != 0 {
             bail!("{what}: checkpoints under a budget of 0");
+        }
+    }
+    // A seek back into an interrupted warm-up: the 6000-frame delay starts cold at
+    // the block 6000 before chunk 20, streaming stops 20 blocks in, then chunk 19
+    // (inside that warm-up, before the state is exact) must not reuse it.
+    let m = movie(
+        dir,
+        &format!(
+            "{SOUND_MOVIE}\n[[sound.stage]]\nid = \"long\"\nmodule = \"fx/longlag.wasm\"\non = \"master\"\n"
+        ),
+    )?;
+    let chunk = 4096;
+    let straight = render_sound(gl, &m, chunk)?;
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    st.set_stage_checkpoint_budget(0);
+    st.set_movie(&mut r, &m, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    st.set_stage_block_limit(Some(20));
+    let start = Instant::now();
+    while st.stage_blocks() == 0 {
+        if start.elapsed().as_secs() > 20 {
+            bail!("streaming chunk 20 never ran a stage block");
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        st.stream(&mut r, &[20], 4, deadline)
+            .map_err(|e| anyhow!(e))?;
+    }
+    if st.stage_cold_starts() != 1 || st.stage_blocks() > 20 {
+        bail!(
+            "the interrupted seek: {} cold starts, {} blocks (want 1 and at most 20)",
+            st.stage_cold_starts(),
+            st.stage_blocks()
+        );
+    }
+    st.set_stage_block_limit(None);
+    for c in [19, 20] {
+        let got = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+        let want = &straight[c * chunk * 2..c * chunk * 2 + got.len()];
+        if let Some(i) = first_unequal(&got, want) {
+            sound_mismatch(
+                gl,
+                &mut notes,
+                format!(
+                    "chunk {c} after an interrupted warm-up differs from the straight run at {:.4}s",
+                    (c * chunk + i / 2) as f32 / 48000.0
+                ),
+            )?;
         }
     }
     notes.insert(0, format!("at most {per_seek} blocks per seek"));

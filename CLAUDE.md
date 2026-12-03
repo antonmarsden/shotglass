@@ -345,9 +345,12 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   streaming give the same bits. Latency (`sg_latency_frames`): a chain's sum L; the
   fold runs to its end + L and output at v is the fold's at v + L (`StageChain::latency`,
   `fold_input`: silence before 0 and past the input, a loop film's next period); a
-  stage's side-chain is read late by the latency before it. Tails (`sg_tail_seconds`):
+  stage's side-chain, keyframed parameters and resets are taken at its input's time
+  (the latency before it later: `StagePlan::delay`). Tails (`sg_tail_seconds`):
   only when every stage on a place promises one, a seek may reset all at the block a
-  summed tail back (`Fold::seek`, `cold_starts`); no checkpoint before `exact_from`.
+  summed tail back (`Fold::seek`, `cold_starts`); no checkpoint before `exact_from`, and
+  the fold as it is serves no seek before it (a seek back into an interrupted warm-up).
+  `set_stage_block_limit` interrupts a `stream` pass for tests.
   Loop films fold over virtual samples 0..2·total (a warm
   period first; the seam checkpoint is never thinned, but skipped if it can't fit).
   Raw and finished audio never share a cache key. While playing the fold checks

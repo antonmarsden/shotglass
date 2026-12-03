@@ -1,8 +1,9 @@
 ;; A latency test module (#200): a pure delay of 100 frames that says so with
 ;; sg_latency_frames, so the engine's compensation makes its output its input, exactly.
 ;; 100 isn't a multiple of the 128-frame block. Its output forgets everything before the
-;; last 100 frames, so it promises a tail of exactly that (sg_tail_seconds = 100 / rate). tests/films/stages/fx/lag.wasm is this
-;; file assembled (a unit test keeps the two in step).
+;; last 100 frames, so it promises a tail of exactly that (sg_tail_seconds = 100 / rate).
+;; tests/films/stages/fx/lag.wasm is this file assembled (a unit test keeps the two in
+;; step).
 ;;
 ;; State at dsp = 0:  0 write position (i32)   4 line L (100 f32)   404 line R
 ;;                    804 rate (i32): 808 bytes.

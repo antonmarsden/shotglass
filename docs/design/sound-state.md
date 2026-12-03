@@ -117,7 +117,8 @@ The fold of [feedback.md](feedback.md), on samples instead of frames:
   only once the earlier ones' output is), and exists only if every stage promises one.
   A seek whose nearest checkpoint (or the fold's position) is further back than the
   block holding target − tail resets every stage there; no checkpoint is taken before
-  the target, since the state isn't exact until then.
+  the target, since the state isn't exact until then, and until it is reached the fold as
+  it is serves no other seek (a seek back into an interrupted warm-up starts again).
 - **Scrubbing** while paused may block for the chunk under the playhead, as today.
   Playback never does: stage work happens in chunk synthesis, ahead of the playhead,
   on a worker thread, never in `fill`.
@@ -142,8 +143,8 @@ CPU: files (#199) ─► files bus ──► [stages on files] ─┘    (or sum
   Implemented for every place: a chain's latency L is its stages' sum; the fold runs to
   its end + L (input past the end is silence, or the next period in a loop film) and
   output at v is the fold's at v + L. Block boundaries don't move, resets stay at input
-  positions, and a stage's side-chain is read late by the latency of the stages before
-  it, so it meets the delayed input in step. A pure delay that declares itself is then no
+  positions, and a stage's side-chain, parameters and resets are taken late by the
+  latency of the stages before it, so they meet the delayed input in step. A pure delay that declares itself is then no
   stage at all, bit for bit (selftest "sound stages: latency …").
 - GLSL can't read a master stage's output; a stage can't read a GLSL pass that reads it. The
   graph is fixed and acyclic.
