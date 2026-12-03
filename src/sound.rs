@@ -451,6 +451,10 @@ pub struct Soundtrack {
     fold_held: HashSet<StageOn>,
     /// RAM for the stages' checkpoints (`STAGE_CHECKPOINT_BUDGET`; tests lower it).
     stage_budget: usize,
+    /// Tests: the most stage blocks one `stream` call runs (then it stops, as if its
+    /// deadline passed), and how many it has run.
+    stage_block_limit: Option<usize>,
+    pass_blocks: usize,
 }
 
 impl Default for Soundtrack {
@@ -481,6 +485,8 @@ impl Soundtrack {
             folds: HashMap::new(),
             fold_held: HashSet::new(),
             stage_budget: STAGE_CHECKPOINT_BUDGET,
+            stage_block_limit: None,
+            pass_blocks: 0,
         }
     }
 
@@ -841,6 +847,7 @@ impl Soundtrack {
         self.stats = StreamStats::default();
         r.audio_timing = AudioTiming::default();
         self.fold_held.clear();
+        self.pass_blocks = 0;
         self.collect(r, deadline)?;
         self.stats.collect_ms = start.elapsed().as_secs_f32() * 1000.0;
         let mut mode = Mode::Async {
@@ -895,6 +902,17 @@ impl Soundtrack {
     /// Blocks run by the fold of the stages on `on`.
     pub fn stage_blocks_on(&self, on: StageOn) -> usize {
         self.folds.get(&on).map_or(0, |f| f.blocks)
+    }
+
+    /// Tests: stop each `stream` call after this many stage blocks (an interrupted
+    /// pass, reproducibly). Blocking synthesis ignores it.
+    pub fn set_stage_block_limit(&mut self, blocks: Option<usize>) {
+        self.stage_block_limit = blocks;
+    }
+
+    /// Seeks that started a fold from `init` a tail back (`sg_tail_seconds`, #200).
+    pub fn stage_cold_starts(&self) -> usize {
+        self.folds.values().map(|f| f.cold_starts).sum()
     }
 
     /// Times the sound stages' folds went back to a checkpoint or the start (#200).
@@ -1593,8 +1611,18 @@ struct StageChain {
     /// The stage's time (seconds) at virtual sample 0: a shot's sound `time` there
     /// (−lead); 0 for a place. Parameters and resets are in this time.
     t0: f64,
-    /// Block grid restarts, sorted: 0, every stage's resets, the seam, the end.
+    /// Block grid restarts, sorted: 0, every stage's resets, the seam, the end of the
+    /// input and the end of the fold (`latency` past it).
     grid: Vec<u64>,
+    /// Virtual samples of input: the span (two periods in a loop film). Past it the
+    /// input is silence, or the next period in a loop film.
+    len: u64,
+    /// The stages' latency in all (`sg_latency_frames`, summed): the fold runs this far
+    /// ahead, so output at v is the fold's at v + latency, in step with its input.
+    latency: u64,
+    /// The stages' tail promise (`sg_tail_seconds`) in all, frames, if every stage makes
+    /// one: started from `init` at a block, the fold's output is exact this far on.
+    tail: Option<u64>,
     /// A loop film's period (the seam is at virtual `total`).
     wrap: Option<u64>,
     sr: u32,
@@ -1602,8 +1630,10 @@ struct StageChain {
     /// The cache key of the output: from the input, modules, parameters, resets and
     /// side-chains.
     out_key: u64,
-    /// The buses the stages read as side-chains, each once.
-    sides: Vec<StageOn>,
+    /// The side-chains the stages read, each once: (bus, delay), the delay being the
+    /// latency of the stages before the reader, so the bus reaches it in step with the
+    /// (delayed) input.
+    sides: Vec<(StageOn, u64)>,
 }
 
 struct StagePlan {
@@ -1614,6 +1644,9 @@ struct StagePlan {
     resets: Vec<u64>,
     /// Its side-chain: an index into `StageChain::sides`.
     side: Option<usize>,
+    /// The latency of the stages before it: its input at fold position v is the place's
+    /// input at v − delay, so its parameters and resets are taken at that time.
+    delay: u64,
 }
 
 /// What a chain folds over: `len` virtual samples from global sample `origin` (a loop
@@ -1656,11 +1689,25 @@ impl StageChain {
         let mut grid = vec![0, end];
         let mut key = format!("{sr} {total} {wrap} {origin} {t0}");
         let mut sides = vec![];
+        let mut latency = 0u64;
+        let mut tail = Some(0u64);
         for s in m.stages.iter().filter(|s| s.on == on) {
             let loaded = s
                 .loaded
                 .clone()
                 .ok_or_else(|| format!("{}: the module wasn't loaded", s.id))?;
+            let delay = latency;
+            latency += u64::from(
+                loaded
+                    .module
+                    .latency(sr)
+                    .map_err(|e| format!("{}: {e:#}", s.id))?,
+            );
+            let t = loaded
+                .module
+                .tail(sr)
+                .map_err(|e| format!("{}: {e:#}", s.id))?;
+            tail = tail.zip(t).map(|(a, b)| a + b);
             let meta = &loaded.module.meta;
             let mut params = vec![];
             for (name, a) in &s.params {
@@ -1669,13 +1716,14 @@ impl StageChain {
                     .ok_or_else(|| format!("{}: no parameter {name}", s.id))?;
                 params.push((p.index, a.clone()));
             }
+            // In fold positions: the input at reset time reaches this stage `delay` later.
             let mut resets = vec![0];
             for &t in &s.resets {
                 let x = at(t);
                 if x < total {
-                    resets.push(x);
+                    resets.push(x + delay);
                     if wrap {
-                        resets.push(total + x);
+                        resets.push(total + x + delay);
                     }
                 }
             }
@@ -1684,10 +1732,10 @@ impl StageChain {
             grid.extend(&resets);
             let side = s.sidechain.map(|b| {
                 key += &format!(" side {} {}", b.name(), raw_key(b));
-                match sides.iter().position(|&x| x == b) {
+                match sides.iter().position(|&x| x == (b, delay)) {
                     Some(i) => i,
                     None => {
-                        sides.push(b);
+                        sides.push((b, delay));
                         sides.len() - 1
                     }
                 }
@@ -1698,11 +1746,13 @@ impl StageChain {
                 params,
                 resets,
                 side,
+                delay,
             });
         }
         if wrap {
             grid.push(total);
         }
+        grid.push(end + latency);
         grid.sort();
         grid.dedup();
         Ok(StageChain {
@@ -1710,6 +1760,9 @@ impl StageChain {
             origin,
             t0,
             grid,
+            len: end,
+            latency,
+            tail,
             wrap: wrap.then_some(total),
             sr,
             on,
@@ -1726,11 +1779,19 @@ impl StageChain {
         e.min(next)
     }
 
+    /// The start of the block that holds `v`.
+    fn block_start(&self, v: u64) -> u64 {
+        let i = self.grid.partition_point(|&g| g <= v);
+        let start = self.grid[i - 1];
+        start + (v - start) / crate::stage::BLOCK as u64 * crate::stage::BLOCK as u64
+    }
+
     /// The real sample at virtual sample `v`.
     fn real(&self, v: u64) -> u64 {
         self.wrap.map_or(v, |t| v % t)
     }
 
+    /// The end of the fold: the input's, plus the latency.
     fn end(&self) -> u64 {
         *self.grid.last().unwrap()
     }
@@ -1757,6 +1818,10 @@ struct Fold {
     budget: usize,
     /// Times the fold went back (restored a checkpoint or started over): seeks only.
     restarts: usize,
+    /// Seeks that started from `init` a tail before the target (`sg_tail_seconds`).
+    cold_starts: usize,
+    /// After such a start the state is exact only from here: no checkpoint before it.
+    exact_from: u64,
     /// Blocks run so far (each through every stage).
     blocks: usize,
     /// False after a block failed: some stages may have stepped and others not, so the
@@ -1787,6 +1852,8 @@ impl Fold {
             checkpoint_bytes: 0,
             budget,
             restarts: 0,
+            cold_starts: 0,
+            exact_from: 0,
             blocks: 0,
             valid: true,
             input: vec![],
@@ -1797,18 +1864,42 @@ impl Fold {
 
     /// Move to the best starting point for output from `lo`: here if the fold can go on
     /// from where it is, else the nearest checkpoint at or before `lo`, else the start.
-    fn seek(&mut self, lo: u64) -> Result<(), String> {
-        if self.valid && self.carry_start <= lo && lo <= self.at {
+    fn seek(&mut self, chain: &StageChain, lo: u64) -> Result<(), String> {
+        // After a cold start the state is exact only from `exact_from`: before it, the
+        // fold as it is can't serve (a backward seek during the warm-up).
+        let usable = self.valid && lo >= self.exact_from;
+        if usable && self.carry_start <= lo && lo <= self.at {
             return Ok(());
         }
         let cp = self.checkpoints.range(..=lo).next_back().map(|(k, _)| *k);
         let from = cp.unwrap_or(0);
-        if self.valid && self.at <= lo && self.at >= from {
+        // With every stage's tail promise, `init` at the block a tail back is exact
+        // from lo on: better than a checkpoint or going on from further back.
+        let cold = chain
+            .tail
+            .and_then(|t| lo.checked_sub(t))
+            .map(|x| chain.block_start(x))
+            .filter(|&c| c > from && !(usable && self.at <= lo && self.at >= c));
+        if let Some(c) = cold {
+            self.restarts += 1;
+            self.cold_starts += 1;
+            for i in &mut self.inst {
+                i.reset();
+            }
+            self.at = c;
+            self.exact_from = lo;
+            self.carry.clear();
+            self.carry_start = c;
+            self.valid = true;
+            return Ok(());
+        }
+        if usable && self.at <= lo && self.at >= from {
             self.carry.clear();
             self.carry_start = self.at;
             return Ok(());
         }
         self.restarts += 1;
+        self.exact_from = 0;
         // Without a checkpoint the fold starts over: block 0 resets every stage.
         if let Some(k) = cp {
             for (i, s) in self.inst.iter_mut().zip(&self.checkpoints[&k]) {
@@ -1826,11 +1917,18 @@ impl Fold {
     fn step(&mut self, chain: &StageChain) -> Result<(), String> {
         let v = self.at;
         let n = self.input.len() / 2;
-        let t = chain.real(v) as f64 / f64::from(chain.sr) + chain.t0;
         for (inst, s) in self.inst.iter_mut().zip(&chain.stages) {
             if s.resets.binary_search(&v).is_ok() {
                 inst.reset();
             }
+            // Its input's time: `delay` before the fold's (before virtual 0, earlier
+            // still; a loop film's the period before).
+            let u = v as i64 - s.delay as i64;
+            let real = match chain.wrap {
+                Some(p) => u.rem_euclid(p as i64),
+                None => u,
+            };
+            let t = real as f64 / f64::from(chain.sr) + chain.t0;
             for (index, a) in &s.params {
                 inst.set_param(*index, a.eval(t as f32)[0])
                     .map_err(|e| format!("{e:#}"))?;
@@ -1851,7 +1949,10 @@ impl Fold {
         self.blocks += 1;
         self.at = v + n as u64;
         let boundary = v / STAGE_CHECKPOINT_EVERY != self.at / STAGE_CHECKPOINT_EVERY;
-        if (boundary || Some(self.at) == chain.wrap) && !self.checkpoints.contains_key(&self.at) {
+        if (boundary || Some(self.at) == chain.wrap)
+            && self.at >= self.exact_from
+            && !self.checkpoints.contains_key(&self.at)
+        {
             // Sized before copying: a checkpoint that can't fit (with the seam's) is
             // skipped; a seek then runs from an earlier one, still exact.
             let need = self.inst.iter().map(|i| i.state_bytes()).sum();
@@ -1930,7 +2031,7 @@ impl Soundtrack {
         let (a, b) = match on {
             StageOn::Shot(_) => (
                 lo.max(chain.origin),
-                hi.min(chain.origin + chain.end() as usize),
+                hi.min(chain.origin + chain.len as usize),
             ),
             _ => (lo, hi),
         };
@@ -1942,13 +2043,17 @@ impl Soundtrack {
         if self.fold_held.contains(&on) && matches!(mode, Mode::Async { .. }) {
             // Keep the GPU busy with this chunk's inputs meanwhile.
             self.raw_chunk(r, on, c, mode)?;
-            for &b in &chain.sides {
+            for &(b, _) in &chain.sides {
                 self.raw_chunk(r, b, c, mode)?;
             }
             return Ok(None);
         }
         let off = chain.wrap.unwrap_or(0) as i64 - chain.origin as i64;
-        let (lo_v, hi_v) = ((a as i64 + off) as u64, (b as i64 + off) as u64);
+        // The fold's output runs `latency` behind its input: read it that far ahead.
+        let (lo_v, hi_v) = (
+            (a as i64 + off) as u64 + chain.latency,
+            (b as i64 + off) as u64 + chain.latency,
+        );
         let mut fold = self.folds.remove(&on).ok_or("no stage fold")?;
         let res = self.run_fold(r, &mut fold, &chain, mode, lo_v, hi_v);
         let out = match res {
@@ -1997,40 +2102,39 @@ impl Soundtrack {
     ) -> Result<bool, String> {
         // Streaming: nothing starts after the deadline, a restore (it copies every
         // stage's memory) or a block (it runs every stage).
-        let late = |mode: &Mode| matches!(mode, Mode::Async { deadline, .. } if Instant::now() > *deadline);
-        if late(mode) {
+        let limit = self.stage_block_limit;
+        let late = |mode: &Mode, ran: usize| {
+            matches!(mode, Mode::Async { deadline, .. }
+                if Instant::now() > *deadline || limit.is_some_and(|l| ran >= l))
+        };
+        if late(mode, self.pass_blocks) {
             return Ok(false);
         }
-        fold.seek(lo_v)?;
+        fold.seek(chain, lo_v)?;
         while fold.at < hi_v {
-            if late(mode) {
+            if late(mode, self.pass_blocks) {
                 return Ok(false);
             }
             let end = chain.block_end(fold.at).min(chain.end());
-            let a = chain.real(fold.at) as usize + chain.origin;
-            let b = a + (end - fold.at) as usize;
-            let on = chain.on;
-            let Some(parts) = self.range(a, b, |s, c| s.raw_chunk(r, on, c, mode))? else {
+            let mut wants = vec![(chain.on, 0)];
+            wants.extend(&chain.sides);
+            let mut got = vec![];
+            for &(bus, delay) in &wants {
+                got.push(self.fold_input(r, chain, bus, fold.at, end, delay, mode)?);
+            }
+            let Some(mut got) = got.into_iter().collect::<Option<Vec<_>>>() else {
                 return Ok(false);
             };
-            let mut sides = vec![];
-            for &bus in &chain.sides {
-                let Some(p) = self.range(a, b, |s, c| s.raw_chunk(r, bus, c, mode))? else {
-                    return Ok(false);
-                };
-                sides.push(p);
-            }
-            fold.input.clear();
-            self.append_range(&mut fold.input, &parts, a, b);
-            for (dst, p) in fold.sides.iter_mut().zip(&sides) {
-                dst.clear();
-                self.append_range(dst, p, a, b);
+            fold.input = got.remove(0);
+            for (dst, p) in fold.sides.iter_mut().zip(got) {
+                *dst = p;
             }
             // Getting the input may have queued GPU work and copied samples.
-            if late(mode) {
+            if late(mode, self.pass_blocks) {
                 return Ok(false);
             }
             fold.step(chain)?;
+            self.pass_blocks += 1;
             // Output before lo_v is only state.
             if fold.carry_start < lo_v {
                 let drop = ((lo_v.min(fold.at) - fold.carry_start) * 2) as usize;
@@ -2039,6 +2143,64 @@ impl Soundtrack {
             }
         }
         Ok(true)
+    }
+
+    /// `bus` as the fold reads it for virtual samples `v0..v1`, `delay` samples late:
+    /// virtual u = v − delay; before virtual 0 silence, past the input's end silence
+    /// (or the next period in a loop film). None = not ready (streaming), every chunk
+    /// asked for first.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_input(
+        &mut self,
+        r: &mut Renderer,
+        chain: &StageChain,
+        bus: StageOn,
+        v0: u64,
+        v1: u64,
+        delay: u64,
+        mode: &mut Mode,
+    ) -> Result<Option<Vec<f32>>, String> {
+        // Pieces: Err(n) = n samples of silence, Ok((a, b)) = global samples a..b.
+        let mut pieces: Vec<Result<(usize, usize), u64>> = vec![];
+        let (mut u, end) = (v0 as i64 - delay as i64, v1 as i64 - delay as i64);
+        if u < 0 {
+            let n = (-u).min(end - u) as u64;
+            pieces.push(Err(n));
+            u += n as i64;
+        }
+        while u < end {
+            let x = u as u64;
+            let stop = match chain.wrap {
+                Some(t) => (x / t + 1) * t,
+                None if x < chain.len => chain.len,
+                None => {
+                    pieces.push(Err(end as u64 - x));
+                    break;
+                }
+            }
+            .min(end as u64);
+            let a = chain.real(x) as usize + chain.origin;
+            pieces.push(Ok((a, a + (stop - x) as usize)));
+            u = stop as i64;
+        }
+        let mut parts = vec![];
+        for p in &pieces {
+            if let Ok((a, b)) = *p {
+                parts.push(self.range(a, b, |s, c| s.raw_chunk(r, bus, c, mode))?);
+            }
+        }
+        let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(((v1 - v0) * 2) as usize);
+        let mut parts = parts.iter();
+        for p in pieces {
+            match p {
+                Err(n) => out.resize(out.len() + n as usize * 2, 0.0),
+                Ok((a, b)) => self.append_range(&mut out, parts.next().unwrap(), a, b),
+            }
+        }
+        Ok(Some(out))
     }
 }
 

@@ -123,6 +123,20 @@ sidechain = "sfx"                       # the music drops while effects play
   start of the film (or its last `reset`) in blocks of 128 samples. Chunk sizes,
   seeking, scrubbing and export all give the same samples. Seeks restore a checkpoint of
   the module's memory, so they don't replay the whole film.
+- **Latency:** a module with look-ahead (a limiter, say) exports
+  `sg_latency_frames(dsp) -> i32`, the frames its output lags its input, read after
+  `init` (0 to one second). The engine runs the stages that far ahead, so their output
+  stays in step with the picture and with every other bus; a later stage's side-chain,
+  parameter keyframes and resets are delayed by the latency of the stages before it, so
+  they meet the audio they were written against. Past the end the stages read silence
+  (a loop film: the next period), so the last samples come out too.
+- **Tail:** a module whose output depends only on its last T seconds of input (a
+  delay, an FIR filter, a look-ahead window) may export `sg_tail_seconds(dsp) -> f32`
+  (0 to 60). It's a promise: started from `init` at any block, its output T seconds on
+  is exactly what it would have been. When every stage on a place promises, a seek far
+  from a checkpoint starts the sum of their tails back instead of from the start. A
+  reverb or IIR filter never quite forgets, so it shouldn't export it (a wrong promise
+  makes seeks sound different).
 - **Loop films:** stages run one warm-up period before the first play, like
   `loop = "warm"` buffers, so a reverb tail rings over the seam into the first play too.
 - A module may only import maths functions (`sinf`, `expf`, `powf`, …) and has 16 MiB

@@ -12,6 +12,14 @@
 //! getNumInputs(dsp: i32) -> i32                 2, or 4 with a side-chain (its input, then
 //!                                               the side-chain bus, each left, right)
 //! getNumOutputs(dsp: i32) -> i32                2
+//! sg_latency_frames(dsp: i32) -> i32            optional: frames its output lags its
+//!                                               input (look-ahead), read after `init`;
+//!                                               0 to the sample rate (one second)
+//! sg_tail_seconds(dsp: i32) -> f32              optional: a promise that its output, T
+//!                                               seconds after starting from `init` at any
+//!                                               block, is exactly what any earlier state
+//!                                               gives (an FIR, a delay): far seeks may
+//!                                               then start T back; 0 to MAX_TAIL_SECONDS
 //! ```
 //!
 //! plus a JSON sidecar (FAUST's `dsp-meta.json`): `size` (bytes of DSP state at 0),
@@ -28,6 +36,16 @@ use anyhow::{Context, Result, anyhow, bail};
 /// Frames per `compute` call. Block boundaries are fixed (aligned to the start, resets
 /// and a loop film's seam), so chunk size, streaming and seeks never move them.
 pub const BLOCK: usize = 128;
+
+/// The most latency (`sg_latency_frames`) a module may declare: one second.
+#[cfg_attr(not(feature = "sound-stages"), allow(dead_code))]
+pub fn max_latency(rate: u32) -> u32 {
+    rate
+}
+
+/// The longest tail (`sg_tail_seconds`) a module may declare.
+#[cfg_attr(not(feature = "sound-stages"), allow(dead_code))]
+pub const MAX_TAIL_SECONDS: f32 = 60.0;
 
 /// The most linear memory a module may have.
 #[cfg_attr(not(feature = "sound-stages"), allow(dead_code))]
@@ -257,6 +275,12 @@ mod stub {
         pub fn load(_wasm: &[u8], _meta: Meta) -> Result<Module> {
             bail!("{NOT_BUILT}")
         }
+        pub fn latency(&self, _rate: u32) -> Result<u32> {
+            bail!("{NOT_BUILT}")
+        }
+        pub fn tail(&self, _rate: u32) -> Result<Option<u64>> {
+            bail!("{NOT_BUILT}")
+        }
     }
 
     pub enum Instance {}
@@ -316,6 +340,8 @@ mod imp {
     pub struct Module {
         pub meta: Meta,
         module: wasmtime::Module,
+        /// (rate, `sg_latency_frames`, `sg_tail_seconds` in frames) once asked.
+        declared: std::sync::Mutex<Vec<(u32, u32, Option<u64>)>>,
     }
 
     impl std::fmt::Debug for Module {
@@ -483,7 +509,62 @@ mod imp {
             if !matches!(module.get_export("memory"), Some(ExternType::Memory(_))) {
                 bail!("must export its linear memory as \"memory\"");
             }
-            Ok(Module { meta, module })
+            if let Some(found) = module.get_export("sg_latency_frames") {
+                let ok = match &found {
+                    ExternType::Func(f) => {
+                        f.params().len() == 1
+                            && f.params().all(|p| p.matches(&ValType::I32))
+                            && f.results().len() == 1
+                            && f.results().all(|r| r.matches(&ValType::I32))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    bail!("exports sg_latency_frames, but not as a function (i32) -> (i32)");
+                }
+            }
+            if let Some(found) = module.get_export("sg_tail_seconds") {
+                let ok = match &found {
+                    ExternType::Func(f) => {
+                        f.params().len() == 1
+                            && f.params().all(|p| p.matches(&ValType::I32))
+                            && f.results().len() == 1
+                            && f.results().all(|r| r.matches(&ValType::F32))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    bail!("exports sg_tail_seconds, but not as a function (i32) -> (f32)");
+                }
+            }
+            Ok(Module {
+                meta,
+                module,
+                declared: Default::default(),
+            })
+        }
+
+        /// What it declares at `rate`, started once per rate.
+        fn declared(&self, rate: u32) -> Result<(u32, Option<u64>)> {
+            let mut l = self.declared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(_, x, t)) = l.iter().find(|d| d.0 == rate) {
+                return Ok((x, t));
+            }
+            let i = Instance::new(self, rate)?;
+            l.push((rate, i.latency, i.tail));
+            Ok((i.latency, i.tail))
+        }
+
+        /// The frames its output lags its input at `rate` (`sg_latency_frames` after
+        /// `init`; 0 without it).
+        pub fn latency(&self, rate: u32) -> Result<u32> {
+            Ok(self.declared(rate)?.0)
+        }
+
+        /// Its tail promise at `rate` in frames (`sg_tail_seconds`, rounded up), None
+        /// without one.
+        pub fn tail(&self, rate: u32) -> Result<Option<u64>> {
+            Ok(self.declared(rate)?.1)
         }
     }
 
@@ -531,6 +612,10 @@ mod imp {
         bufs: Vec<usize>,
         n_in: usize,
         start: Snapshot,
+        /// `sg_latency_frames` after `init` (0 without it).
+        latency: u32,
+        /// `sg_tail_seconds` after `init`, in frames rounded up (None without it).
+        tail: Option<u64>,
     }
 
     fn link(linker: &mut Linker<Host>, name: &str) -> Result<()> {
@@ -633,6 +718,37 @@ mod imp {
             let n_out: TypedFunc<i32, i32> = inst.get_typed_func(&mut store, "getNumOutputs")?;
             init.call(&mut store, (0, rate as i32))
                 .map_err(|e| call_err("init", e))?;
+            let latency = match inst.get_typed_func::<i32, i32>(&mut store, "sg_latency_frames") {
+                Ok(f) => {
+                    let x = f
+                        .call(&mut store, 0)
+                        .map_err(|e| call_err("sg_latency_frames", e))?;
+                    if x < 0 || x as u32 > max_latency(rate) {
+                        bail!(
+                            "sg_latency_frames says {x} at {rate} Hz; a stage's latency is 0 to \
+                             {} frames (one second)",
+                            max_latency(rate)
+                        );
+                    }
+                    x as u32
+                }
+                Err(_) => 0,
+            };
+            let tail = match inst.get_typed_func::<i32, f32>(&mut store, "sg_tail_seconds") {
+                Ok(f) => {
+                    let x = f
+                        .call(&mut store, 0)
+                        .map_err(|e| call_err("sg_tail_seconds", e))?;
+                    if !(0.0..=MAX_TAIL_SECONDS).contains(&x) {
+                        bail!(
+                            "sg_tail_seconds says {x}; a stage's tail is 0 to \
+                             {MAX_TAIL_SECONDS} seconds"
+                        );
+                    }
+                    Some((f64::from(x) * f64::from(rate)).ceil() as u64)
+                }
+                Err(_) => None,
+            };
             let io = (
                 num_in
                     .call(&mut store, 0)
@@ -672,6 +788,8 @@ mod imp {
                     mem: vec![],
                     globals: vec![],
                 },
+                latency,
+                tail,
             };
             me.store.data_mut().frozen = true;
             me.start = me.snapshot();
@@ -883,7 +1001,7 @@ mod tests {
         fn the_checked_in_modules_are_their_wat() {
             let dir =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/films/stages/fx");
-            for name in ["echo", "counter", "trap", "duck", "picky"] {
+            for name in ["echo", "counter", "trap", "duck", "picky", "lag", "longlag"] {
                 let wat = std::fs::read_to_string(dir.join(format!("{name}.wat"))).unwrap();
                 let built = wat::parse_str(&wat).unwrap();
                 let path = dir.join(format!("{name}.wasm"));
@@ -916,6 +1034,92 @@ mod tests {
             (0..n * 2)
                 .map(|i| if i % 997 < 3 { 0.8 } else { 0.0 })
                 .collect()
+        }
+
+        /// `sg_latency_frames`: read after init (per rate), the lag module delays by
+        /// what it says, a wrong signature or a latency past one second is refused.
+        #[test]
+        fn latency_is_read_and_checked() {
+            let dir =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/films/stages/fx");
+            let wat = std::fs::read_to_string(dir.join("lag.wat")).unwrap();
+            let meta =
+                Meta::parse(&std::fs::read_to_string(dir.join("lag.json")).unwrap()).unwrap();
+            let m = Module::load(&wat::parse_str(&wat).unwrap(), meta.clone()).unwrap();
+            assert_eq!(m.latency(48000).unwrap(), 100);
+            assert_eq!(m.latency(44100).unwrap(), 100);
+            let mut inst = Instance::new(&m, 48000).unwrap();
+            let x = signal(BLOCK * 10);
+            let y = run(&mut inst, &x);
+            assert_eq!(&y[..200], &[0.0; 200][..]);
+            assert_eq!(&y[200..], &x[..x.len() - 200]);
+            assert_eq!(echo().latency(48000).unwrap(), 0, "no export: no latency");
+            // The tail: 100 / rate seconds, rounded up to frames (never short).
+            for rate in [48000, 44100] {
+                let t = m.tail(rate).unwrap().unwrap();
+                assert!((100..=101).contains(&t), "{rate}: {t}");
+            }
+            assert_eq!(echo().tail(48000).unwrap(), None, "no export: no promise");
+            let tail_wat = |f: &str| {
+                let start = wat.find("  (func (export \"sg_tail_seconds\")").unwrap();
+                let end = start + wat[start..].find("))))\n").unwrap() + 5;
+                format!("{}{f}\n{}", &wat[..start], &wat[end..])
+            };
+            let e = Module::load(
+                &wat::parse_str(tail_wat(
+                    "(func (export \"sg_tail_seconds\") (param i32) (result i32) i32.const 1)",
+                ))
+                .unwrap(),
+                meta.clone(),
+            )
+            .unwrap_err();
+            assert!(format!("{e:#}").contains("(i32) -> (f32)"), "{e:#}");
+            for bad in ["-1", "nan", "61"] {
+                let m = Module::load(
+                    &wat::parse_str(tail_wat(&format!(
+                        "(func (export \"sg_tail_seconds\") (param i32) (result f32) f32.const {bad})"
+                    )))
+                    .unwrap(),
+                    meta.clone(),
+                )
+                .unwrap();
+                let e = m.tail(48000).unwrap_err();
+                assert!(format!("{e:#}").contains("0 to 60 seconds"), "{bad}: {e:#}");
+            }
+            let with = |f: &str| {
+                wat.replace(
+                    "(func (export \"sg_latency_frames\") (param i32) (result i32) i32.const 100)",
+                    f,
+                )
+            };
+            let e = Module::load(
+                &wat::parse_str(with(
+                    "(func (export \"sg_latency_frames\") (result i32) i32.const 1)",
+                ))
+                .unwrap(),
+                meta.clone(),
+            )
+            .unwrap_err();
+            assert!(format!("{e:#}").contains("(i32) -> (i32)"), "{e:#}");
+            let big = Module::load(
+                &wat::parse_str(with(
+                    "(func (export \"sg_latency_frames\") (param i32) (result i32) i32.const 48001)",
+                ))
+                .unwrap(),
+                meta.clone(),
+            )
+            .unwrap();
+            let e = big.latency(48000).unwrap_err();
+            assert!(format!("{e:#}").contains("0 to 48000 frames"), "{e:#}");
+            let neg = Module::load(
+                &wat::parse_str(with(
+                    "(func (export \"sg_latency_frames\") (param i32) (result i32) i32.const -1)",
+                ))
+                .unwrap(),
+                meta,
+            )
+            .unwrap();
+            assert!(neg.latency(48000).is_err());
         }
 
         #[test]

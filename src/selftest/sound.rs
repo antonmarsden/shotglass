@@ -1182,6 +1182,296 @@ duration = 0.1
 const DUCK_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/duck.wasm");
 const DUCK_META: &str = include_str!("../../tests/films/stages/fx/duck.json");
 
+const LAG_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/lag.wasm");
+const LAG_META: &str = include_str!("../../tests/films/stages/fx/lag.json");
+const LONGLAG_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/longlag.wasm");
+const LONGLAG_META: &str = include_str!("../../tests/films/stages/fx/longlag.json");
+
+fn write_lag(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir.join("fx"))?;
+    std::fs::write(dir.join("fx/lag.wasm"), LAG_WASM)?;
+    std::fs::write(dir.join("fx/lag.json"), LAG_META)?;
+    std::fs::write(dir.join("fx/longlag.wasm"), LONGLAG_WASM)?;
+    std::fs::write(dir.join("fx/longlag.json"), LONGLAG_META)?;
+    Ok(())
+}
+
+/// Latency (`sg_latency_frames`, #200): the lag module delays by 100 frames and says
+/// so, so with compensation a chain of lags is no stage at all, bit for bit: on the
+/// master (with a mix shader), on a shot, on a loop film's master (over the seam), and
+/// on the sfx bus before a ducker whose side-chain (the music) must be delayed to match.
+pub(super) fn sound_stages_latency(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    sound_fixture(dir)?;
+    write_lag(dir)?;
+    write_duck(dir)?;
+    let lag = |id: &str, on: &str| {
+        format!("\n[[sound.stage]]\nid = \"{id}\"\nmodule = \"fx/lag.wasm\"\non = {on}\n")
+    };
+    let duck = "\n[[sound.stage]]\nid = \"duck\"\nmodule = \"fx/duck.wasm\"\non = \"sfx\"\nsidechain = \"music\"\nparams = { depth = 0.9 }\n";
+    let no_mix = SOUND_MOVIE.replace("mix = \"mix.glsl\"\n", "");
+    let cases = [
+        (
+            "master",
+            format!(
+                "{SOUND_MOVIE}{}{}",
+                lag("l1", "\"master\""),
+                lag("l2", "\"master\"")
+            ),
+            SOUND_MOVIE.to_string(),
+        ),
+        (
+            "shot",
+            format!("{SOUND_MOVIE}{}", lag("l", "\"b\"")),
+            SOUND_MOVIE.to_string(),
+        ),
+        (
+            "sfx bus with a side-chain after it",
+            format!(
+                "{no_mix}{}{}{duck}",
+                lag("l1", "\"sfx\""),
+                lag("l2", "\"sfx\"")
+            ),
+            format!("{no_mix}{duck}"),
+        ),
+    ];
+    let mut checked = 0;
+    for (what, with, without) in &cases {
+        let want = render_sound(gl, &movie(dir, without)?, crate::gfx::AUDIO_BLOCK)?;
+        let m = movie(dir, with)?;
+        for chunk in [crate::gfx::AUDIO_BLOCK, 7919] {
+            let got = render_sound(gl, &m, chunk)?;
+            if let Some(i) = first_unequal(&got, &want) {
+                sound_mismatch(
+                    gl,
+                    &mut notes,
+                    format!(
+                        "{what}, chunk {chunk}: compensated lag differs from no stage at {:.4}s",
+                        (i / 2) as f32 / 48000.0
+                    ),
+                )?;
+            }
+            checked += 1;
+        }
+        if want.iter().all(|x| x.abs() < 1e-4) {
+            bail!("{what}: the reference is silence");
+        }
+    }
+    // A stage after the lag takes its keyframes and resets at its (delayed) input's
+    // time: lag + a keyed, reset echo = the echo alone, run on the CPU over the input
+    // shifted by the latency, blocks on the fold's grid (0, the reset + 100, the end).
+    write_echo(dir)?;
+    let keys = "{ keys = [[0, 0.0], [2, 1.0]] }";
+    let plain = movie(dir, SOUND_MOVIE)?;
+    let x = render_sound(gl, &plain, crate::gfx::AUDIO_BLOCK)?;
+    let keyed = movie(
+        dir,
+        &format!(
+            "{SOUND_MOVIE}{}\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = \"master\"\nparams = {{ mix = {keys} }}\nreset = [1.0]\n",
+            lag("l", "\"master\"")
+        ),
+    )?;
+    let mix =
+        crate::anim::Anim::from_toml(&toml::from_str::<toml::Value>(&format!("v = {keys}"))?["v"])?;
+    let (lat, n) = (100usize, x.len() / 2);
+    let mut inst = stage_instance(ECHO_WASM, ECHO_META)?;
+    let mut y = vec![0.0f32; (n + lat) * 2];
+    let input = |u: usize, ch: usize| {
+        if u >= lat && u - lat < n {
+            x[(u - lat) * 2 + ch]
+        } else {
+            0.0
+        }
+    };
+    let grid = [0, 48000 + lat, n + lat];
+    for w in grid.windows(2) {
+        let mut b = w[0];
+        while b < w[1] {
+            let e = (b + crate::stage::BLOCK).min(w[1]);
+            if b == 48000 + lat {
+                inst.reset();
+            }
+            let t = ((b as i64 - lat as i64) as f64 / 48000.0) as f32;
+            inst.set_param(12, mix.eval(t)[0])?;
+            let block: Vec<f32> = (b..e).flat_map(|u| [input(u, 0), input(u, 1)]).collect();
+            inst.process_side(&block, None, &mut y[b * 2..e * 2])?;
+            b = e;
+        }
+    }
+    let want: Vec<f32> = y[lat * 2..].iter().map(|v| v.clamp(-1.0, 1.0)).collect();
+    for chunk in [crate::gfx::AUDIO_BLOCK, 7919] {
+        let got = render_sound(gl, &keyed, chunk)?;
+        if let Some(i) = first_unequal(&got, &want) {
+            sound_mismatch(
+                gl,
+                &mut notes,
+                format!(
+                    "a keyed, reset echo after the lag, chunk {chunk}: differs from the CPU reference at {:.4}s",
+                    (i / 2) as f32 / 48000.0
+                ),
+            )?;
+        }
+        checked += 1;
+    }
+    // A loop film: the fold reads past the seam into the next period.
+    write(
+        dir,
+        &[(
+            "music.glsl",
+            "vec2 mainSound(int samp, float time) {\n  float t = float(samp % 24000) / 48000.0;\n  float s = 0.3 * exp(-25.0 * t) * sin(6.2831853 * float(samp % 160) / 160.0);\n  return vec2(s, s * 0.8);\n}\n",
+        )],
+    )?;
+    let looped = |stages: &str| {
+        movie(
+            dir,
+            &format!(
+                "fps = 30\nloop = true\n[sound]\nmusic = \"music.glsl\"\n{stages}\n[[shot]]\nid = \"a\"\nscene = \"s.glsl\"\nduration = 0.5\n"
+            ),
+        )
+    };
+    let want = render_sound(gl, &looped("")?, crate::gfx::AUDIO_BLOCK)?;
+    let m = looped(&lag("l", "\"master\""))?;
+    for chunk in [crate::gfx::AUDIO_BLOCK, 7919] {
+        let got = render_sound(gl, &m, chunk)?;
+        if let Some(i) = first_unequal(&got, &want) {
+            sound_mismatch(
+                gl,
+                &mut notes,
+                format!(
+                    "loop film, chunk {chunk}: compensated lag differs at {:.4}s",
+                    (i / 2) as f32 / 48000.0
+                ),
+            )?;
+        }
+        checked += 1;
+    }
+    notes.insert(
+        0,
+        format!("{checked} renders equal their film without the lag"),
+    );
+    Ok(notes.join("; "))
+}
+
+/// Tails (`sg_tail_seconds`, #200): the lag promises its output forgets all but the
+/// last 100 frames. With every stage on the master promising, a seek with no checkpoint
+/// (budget 0) starts from `init` a tail back: a few blocks per seek, not a replay from
+/// the start, and the same samples as a straight run. Two lags need both tails (a chain
+/// sums them). A stage without a promise (the echo) keeps the old path.
+pub(super) fn sound_stages_tail(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    sound_fixture(dir)?;
+    write_lag(dir)?;
+    write_echo(dir)?;
+    let lag = |id: &str| {
+        format!("\n[[sound.stage]]\nid = \"{id}\"\nmodule = \"fx/lag.wasm\"\non = \"master\"\n")
+    };
+    let echo = "\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = \"master\"\n";
+    let chunk = 7919;
+    let mut per_seek = 0;
+    for (what, stages, promised) in [
+        ("two lags", format!("{}{}", lag("l1"), lag("l2")), true),
+        ("a lag and an echo", format!("{}{echo}", lag("l1")), false),
+    ] {
+        let m = movie(dir, &format!("{SOUND_MOVIE}{stages}"))?;
+        let straight = render_sound(gl, &m, chunk)?;
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(chunk);
+        st.set_stage_checkpoint_budget(0);
+        st.set_movie(&mut r, &m, 48000)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let n = st.total_chunks();
+        for c in [n - 3, 3, n / 2, 0, n - 1, n - 2] {
+            let before = st.stage_blocks();
+            let got = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+            let want = &straight[c * chunk * 2..(c * chunk * 2 + got.len()).min(straight.len())];
+            if let Some(i) = first_unequal(&got, want) {
+                sound_mismatch(
+                    gl,
+                    &mut notes,
+                    format!(
+                        "{what}: seeking to chunk {c} differs from the straight run at {:.4}s",
+                        (c * chunk + i / 2) as f32 / 48000.0
+                    ),
+                )?;
+            }
+            let ran = st.stage_blocks() - before;
+            if promised {
+                // The chunk, the latency (2 × 100) and the tails (2 × ≤ 101), in blocks.
+                let most = (chunk + 200 + 202).div_ceil(crate::stage::BLOCK) + 3;
+                if ran > most {
+                    bail!("{what}: seeking to chunk {c} ran {ran} blocks, more than {most}");
+                }
+                per_seek = per_seek.max(ran);
+            }
+        }
+        let cold = st.stage_cold_starts();
+        match (promised, cold) {
+            (true, 0) => bail!("{what}: no seek started a tail back"),
+            (false, k) if k > 0 => bail!("{what}: {k} cold starts without every stage's promise"),
+            _ => {}
+        }
+        if st.stage_checkpoint_bytes() != 0 {
+            bail!("{what}: checkpoints under a budget of 0");
+        }
+    }
+    // A seek back into an interrupted warm-up: the 6000-frame delay starts cold at
+    // the block 6000 before chunk 20, streaming stops 20 blocks in, then chunk 19
+    // (inside that warm-up, before the state is exact) must not reuse it.
+    let m = movie(
+        dir,
+        &format!(
+            "{SOUND_MOVIE}\n[[sound.stage]]\nid = \"long\"\nmodule = \"fx/longlag.wasm\"\non = \"master\"\n"
+        ),
+    )?;
+    let chunk = 4096;
+    let straight = render_sound(gl, &m, chunk)?;
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    st.set_stage_checkpoint_budget(0);
+    st.set_movie(&mut r, &m, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    st.set_stage_block_limit(Some(20));
+    let start = Instant::now();
+    while st.stage_blocks() == 0 {
+        if start.elapsed().as_secs() > 20 {
+            bail!("streaming chunk 20 never ran a stage block");
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        st.stream(&mut r, &[20], 4, deadline)
+            .map_err(|e| anyhow!(e))?;
+    }
+    if st.stage_cold_starts() != 1 || st.stage_blocks() > 20 {
+        bail!(
+            "the interrupted seek: {} cold starts, {} blocks (want 1 and at most 20)",
+            st.stage_cold_starts(),
+            st.stage_blocks()
+        );
+    }
+    st.set_stage_block_limit(None);
+    for c in [19, 20] {
+        let got = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+        let want = &straight[c * chunk * 2..c * chunk * 2 + got.len()];
+        if let Some(i) = first_unequal(&got, want) {
+            sound_mismatch(
+                gl,
+                &mut notes,
+                format!(
+                    "chunk {c} after an interrupted warm-up differs from the straight run at {:.4}s",
+                    (c * chunk + i / 2) as f32 / 48000.0
+                ),
+            )?;
+        }
+    }
+    notes.insert(0, format!("at most {per_seek} blocks per seek"));
+    Ok(notes.join("; "))
+}
+
 fn write_duck(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir.join("fx"))?;
     std::fs::write(dir.join("fx/duck.wasm"), DUCK_WASM)?;

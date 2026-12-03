@@ -80,8 +80,10 @@ sidecar JSON                             FAUST's dsp-meta.json: size (bytes of s
 ```
 
 `dsp` is always 0; the engine places its pointer arrays and planar buffers after `size`
-(growing memory if needed). Optional exports reserved for phase 2: `sg_latency_frames`
-and `sg_tail_seconds`; a module without them has no latency and makes no tail claim. A
+(growing memory if needed). Optional exports: `sg_latency_frames(dsp) -> i32` (read
+after `init`, 0 to one second of frames; see "Where it runs") and
+`sg_tail_seconds(dsp) -> f32` (after `init`, 0 to 60, rounded up to frames; see "State,
+seeks and resets"); a module without them has no latency and makes no tail claim. A
 module's state is its linear memory and exported mutable globals (what checkpoints copy).
 
 - **Fixed block**: the engine always calls `compute` with at most `BLOCK` frames (128),
@@ -111,6 +113,12 @@ The fold of [feedback.md](feedback.md), on samples instead of frames:
   state forgets after T seconds (`sg_tail_seconds`), so the engine may start T before the
   target from `init` *only if* the stage asserts that's exact. Without the assertion the
   engine never approximates. (This mirrors pure history buffers, which start N back.)
+  Implemented: a chain's tail is the sum of its stages' (a later stage's input is exact
+  only once the earlier ones' output is), and exists only if every stage promises one.
+  A seek whose nearest checkpoint (or the fold's position) is further back than the
+  block holding target − tail resets every stage there; no checkpoint is taken before
+  the target, since the state isn't exact until then, and until it is reached the fold as
+  it is serves no other seek (a seek back into an interrupted warm-up starts again).
 - **Scrubbing** while paused may block for the chunk under the playhead, as today.
   Playback never does: stage work happens in chunk synthesis, ahead of the playhead,
   on a worker thread, never in `fill`.
@@ -132,6 +140,12 @@ CPU: files (#199) ─► files bus ──► [stages on files] ─┘    (or sum
   look-back/ahead window still works. Side-chain inputs are other buses of the same chunk.
 - Master stages run after the mix readback. A limiter with look-ahead declares its latency
   (`sg_latency_frames`); the engine compensates by shifting its output, so picture sync holds.
+  Implemented for every place: a chain's latency L is its stages' sum; the fold runs to
+  its end + L (input past the end is silence, or the next period in a loop film) and
+  output at v is the fold's at v + L. Block boundaries don't move, resets stay at input
+  positions, and a stage's side-chain, parameters and resets are taken late by the
+  latency of the stages before it, so they meet the delayed input in step. A pure delay that declares itself is then no
+  stage at all, bit for bit (selftest "sound stages: latency …").
 - GLSL can't read a master stage's output; a stage can't read a GLSL pass that reads it. The
   graph is fixed and acyclic.
 - Per-shot stages run before the crossfade, so a shot's reverb tail is part of its sound and
