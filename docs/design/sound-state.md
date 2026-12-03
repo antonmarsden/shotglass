@@ -1,6 +1,9 @@
 # Design: sound effects with memory (#200)
 
-Status: **proposal** (for review). Answers the questions in #200. Builds on the GLSL
+Status: **accepted; phase 1 built** (master stages: `src/stage.rs`, the fold in
+`src/sound.rs`, `[[sound.stage]]` in `src/movie/stages.rs`; user docs in
+[sound.md](../sound.md#sound-stages)). Bus and per-shot stages, side-chain, latency and
+the tail shortcut are next (Plan, step 3). Answers the questions in #200. Builds on the GLSL
 soundtrack (`sound.rs`), the CPU files bus of #199, and the fold model of feedback buffers
 ([feedback.md](feedback.md)).
 
@@ -42,16 +45,19 @@ buses feeding a stage differ across stacks anyway), but we don't break it either
 [libraries]
 kit = { git = "https://github.com/antonmarsden/shotglass-kit", rev = "…" }
 
-# movie.toml
-[sound.stage.verb]
-module = "kit/sound/zita_rev1.wasm"     # library path, or a film-relative path
-on = "music"                            # music | sfx | files | master | <shot id>
+# movie.toml: an array like [[layer]] and [[buffer]], so file order is the run order
+[[sound.stage]]
+id = "verb"
+module = "<kit/sound/zita_rev1.wasm>"   # library path, or a film-relative path
+meta = "<kit/sound/zita_rev1.json>"     # optional: default <module>.json
+on = "music"                            # music | sfx | files | master | <shot id> (phase 1: master)
 params = { mix = 0.3, decay = { keys = [[0, 2.0], [12, 6.0]] } }   # constants or keyframes
 sidechain = "sfx"                       # optional: a second input bus (ducking, gating)
-reset = ["CUE_ACT2"]                    # optional extra reset points, as cues or seconds
+reset = ["CUE_ACT2_START"]              # optional extra reset points, as cues or seconds
 ```
 
-Several stages on one bus run in file order. Validation at `Movie::parse`: the module exists,
+Several stages on one bus run in file order. Validation at `Movie::parse` (spelling, `on`,
+resets) and `Movie::load` (the module exists, compiles,
 exports the ABI, its declared parameters match `params` (unknown names refused, like
 `deny_unknown_fields`), `on` and `sidechain` name existing buses/shots, no stage reads its
 own bus as side-chain.
@@ -62,29 +68,38 @@ A module exports FAUST's own generated interface, so FAUST modules need no wrapp
 or C modules export the same functions:
 
 ```
-memory                                   linear memory, ≤ a limit (e.g. 16 MiB)
-(revised after the FAUST comparison below: FAUST's own generated interface)
-init(dsp: i32, sample_rate: i32)         state to its reset value
+memory                                   exported linear memory, ≤ 16 MiB
+init(dsp: i32, sample_rate: i32)         state to its reset value (called once; the engine
+                                         keeps that state and restores it at each reset)
 setParamValue(dsp: i32, index: i32, value: f32)
 compute(dsp: i32, frames: i32, ins: i32, outs: i32)     planar f32, pointer arrays
-getNumInputs / getNumOutputs             2 (+2 with a side-chain)
-a custom section or sidecar JSON         parameters: names, ranges, units (FAUST's dsp-meta.json)
+getNumInputs / getNumOutputs             2 (+2 with a side-chain, phase 2)
+sidecar JSON                             FAUST's dsp-meta.json: size (bytes of state at 0),
+                                         inputs, outputs, ui (shortname or label, index,
+                                         init, min, max)
 ```
 
-- **Fixed block**: the engine always calls `sg_process` with `BLOCK` frames (128), aligned
-  to film sample 0 (or the reset). Chunk size, streaming and seeks never change the block
+`dsp` is always 0; the engine places its pointer arrays and planar buffers after `size`
+(growing memory if needed). Optional exports reserved for phase 2: `sg_latency_frames`
+and `sg_tail_seconds`; a module without them has no latency and makes no tail claim. A
+module's state is its linear memory and exported mutable globals (what checkpoints copy).
+
+- **Fixed block**: the engine always calls `compute` with at most `BLOCK` frames (128),
+  aligned to film sample 0, restarting at every reset point and a loop film's seam.
+  Fixed for every module (decided: modules don't choose). Chunk size, streaming and seeks never change the block
   boundaries, so "identical whatever the chunk size" holds by construction.
-- **No imports** besides maths the engine supplies deterministically (or none: FAUST inlines
+- **No imports** besides maths the engine supplies deterministically from `libm` (`env`,
+  the C names with or without a leading `_`, f32 and f64: `stage::MATHS`) (or none: FAUST inlines
   `sin`/`exp` approximations when asked). No clock, no randomness, no host calls: a module
   can't depend on anything but its inputs.
-- **Fuel/time limit** per block (wasmtime fuel or epoch interruption): a runaway module fails the edit
+- **Fuel limit** per block (wasmtime fuel): a runaway module fails
   (the previous soundtrack keeps playing, as for broken sound edits), never hangs the player.
 
 ## State, seeks and resets
 
 The fold of [feedback.md](feedback.md), on samples instead of frames:
 
-- A stage's state at block b is its `sg_init` state at the last reset r ≤ b, stepped once per
+- A stage's state at block b is its `init` state at the last reset r ≤ b, stepped once per
   block from r. Resets: sample 0, the stage's `reset` points, and for a per-shot stage the
   start of the shot's sound (lead included).
 - **Checkpoints** are copies of the module's linear memory (plus globals) at block
@@ -94,7 +109,7 @@ The fold of [feedback.md](feedback.md), on samples instead of frames:
 - **Seek** = restore the nearest checkpoint ≤ target, then run blocks forward. Cold seeks
   far from any checkpoint run from the reset; a "tail" bound lets a stage declare that its
   state forgets after T seconds (`sg_tail_seconds`), so the engine may start T before the
-  target from `sg_init` *only if* the stage asserts that's exact. Without the assertion the
+  target from `init` *only if* the stage asserts that's exact. Without the assertion the
   engine never approximates. (This mirrors pure history buffers, which start N back.)
 - **Scrubbing** while paused may block for the chunk under the playhead, as today.
   Playback never does: stage work happens in chunk synthesis, ahead of the playhead,
@@ -227,7 +242,22 @@ keyframes with the picture. Put only the stateful stages on the CPU, as proposed
    script in the kit (the compiler stays there).
 5. Docs: `docs/sound.md` section, `templates/new` example.
 
-## Open questions
+## Decisions (December 2026)
+
+- Block: 128 frames for every module.
+- ABI: FAUST's generated interface only, maths imports from libm, parameters from the
+  sidecar JSON, 16 MiB of memory, fuel per block.
+- Runtime: wasmtime with Cranelift only, behind the default-on `sound-stages` feature.
+- Spelling: `[[sound.stage]]` with an `id`, not `[sound.stage.<id>]` (TOML tables have no
+  order; stages run in file order).
+- Contract: additive. The version bump is left to the release that follows #29.
+- Phase 1 runs the fold in `Soundtrack::stream` on the main thread, sliced by its
+  deadline (the previous chunk keeps playing; the fold keeps its progress), and blocking
+  for headless commands and the paused playhead. A worker thread is a later step.
+- Per-stage resets don't make a common restart point, so a cold seek with no checkpoint
+  before it runs from the film's start (block 0 resets every stage).
+
+## Open questions (as first asked)
 
 - Is block 128 right, or may a module choose (a power of two, fixed per module)?
 - Contract version: additive, so a minor bump; settle with the other pending contract changes.

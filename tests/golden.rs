@@ -4,7 +4,7 @@
 //! tests/films/blends, the layer films, tests/films/footage, image sequences, tests/films/footage-places, footage in a shot, layer, comp and buffer, tests/films/footage-video, video channels, tests/films/glyphs, glyph runs and
 //! subtitles, tests/films/feedback, feedback buffers, tests/films/comp-feedback, buffers
 //! in comps, tests/films/warm-loop, `loop = "warm"`, tests/films/layer-feedback, buffers
-//! in the layer stack, and both
+//! in the layer stack, tests/films/stages, sound stages, and both
 //! of tests/films/loop, a `loop = true` film) and compares them with reference PNGs and WAVs in tests/golden/, so "compiles but looks (or sounds) wrong" fails `cargo test` (and
 //! CI, on software OpenGL).
 //!
@@ -625,6 +625,21 @@ fn sampled_soundtrack() {
         "sampled",
         &root().join("tests").join("films").join("sampled"),
     );
+}
+
+/// Sound stages (#200): tests/films/stages, plucks through two WebAssembly stages on the
+/// master (a lowpass opening over the film, then an echo that resets at 1.25 s). The
+/// module is checked in (fx/echo.wasm, from fx/echo.wat).
+#[test]
+fn stages_soundtrack() {
+    if skip() {
+        return;
+    }
+    if !cfg!(feature = "sound-stages") {
+        eprintln!("stages_soundtrack: skipped (needs the sound-stages feature)");
+        return;
+    }
+    golden_sound("stages", &root().join("tests").join("films").join("stages"));
 }
 
 #[test]

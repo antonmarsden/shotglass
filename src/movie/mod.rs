@@ -13,6 +13,7 @@ mod buffers;
 mod channels;
 mod comps;
 mod sequence;
+mod stages;
 
 use buffers::*;
 pub use buffers::{stack_reach, warm_buffers};
@@ -21,6 +22,8 @@ pub use comps::MAX_COMP_DEPTH;
 use comps::*;
 pub use sequence::wrap_time;
 use sequence::*;
+use stages::*;
+pub use stages::{LoadedStage, SoundStage};
 
 // ---------------------------------------------------------------- file format
 
@@ -351,6 +354,9 @@ struct SoundFile {
     /// How far back (seconds) the mix may read music()/sfx() (default 1).
     mix_lookback: Option<f32>,
     volume: Option<f32>,
+    /// Effects with memory (#200): WebAssembly modules on the CPU, in file order.
+    #[serde(rename = "stage", default)]
+    stages: Vec<StageFile>,
 }
 
 #[derive(Deserialize)]
@@ -1624,6 +1630,8 @@ pub struct Movie {
     /// Final mix pass (`mainMix`).
     pub mix: Option<PathBuf>,
     pub mix_lookback: f32,
+    /// `[[sound.stage]]` (#200): effects on the master, after the mix, in file order.
+    pub stages: Vec<SoundStage>,
     pub volume: f32,
     /// `[audio]` (#32), in name order. Always empty in a comp's own movie.
     pub audio: Vec<AudioFile>,
@@ -1694,6 +1702,8 @@ impl Movie {
             .with_context(|| format!("in {}", m.root.join("movie.toml").display()))?;
         m.load_audio()
             .with_context(|| format!("in {}", m.root.join("movie.toml").display()))?;
+        m.load_stages()
+            .with_context(|| format!("in {}", m.root.join("movie.toml").display()))?;
         Ok(m)
     }
 
@@ -1723,6 +1733,8 @@ impl Movie {
         self.check_textures()
             .with_context(|| format!("in {}", self.root.join("movie.toml").display()))?;
         self.load_audio()
+            .with_context(|| format!("in {}", self.root.join("movie.toml").display()))?;
+        self.load_stages()
             .with_context(|| format!("in {}", self.root.join("movie.toml").display()))?;
         Ok(self)
     }
@@ -1906,6 +1918,10 @@ impl Movie {
         }
         if !self.audio.is_empty() {
             features.push("audio files ([audio]), which need shotglass 0.1.13");
+            need = semver::Version::new(0, 1, 13);
+        }
+        if !self.stages.is_empty() {
+            features.push("sound stages ([[sound.stage]]), which need shotglass 0.1.13");
             need = semver::Version::new(0, 1, 13);
         }
         if features.is_empty() {
@@ -2210,6 +2226,17 @@ impl Movie {
                 f.file = l.root.join(&f.rel);
             }
         }
+        for f in self
+            .stages
+            .iter_mut()
+            .flat_map(|s| [&mut s.module, &mut s.meta])
+        {
+            if let Some(lib) = &f.library
+                && let Some(l) = libs.iter().find(|l| &l.name == lib)
+            {
+                f.file = l.root.join(&f.rel);
+            }
+        }
     }
 
     /// `#define`s a comp's shaders get after the film's cues (#74): its duration and its
@@ -2238,6 +2265,13 @@ impl Movie {
     pub fn referenced_files(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = self.music.iter().chain(self.mix.iter()).cloned().collect();
         v.extend(self.audio.iter().map(|a| a.path.clone()));
+        v.extend(
+            self.stages
+                .iter()
+                .flat_map(|s| [&s.module, &s.meta])
+                .filter(|f| f.library.is_none())
+                .map(|f| f.file.clone()),
+        );
         if let Some(o) = &self.output
             && let TransitionKind::File(p) = transition_kind(o)
         {
@@ -2586,6 +2620,7 @@ impl Movie {
                     music: None,
                     mix: None,
                     mix_lookback: 1.0,
+                    stages: vec![],
                     volume: 1.0,
                     audio: vec![],
                     shots,
@@ -2608,7 +2643,23 @@ impl Movie {
                 looping: d.looping,
             });
         }
+        let stages = parse_stages(
+            f.sound.as_ref().map_or(&[][..], |s| &s.stages[..]),
+            &library_specs,
+            root,
+            &shots,
+            &layers,
+            duration,
+        )?;
+        let mut library_refs = library_refs;
+        library_refs.extend(
+            stages
+                .iter()
+                .flat_map(|s| [&s.module, &s.meta])
+                .filter_map(|f| f.library.clone()),
+        );
         let movie = Movie {
+            stages,
             root: root.to_path_buf(),
             title: f.title.unwrap_or_else(|| "Untitled".into()),
             aspect,

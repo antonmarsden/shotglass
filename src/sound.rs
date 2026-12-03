@@ -68,8 +68,9 @@ pub struct StreamStats {
 enum Place {
     /// Samples a.. of the track chunk starting at global sample lo, n samples long.
     Track { lo: usize, n: usize, a: usize },
-    /// The final output: scale by the movie volume.
-    Mix { volume: f32 },
+    /// The final output: scale by the movie volume and clamp; None = as it is (the
+    /// input of sound stages, #200).
+    Mix { volume: Option<f32> },
 }
 
 /// A block queued on the GPU, waiting to be collected.
@@ -347,6 +348,10 @@ struct Plan {
     wrap: bool,
     sfx_key: u64,
     files: Option<FilesBus>,
+    /// Sound stages on the master (#200): they read the mix output, cached under
+    /// `pre_key`, and their output is `out_key`.
+    stages: Option<Arc<StageChain>>,
+    pre_key: u64,
     out_key: u64,
 }
 
@@ -435,6 +440,8 @@ pub struct Soundtrack {
     stats: StreamStats,
     /// `[audio]` files at the soundtrack rate (#32), by (file hash, rate).
     resampled: HashMap<(String, u32), Arc<Vec<f32>>>,
+    /// The sound stages' fold (#200), for the current `out_key`.
+    fold: Option<Fold>,
 }
 
 impl Default for Soundtrack {
@@ -462,6 +469,7 @@ impl Soundtrack {
             in_flight: HashMap::new(),
             stats: StreamStats::default(),
             resampled: HashMap::new(),
+            fold: None,
         }
     }
 
@@ -655,6 +663,33 @@ impl Soundtrack {
         let out_key = files
             .as_ref()
             .map_or(out_key, |f| hash(&format!("{out_key} {}", f.key)));
+        let pre_key = out_key;
+        let stages = (!m.stages.is_empty())
+            .then(|| StageChain::new(m, sr, total, wrap))
+            .transpose()
+            .map_err(|e| {
+                vec![ShaderError {
+                    what: "[[sound.stage]]".into(),
+                    messages: vec![e],
+                }]
+            })?
+            .map(Arc::new);
+        let out_key = stages
+            .as_ref()
+            .map_or(out_key, |c| hash(&format!("stages {pre_key} {}", c.key)));
+        if let Some(chain) = &stages {
+            if self.fold.as_ref().is_none_or(|f| f.key != out_key) {
+                let fold = Fold::new(chain, out_key, sr).map_err(|e| {
+                    vec![ShaderError {
+                        what: "[[sound.stage]]".into(),
+                        messages: vec![e],
+                    }]
+                })?;
+                self.fold = Some(fold);
+            }
+        } else {
+            self.fold = None;
+        }
         progs.sort();
         progs.dedup();
         r.retain_audio(&progs);
@@ -670,6 +705,8 @@ impl Soundtrack {
             wrap,
             sfx_key,
             files,
+            stages,
+            pre_key,
             out_key,
         });
         self.forget_stale();
@@ -846,7 +883,8 @@ impl Soundtrack {
                 out.resize(n * 2, 0.0);
                 out
             }
-            Place::Mix { volume } => finish_out(d, volume),
+            Place::Mix { volume: Some(v) } => finish_out(d, v),
+            Place::Mix { volume: None } => d,
         };
         let d = Arc::new(out);
         self.chunks.insert(key, d.clone());
@@ -918,7 +956,27 @@ impl Soundtrack {
         mode: &mut Mode,
     ) -> Result<Option<Arc<Vec<f32>>>, String> {
         let p = self.plan.as_ref().ok_or("no soundtrack")?;
-        let key = (p.out_key, c);
+        match p.stages.clone() {
+            None => {
+                let key = p.out_key;
+                self.mixed_chunk(r, c, mode, key, true)
+            }
+            Some(chain) => self.staged_chunk(r, c, mode, &chain),
+        }
+    }
+
+    /// The mix (or music + sfx + files) for chunk `c`, cached under `key`: the final
+    /// output when `finish` (volume, clamp), else as it is (the stages' input).
+    fn mixed_chunk(
+        &mut self,
+        r: &mut Renderer,
+        c: usize,
+        mode: &mut Mode,
+        key: u64,
+        finish: bool,
+    ) -> Result<Option<Arc<Vec<f32>>>, String> {
+        let p = self.plan.as_ref().ok_or("no soundtrack")?;
+        let key = (key, c);
         if let Some(d) = self.chunks.get(&key) {
             return Ok(Some(d.clone()));
         }
@@ -990,6 +1048,7 @@ impl Soundtrack {
                                 base: in_lo,
                             }),
                         )?;
+                        let volume = finish.then_some(volume);
                         Ok(InFlight::new(t, mix.name, Place::Mix { volume }))
                     });
                 }
@@ -1024,7 +1083,7 @@ impl Soundtrack {
                     }
                 }
                 self.mix_scratch = sfx;
-                let d = Arc::new(finish_out(o, volume));
+                let d = Arc::new(if finish { finish_out(o, volume) } else { o });
                 self.chunks.insert(key, d.clone());
                 Ok(Some(d))
             }
@@ -1277,7 +1336,7 @@ impl Soundtrack {
         let Some(p) = &self.plan else {
             return HashSet::new();
         };
-        let mut live: HashSet<u64> = [p.out_key, p.sfx_key].into();
+        let mut live: HashSet<u64> = [p.out_key, p.pre_key, p.sfx_key].into();
         live.extend(p.files.iter().map(|f| f.key));
         live.extend(p.music.iter().chain(p.mix.iter()).map(|t| t.key));
         live.extend(p.shots.iter().map(|(_, t)| t.key));
@@ -1344,6 +1403,318 @@ fn hash(s: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
+}
+
+/// Sound stages on the master (#200), as one soundtrack version runs them.
+///
+/// Positions are *virtual* samples: the real sample x itself, or in a loop film
+/// `total + x`, after one cold period (−1) of pre-roll, like `loop = "warm"` buffers.
+/// Blocks of `stage::BLOCK` frames start at 0 and restart at every reset point and at
+/// the seam, so chunk size, streaming and seeks never move a block boundary.
+struct StageChain {
+    stages: Vec<StagePlan>,
+    /// Block grid restarts, sorted: 0, every stage's resets, the seam, the end.
+    grid: Vec<u64>,
+    /// A loop film's period (the seam is at virtual `total`).
+    wrap: Option<u64>,
+    sr: u32,
+    /// Identifies modules, parameters and resets.
+    key: String,
+}
+
+struct StagePlan {
+    loaded: Arc<crate::movie::LoadedStage>,
+    /// (index for `setParamValue`, value over film time).
+    params: Vec<(i32, crate::anim::Anim)>,
+    /// Where this stage restarts from its `init` state (virtual samples, sorted).
+    resets: Vec<u64>,
+}
+
+/// Checkpoint the fold at the first block boundary at or after each multiple of this.
+const STAGE_CHECKPOINT_EVERY: u64 = 32768;
+
+/// RAM for stage checkpoints; beyond it, far ones are thinned out.
+const STAGE_CHECKPOINT_BUDGET: usize = 128 << 20;
+
+impl StageChain {
+    fn new(m: &Movie, sr: u32, total: usize, wrap: bool) -> Result<StageChain, String> {
+        let total = total as u64;
+        let end = if wrap { 2 * total } else { total };
+        let at = |t: f64| (t * f64::from(sr)).round() as u64;
+        let mut stages = vec![];
+        let mut grid = vec![0, end];
+        let mut key = format!("{sr} {total} {wrap}");
+        for s in &m.stages {
+            let loaded = s
+                .loaded
+                .clone()
+                .ok_or_else(|| format!("{}: the module wasn't loaded", s.id))?;
+            let meta = &loaded.module.meta;
+            let mut params = vec![];
+            for (name, a) in &s.params {
+                let p = meta
+                    .param(name)
+                    .ok_or_else(|| format!("{}: no parameter {name}", s.id))?;
+                params.push((p.index, a.clone()));
+            }
+            let mut resets = vec![0];
+            for &t in &s.resets {
+                let x = at(t);
+                if x < total {
+                    resets.push(x);
+                    if wrap {
+                        resets.push(total + x);
+                    }
+                }
+            }
+            resets.sort();
+            resets.dedup();
+            grid.extend(&resets);
+            key += &format!(" {} {:?} {resets:?}", loaded.hash, s.params);
+            stages.push(StagePlan {
+                loaded,
+                params,
+                resets,
+            });
+        }
+        if wrap {
+            grid.push(total);
+        }
+        grid.sort();
+        grid.dedup();
+        Ok(StageChain {
+            stages,
+            grid,
+            wrap: wrap.then_some(total),
+            sr,
+            key,
+        })
+    }
+
+    /// The end of the block that starts at `v`.
+    fn block_end(&self, v: u64) -> u64 {
+        let i = self.grid.partition_point(|&g| g <= v);
+        let (start, next) = (self.grid[i - 1], self.grid[i]);
+        let e = start + ((v - start) / crate::stage::BLOCK as u64 + 1) * crate::stage::BLOCK as u64;
+        e.min(next)
+    }
+
+    /// The real sample at virtual sample `v`.
+    fn real(&self, v: u64) -> u64 {
+        self.wrap.map_or(v, |t| v % t)
+    }
+
+    fn end(&self) -> u64 {
+        *self.grid.last().unwrap()
+    }
+}
+
+/// The stages' state: the canonical fold over blocks from the start (#200). Output at a
+/// sample is a pure function of the film and that sample, whatever path got here.
+struct Fold {
+    /// The `out_key` this fold makes.
+    key: u64,
+    inst: Vec<crate::stage::Instance>,
+    /// The state is after every block before `at`.
+    at: u64,
+    /// Output of the blocks just before `at`: samples `carry_start..at`, interleaved.
+    carry: Vec<f32>,
+    carry_start: u64,
+    /// States at block boundaries; the seam's is never thinned out.
+    checkpoints: std::collections::BTreeMap<u64, Vec<crate::stage::Snapshot>>,
+    checkpoint_bytes: usize,
+    input: Vec<f32>,
+    output: Vec<f32>,
+}
+
+impl Fold {
+    fn new(chain: &StageChain, key: u64, sr: u32) -> Result<Fold, String> {
+        let mut inst = vec![];
+        for s in &chain.stages {
+            inst.push(
+                crate::stage::Instance::new(&s.loaded.module, sr).map_err(|e| format!("{e:#}"))?,
+            );
+        }
+        Ok(Fold {
+            key,
+            inst,
+            at: 0,
+            carry: vec![],
+            carry_start: 0,
+            checkpoints: Default::default(),
+            checkpoint_bytes: 0,
+            input: vec![],
+            output: vec![],
+        })
+    }
+
+    /// Move to the best starting point for output from `lo`: here if the fold can go on
+    /// from where it is, else the nearest checkpoint at or before `lo`, else the start.
+    fn seek(&mut self, lo: u64) -> Result<(), String> {
+        if self.carry_start <= lo && lo <= self.at {
+            return Ok(());
+        }
+        let cp = self.checkpoints.range(..=lo).next_back().map(|(k, _)| *k);
+        let from = cp.unwrap_or(0);
+        if self.at <= lo && self.at >= from {
+            self.carry.clear();
+            self.carry_start = self.at;
+            return Ok(());
+        }
+        // Without a checkpoint the fold starts over: block 0 resets every stage.
+        if let Some(k) = cp {
+            for (i, s) in self.inst.iter_mut().zip(&self.checkpoints[&k]) {
+                i.restore(s).map_err(|e| format!("{e:#}"))?;
+            }
+        }
+        self.at = from;
+        self.carry.clear();
+        self.carry_start = from;
+        Ok(())
+    }
+
+    /// Run the block starting at `at` on `self.input` (its samples), append the output.
+    fn step(&mut self, chain: &StageChain) -> Result<(), String> {
+        let v = self.at;
+        let n = self.input.len() / 2;
+        let t = chain.real(v) as f64 / f64::from(chain.sr);
+        for (inst, s) in self.inst.iter_mut().zip(&chain.stages) {
+            if s.resets.binary_search(&v).is_ok() {
+                inst.reset();
+            }
+            for (index, a) in &s.params {
+                inst.set_param(*index, a.eval(t as f32)[0])
+                    .map_err(|e| format!("{e:#}"))?;
+            }
+        }
+        self.output.resize(n * 2, 0.0);
+        let mut first = true;
+        for inst in &mut self.inst {
+            if !first {
+                std::mem::swap(&mut self.input, &mut self.output);
+            }
+            first = false;
+            inst.process(&self.input, &mut self.output)
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        self.carry.extend_from_slice(&self.output);
+        self.at = v + n as u64;
+        let boundary = v / STAGE_CHECKPOINT_EVERY != self.at / STAGE_CHECKPOINT_EVERY;
+        if (boundary || Some(self.at) == chain.wrap) && !self.checkpoints.contains_key(&self.at) {
+            let snaps: Vec<_> = self.inst.iter_mut().map(|i| i.snapshot()).collect();
+            self.checkpoint_bytes += snaps.iter().map(|s| s.bytes()).sum::<usize>();
+            self.checkpoints.insert(self.at, snaps);
+            self.thin(chain);
+        }
+        Ok(())
+    }
+
+    /// Keep checkpoints under budget: drop the one far from the fold whose position is
+    /// least round (distance / 2^trailing zeros of its interval number), never the seam.
+    fn thin(&mut self, chain: &StageChain) {
+        while self.checkpoint_bytes > STAGE_CHECKPOINT_BUDGET && self.checkpoints.len() > 1 {
+            let at = self.at;
+            let victim = self
+                .checkpoints
+                .keys()
+                .filter(|&&k| Some(k) != chain.wrap && k != at)
+                .max_by_key(|&&k| {
+                    let n = (k / STAGE_CHECKPOINT_EVERY).max(1);
+                    (k.abs_diff(at) >> n.trailing_zeros().min(40), k)
+                })
+                .copied();
+            let Some(k) = victim else { break };
+            let s = self.checkpoints.remove(&k).unwrap();
+            self.checkpoint_bytes -= s.iter().map(|s| s.bytes()).sum::<usize>();
+        }
+    }
+}
+
+impl Soundtrack {
+    /// Output chunk `c` through the stages (#200): the fold runs over the mix's output
+    /// (cached under `pre_key`) block by block. In streaming mode it keeps whatever it
+    /// has done and says None when an input isn't ready or the deadline passes.
+    fn staged_chunk(
+        &mut self,
+        r: &mut Renderer,
+        c: usize,
+        mode: &mut Mode,
+        chain: &StageChain,
+    ) -> Result<Option<Arc<Vec<f32>>>, String> {
+        let p = self.plan.as_ref().unwrap();
+        let (out_key, pre_key, total, volume) = (p.out_key, p.pre_key, p.total, p.movie.volume);
+        if let Some(d) = self.chunks.get(&(out_key, c)) {
+            return Ok(Some(d.clone()));
+        }
+        let lo = c * self.chunk_size;
+        let hi = ((c + 1) * self.chunk_size).min(total);
+        if lo >= hi {
+            return Ok(Some(Arc::new(vec![])));
+        }
+        let off = chain.wrap.unwrap_or(0);
+        let (lo_v, hi_v) = (lo as u64 + off, hi as u64 + off);
+        let mut fold = self.fold.take().ok_or("no stage fold")?;
+        let res = self.run_fold(r, &mut fold, chain, mode, pre_key, lo_v, hi_v);
+        let out = match res {
+            Ok(true) => {
+                let a = ((lo_v - fold.carry_start) * 2) as usize;
+                let b = ((hi_v - fold.carry_start) * 2) as usize;
+                let d = Arc::new(finish_out(fold.carry[a..b].to_vec(), volume));
+                fold.carry.drain(..b);
+                fold.carry_start = hi_v;
+                self.chunks.insert((out_key, c), d.clone());
+                Ok(Some(d))
+            }
+            Ok(false) => Ok(None),
+            Err(e) => Err(e),
+        };
+        self.fold = Some(fold);
+        out
+    }
+
+    /// Fold until `hi_v`; false = stopped early (streaming).
+    #[allow(clippy::too_many_arguments)]
+    fn run_fold(
+        &mut self,
+        r: &mut Renderer,
+        fold: &mut Fold,
+        chain: &StageChain,
+        mode: &mut Mode,
+        pre_key: u64,
+        lo_v: u64,
+        hi_v: u64,
+    ) -> Result<bool, String> {
+        fold.seek(lo_v)?;
+        let mut steps = 0usize;
+        while fold.at < hi_v {
+            let end = chain.block_end(fold.at).min(chain.end());
+            let a = chain.real(fold.at) as usize;
+            let b = a + (end - fold.at) as usize;
+            let Some(parts) = self.range(a, b, |s, c| s.mixed_chunk(r, c, mode, pre_key, false))?
+            else {
+                return Ok(false);
+            };
+            let mut input = std::mem::take(&mut fold.input);
+            input.clear();
+            self.append_range(&mut input, &parts, a, b);
+            fold.input = input;
+            fold.step(chain)?;
+            // Output before lo_v is only state.
+            if fold.carry_start < lo_v {
+                let drop = ((lo_v.min(fold.at) - fold.carry_start) * 2) as usize;
+                fold.carry.drain(..drop);
+                fold.carry_start = lo_v.min(fold.at);
+            }
+            steps += 1;
+            if let Mode::Async { deadline, .. } = mode
+                && steps % 64 == 0
+                && Instant::now() > *deadline
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

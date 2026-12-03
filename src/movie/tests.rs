@@ -3900,3 +3900,155 @@ duration = 1
         "#include \"bus.glsl\"\nvec2 mainMix(int samp, float t) { return from_bus(samp); }"
     ));
 }
+
+#[test]
+fn sound_stages_parse() {
+    let film = |stages: &str| {
+        fixture(
+            &format!(
+                "{M}
+{stages}
+"
+            ),
+            Path::new("/f"),
+        )
+    };
+    let m = film(
+        r#"
+        [[sound.stage]]
+        id = "verb"
+        module = "fx/verb.wasm"
+        on = "master"
+        params = { mix = 0.3, decay = { keys = [[0, 2.0], [6, 4.0]] } }
+        reset = ["CUE_B_START", 8, 0, 8.0]
+        [[sound.stage]]
+        id = "lim"
+        module = "fx/lim.wasm"
+        meta = "fx/lim-meta.json"
+        on = "master"
+        "#,
+    )
+    .unwrap();
+    let ids: Vec<_> = m.stages.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["verb", "lim"], "file order");
+    let s = &m.stages[0];
+    assert_eq!(s.module.file, Path::new("/f/fx/verb.wasm"));
+    assert_eq!(
+        s.meta.file,
+        Path::new("/f/fx/verb.json"),
+        "meta: <module>.json"
+    );
+    assert_eq!(m.stages[1].meta.file, Path::new("/f/fx/lim-meta.json"));
+    let names: Vec<_> = s.params.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["decay", "mix"]);
+    // CUE_B_START = 4 (a 5 s shot, then a 1 s transition); 0 is the start; 8 once.
+    assert_eq!(s.resets, [4.0, 8.0]);
+    assert!(s.loaded.is_none(), "a bare parse doesn't read modules");
+    let refs = m.referenced_files();
+    assert!(refs.contains(&PathBuf::from("/f/fx/verb.wasm")));
+    assert!(refs.contains(&PathBuf::from("/f/fx/lim-meta.json")));
+    assert!(m.contract_warning().unwrap().contains("[[sound.stage]]"));
+    // Without stages, nothing changes.
+    assert!(fixture(M, Path::new("/f")).unwrap().stages.is_empty());
+
+    // A library module: `<lib/path>`, its meta beside it.
+    let lib = fixture(
+        &format!(
+            "{M}
+[[sound.stage]]
+id = \"x\"
+module = \"<kit/sound/verb.wasm>\"
+             on = \"master\"
+[libraries]
+kit = {{ path = \"lib/kit\" }}
+"
+        ),
+        Path::new("/f"),
+    )
+    .unwrap();
+    assert_eq!(lib.stages[0].meta.label, "kit/sound/verb.json");
+    assert!(lib.library_refs.contains("kit"));
+
+    let err = |s: &str| format!("{:#}", film(s).unwrap_err());
+    let one = |extra: &str| {
+        format!(
+            "[[sound.stage]]
+id = \"x\"
+module = \"fx/x.wasm\"
+on = \"master\"
+{extra}"
+        )
+    };
+    assert!(err(&one("reset = [\"CUE_C_END\"]")).contains("outside the film"));
+    assert!(err(&one("reset = [\"CUE_NOPE_START\"]")).contains("isn't a cue"));
+    assert!(err(&one("params = { a = [1, 2] }")).contains("must be a number"));
+    assert!(err(&one("bypass = true")).contains("unknown field"));
+    let e = err("[[sound.stage]]
+id = \"x\"
+module = \"fx/x.wasm\"
+on = \"music\"");
+    assert!(e.contains("later version"), "{e}");
+    assert!(
+        err("[[sound.stage]]
+id = \"x\"
+module = \"fx/x.wasm\"")
+        .contains("`on`")
+    );
+    assert!(
+        err(&format!(
+            "{}
+{}",
+            one(""),
+            one("")
+        ))
+        .contains("two stages")
+    );
+    assert!(err(&one("").replace("\"x\"", "\"2x\"")).contains("an id may only"));
+    let e = err(&one("").replace("fx/x.wasm", "<kit/x.wasm>"));
+    assert!(e.contains("[[sound.stage]] x module"), "{e}");
+}
+
+#[test]
+fn sound_stage_modules_load_and_check_params() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for s in ["a", "b", "c"] {
+        std::fs::write(d.join(format!("{s}.glsl")), "").unwrap();
+    }
+    std::fs::create_dir_all(d.join("fx")).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/films/stages/fx");
+    std::fs::copy(root.join("echo.wasm"), d.join("fx/echo.wasm")).unwrap();
+    std::fs::copy(root.join("echo.json"), d.join("fx/echo.json")).unwrap();
+    let load = |params: &str| {
+        std::fs::write(
+            d.join("movie.toml"),
+            format!(
+                "{M}\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = \"master\"\nparams = {{ {params} }}\n"
+            ),
+        )
+        .unwrap();
+        Movie::load(d).map_err(|e| format!("{e:#}"))
+    };
+    if !cfg!(feature = "sound-stages") {
+        assert!(load("").unwrap_err().contains("sound-stages"));
+        return;
+    }
+    let m = load("mix = 0.2, cutoff = { keys = [[0, 100], [3, 9000]] }").unwrap();
+    assert!(m.stages[0].loaded.is_some());
+    let e = load("wet = 0.2").unwrap_err();
+    assert!(
+        e.contains("no such parameter") && e.contains("cutoff, feedback, mix"),
+        "{e}"
+    );
+    let e = load("feedback = 1.5").unwrap_err();
+    assert!(e.contains("outside the module's range 0..0.95"), "{e}");
+    let e = load("cutoff = { keys = [[0, 100], [3, 30000]] }").unwrap_err();
+    assert!(e.contains("outside"), "{e}");
+    std::fs::remove_file(d.join("fx/echo.json")).unwrap();
+    let e = load("").unwrap_err();
+    assert!(e.contains("fx/echo.json") && e.contains("meta"), "{e}");
+    std::fs::write(d.join("fx/echo.json"), "{}").unwrap();
+    std::fs::write(d.join("fx/echo.wasm"), b"not wasm").unwrap();
+    let e = load("").unwrap_err();
+    assert!(e.contains("\"size\""), "{e}");
+}

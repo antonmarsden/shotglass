@@ -385,6 +385,14 @@ const CHECKS: &[Check] = &[
         run: sound_placed_files,
     },
     Check {
+        name: "sound stages: same samples whatever the chunk size, seek order or streaming; resets cut exactly",
+        run: sound_stages,
+    },
+    Check {
+        name: "sound stages: a loop film's fold is warm over the seam (= an unlooped second period)",
+        run: sound_stages_loop,
+    },
+    Check {
         name: "export writes every frame and sample, matching still and wav",
         run: export_lossless,
     },

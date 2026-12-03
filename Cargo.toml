@@ -59,6 +59,11 @@ ctrlc = "3.5"
 winit = "0.30"
 rustc-hash = "2.1.3"
 smallvec = "1.16"
+# Sound stages (#200): effects with memory as WebAssembly modules (FAUST's interface).
+# wasmtime with Cranelift only: no WASI, no component model, no cache. The maths a module
+# imports comes from libm, so its bits don't depend on the platform's maths library.
+wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "anyhow"] }
+libm = { version = "0.2.16", optional = true }
 
 # Video footage (#73): rav1d, the Rust port of dav1d (BSD-2-Clause). Its asm needs nasm
 # on x86 (as SVT-AV1's does). Not on 32-bit ARM or RISC-V: rav1d needs a nightly
@@ -85,7 +90,10 @@ cc = "1.11.2"
 cmake = { version = "0.1.54", optional = true }
 
 [features]
-default = ["strict-glsl", "webm", "video"]
+default = ["strict-glsl", "webm", "video", "sound-stages"]
+# Sound stages (#200): `[sound.stage.<id>]` WebAssembly effects on the CPU (wasmtime).
+# Without it, a film with stages is refused with what brings them.
+sound-stages = ["dep:wasmtime", "dep:libm"]
 # Video footage (#73): AV1 in WebM, decoded in-process by rav1d.
 video = ["dep:rav1d", "dep:libc"]
 # `export --format webm` without ffmpeg: SVT-AV1 (vendor/SVT-AV1, or SVT_AV1_SRC /
@@ -98,6 +106,8 @@ strict-glsl = ["dep:glslang"]
 [dev-dependencies]
 proptest = "1.12.0"
 png = "0.18"
+# Test sound-stage modules are written as WAT.
+wat = "1.264.0"
 
 # rav1d 1.1.0 as published leaves out `*.h`, but its arm64 assembly includes
 # src/arm/asm-offsets.h, so it fails to build on Apple Silicon and other aarch64.

@@ -701,3 +701,254 @@ duration = 0.75
     }
     Ok("CPU sum, GLSL bus and loop seam agree bit for bit with whole-file PCM".into())
 }
+
+/// The checked-in test module (#200): a lowpass into a feedback echo, FAUST's ABI.
+const ECHO_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/echo.wasm");
+const ECHO_META: &str = include_str!("../../tests/films/stages/fx/echo.json");
+
+/// Two stages on the master: a lowpass whose cutoff moves (keyframes per block) and an
+/// echo that resets when shot b starts (`reset_echo`).
+fn stages_toml(reset_echo: bool) -> String {
+    format!(
+        r#"
+[[sound.stage]]
+id = "tone"
+module = "fx/echo.wasm"
+on = "master"
+params = {{ mix = 0.0, feedback = 0.0, cutoff = {{ keys = [[0, 400], [2, 8000]], ease = "linear" }} }}
+
+[[sound.stage]]
+id = "echo"
+module = "fx/echo.wasm"
+on = "master"
+params = {{ cutoff = 20000, feedback = 0.7, mix = 0.8 }}
+{}
+"#,
+        if reset_echo {
+            "reset = [\"CUE_B_START\"]"
+        } else {
+            ""
+        }
+    )
+}
+
+fn write_echo(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir.join("fx"))?;
+    std::fs::write(dir.join("fx/echo.wasm"), ECHO_WASM)?;
+    std::fs::write(dir.join("fx/echo.json"), ECHO_META)?;
+    Ok(())
+}
+
+fn first_difference(a: &[f32], b: &[f32]) -> Option<usize> {
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| x.to_bits() != y.to_bits())
+        .or((a.len() != b.len()).then_some(a.len().min(b.len())))
+}
+
+/// Sound stages (#200): the fold over fixed blocks gives the same samples whatever the
+/// chunk size, the order chunks are asked for (seeks restore checkpoints or start over)
+/// and streamed or blocking synthesis; stages change the sound; a reset cuts the echo
+/// exactly at its sample and changes nothing before it.
+pub(super) fn sound_stages(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    let plain = sound_fixture(dir)?;
+    write_echo(dir)?;
+    let m = movie(dir, &format!("{SOUND_MOVIE}{}", stages_toml(true)))?;
+    let whole = render_sound(gl, &m, crate::gfx::AUDIO_BLOCK)?;
+    let dry = render_sound(gl, &plain, crate::gfx::AUDIO_BLOCK)?;
+    if whole.len() != dry.len() {
+        bail!(
+            "stages changed the length: {} vs {}",
+            whole.len(),
+            dry.len()
+        );
+    }
+    let moved = whole
+        .iter()
+        .zip(&dry)
+        .filter(|(a, b)| (*a - *b).abs() > 1e-3)
+        .count();
+    if moved < whole.len() / 4 {
+        bail!(
+            "the stages hardly changed the sound ({moved} of {} samples)",
+            whole.len()
+        );
+    }
+    for chunk in [32768, 7919, 128 * 3 + 1] {
+        let parts = render_sound(gl, &m, chunk)?;
+        if let Some(i) = first_difference(&parts, &whole) {
+            let msg = format!(
+                "chunk {chunk}: staged sound differs at {:.4}s",
+                (i / 2) as f32 / 48000.0
+            );
+            sound_mismatch(gl, &mut notes, msg)?;
+        }
+    }
+
+    // Seeks: ask for chunks out of order (a late one, back to an earlier one past a
+    // checkpoint, the start, …) on one soundtrack.
+    let chunk = 7919;
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    st.set_movie(&mut r, &m, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let n = st.total_chunks();
+    let mut order = vec![n - 1, 6, 0, n / 2, 1];
+    order.extend((0..n).filter(|c| ![n - 1, 6, 0, n / 2, 1].contains(c)));
+    for c in order {
+        let d = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+        let want = &whole[c * chunk * 2..(c * chunk * 2 + d.len())];
+        if let Some(i) = first_difference(&d, want) {
+            let msg = format!(
+                "seeking to chunk {c}: differs from the straight run at {:.4}s",
+                (c * chunk + i / 2) as f32 / 48000.0
+            );
+            sound_mismatch(gl, &mut notes, msg)?;
+        }
+        // The player drops chunks it has played; the fold must not need them.
+        st.evict(c..c + 1);
+    }
+
+    // Streaming: never waits for the GPU, same bits.
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    st.set_movie(&mut r, &m, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let mut got: Vec<Option<Arc<Vec<f32>>>> = vec![None; n];
+    let start = Instant::now();
+    let mut frames = 0;
+    while got.iter().any(|c| c.is_none()) {
+        if start.elapsed().as_secs() > 60 {
+            bail!("streaming staged sound didn't finish in 60 s ({frames} frames)");
+        }
+        let wanted: Vec<usize> = (0..n).filter(|&c| got[c].is_none()).collect();
+        let deadline = Instant::now() + std::time::Duration::from_millis(4);
+        for (c, d) in st
+            .stream(&mut r, &wanted, 2, deadline)
+            .map_err(|e| anyhow!(e))?
+        {
+            got[c] = Some(d);
+        }
+        frames += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if r.blocking_audio_reads != 0 {
+        bail!(
+            "streaming staged sound waited for the GPU {} time(s)",
+            r.blocking_audio_reads
+        );
+    }
+    let streamed: Vec<f32> = got.into_iter().flat_map(|c| c.unwrap().to_vec()).collect();
+    if let Some(i) = first_difference(&streamed, &whole) {
+        let msg = format!(
+            "streamed staged sound differs at {:.4}s",
+            (i / 2) as f32 / 48000.0
+        );
+        sound_mismatch(gl, &mut notes, msg)?;
+    }
+
+    // A reset: identical before its sample, the echo cut after it.
+    let unreset = movie(dir, &format!("{SOUND_MOVIE}{}", stages_toml(false)))?;
+    let free = render_sound(gl, &unreset, crate::gfx::AUDIO_BLOCK)?;
+    let cue = m.shots[1].start as f64;
+    let at = (cue * 48000.0).round() as usize;
+    match first_difference(&free, &whole) {
+        Some(i) if i / 2 == at => {}
+        Some(i) => bail!(
+            "the echo's reset at {cue} s (sample {at}) changed sample {} first",
+            i / 2
+        ),
+        None => bail!("the echo's reset at {cue} s changed nothing"),
+    }
+    notes.push(format!("{frames} streaming frames"));
+    Ok(notes.join("; "))
+}
+
+/// Sound stages in a loop film (#200): the fold is warm, like `loop = "warm"` buffers.
+/// One period of a 0.5 s loop equals the second period of the same material played
+/// twice without `loop`, so an echo rings over the seam into the first play too;
+/// chunk sizes agree, and asking for chunk 0 after the last restores the seam.
+pub(super) fn sound_stages_loop(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    write(
+        dir,
+        &[
+            ("s.glsl", &scene("fragColor = vec4(0.0, 0.0, 0.0, 1.0);")),
+            // Exactly periodic in samples (24000 = 0.5 s): a pluck at the start of each period.
+            (
+                "music.glsl",
+                "vec2 mainSound(int samp, float time) {\n  float t = float(samp % 24000) / 48000.0;\n  float s = 0.3 * exp(-25.0 * t) * sin(6.2831853 * float(samp % 160) / 160.0);\n  return vec2(s, s * 0.8);\n}\n",
+            ),
+        ],
+    )?;
+    write_echo(dir)?;
+    let stage = r#"
+[[sound.stage]]
+id = "echo"
+module = "fx/echo.wasm"
+on = "master"
+params = { cutoff = 20000, feedback = 0.75, mix = 0.8 }
+"#;
+    let looped = movie(
+        dir,
+        &format!(
+            "fps = 30\nloop = true\n[sound]\nmusic = \"music.glsl\"\n{stage}\n[[shot]]\nid = \"a\"\nscene = \"s.glsl\"\nduration = 0.5\n"
+        ),
+    )?;
+    let twice = movie(
+        dir,
+        &format!(
+            "fps = 30\n[sound]\nmusic = \"music.glsl\"\n{stage}\n[[shot]]\nid = \"a\"\nscene = \"s.glsl\"\nduration = 1.0\n"
+        ),
+    )?;
+    let long = render_sound(gl, &twice, crate::gfx::AUDIO_BLOCK)?;
+    let period = render_sound(gl, &looped, crate::gfx::AUDIO_BLOCK)?;
+    if period.len() * 2 != long.len() {
+        bail!("{} samples looped vs {} unlooped", period.len(), long.len());
+    }
+    if let Some(i) = first_difference(&period, &long[period.len()..]) {
+        sound_mismatch(
+            gl,
+            &mut notes,
+            format!(
+                "the looped period differs from the second unlooped one at {:.4}s",
+                (i / 2) as f32 / 48000.0
+            ),
+        )?;
+    }
+    // The first play already rings with the end's echo: it differs from a cold start.
+    if first_difference(&period, &long[..period.len()]).is_none() {
+        bail!("the loop's first period is the cold one: no echo over the seam");
+    }
+    for chunk in [7919, 4096] {
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(chunk);
+        st.set_movie(&mut r, &looped, 48000)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let n = st.total_chunks();
+        // Play to the end, then wrap to the start (the seam checkpoint), then again.
+        for c in (0..n).chain([0, 1, n - 1, 0]) {
+            let d = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+            let want = &period[c * chunk * 2..c * chunk * 2 + d.len()];
+            if let Some(i) = first_difference(&d, want) {
+                sound_mismatch(
+                    gl,
+                    &mut notes,
+                    format!(
+                        "chunk {chunk}, chunk {c}: differs at {:.4}s",
+                        (c * chunk + i / 2) as f32 / 48000.0
+                    ),
+                )?;
+            }
+            st.evict(c..c + 1);
+        }
+    }
+    Ok(notes.join("; "))
+}

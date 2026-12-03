@@ -26,6 +26,7 @@ mod selftest;
 mod shader;
 mod shader_export;
 mod sound;
+mod stage;
 mod subtitles;
 mod text;
 mod texture;
