@@ -1,0 +1,19 @@
+name: Cache msdfgen
+description: Reuse the vendored msdfgen static library and Shotglass C++ shim.
+runs:
+  using: composite
+  steps:
+    - id: inputs
+      shell: bash
+      run: |
+        echo "rev=$(git rev-parse HEAD:vendor/msdfgen)" >> "$GITHUB_OUTPUT"
+        echo "image=${ImageOS:-}-${ImageVersion:-}" >> "$GITHUB_OUTPUT"
+        echo "dir=$(cygpath -m "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")/shotglass-msdfgen" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ${{ steps.inputs.outputs.dir }}
+        key: msdfgen-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.image }}-${{ steps.inputs.outputs.rev }}-${{ hashFiles('build.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml', 'src/msdf/**', '.github/actions/cache-msdfgen/action.yml') }}
+    - shell: bash
+      env:
+        MSDFGEN_CACHE_DIR: ${{ steps.inputs.outputs.dir }}
+      run: echo "SHOTGLASS_MSDFGEN_CACHE=$MSDFGEN_CACHE_DIR" >> "$GITHUB_ENV"

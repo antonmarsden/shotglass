@@ -40,6 +40,13 @@ fn build_msdfgen() {
         "cargo:rerun-if-changed={}",
         root.join("msdfgen.h").display()
     );
+    println!("cargo:rerun-if-env-changed=SHOTGLASS_MSDFGEN_CACHE");
+    let cache = std::env::var_os("SHOTGLASS_MSDFGEN_CACHE").map(|root| {
+        PathBuf::from(root)
+            .join(std::env::var("TARGET").expect("Cargo target"))
+            .join(std::env::var("OPT_LEVEL").expect("Cargo optimization level"))
+            .join(std::env::var("DEBUG").expect("Cargo debug setting"))
+    });
     let mut build = cc::Build::new();
     build
         .cpp(true)
@@ -48,6 +55,26 @@ fn build_msdfgen() {
         .define("MSDFGEN_PUBLIC", Some(""))
         .define("MSDFGEN_USE_CPP11", None)
         .file("src/msdf/msdfgen.cpp");
+    // Match cc's C++ runtime selection on the hosted CI targets.
+    if let Some(cache) = &cache {
+        let (archive, stdlib) = if build.get_compiler().is_like_msvc() {
+            ("shotglass_msdfgen.lib", None)
+        } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            ("libshotglass_msdfgen.a", Some("c++"))
+        } else {
+            ("libshotglass_msdfgen.a", Some("stdc++"))
+        };
+        if cache.join(archive).is_file() {
+            println!("cargo:rustc-link-search=native={}", cache.display());
+            println!("cargo:rustc-link-lib=static=shotglass_msdfgen");
+            if let Some(stdlib) = stdlib {
+                println!("cargo:rustc-link-lib={stdlib}");
+            }
+            return;
+        }
+        std::fs::create_dir_all(cache).expect("create msdfgen cache directory");
+        build.out_dir(cache);
+    }
     // Sign correction stores -1 in a plain char scratch buffer. MSVC uses
     // signed char by default, while GCC and Clang vary by target.
     if !build.get_compiler().is_like_msvc() {
