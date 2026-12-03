@@ -69,8 +69,8 @@ those, use sound stages (below).
 ## Sound stages
 
 A sound stage is an effect with memory (a filter, a reverb, a compressor or limiter) that
-runs on the CPU, on a bus before the mix or on the master after it, as a WebAssembly
-module. Modules come from libraries (the
+runs on the CPU, on one shot's sound, on a bus before the mix or on the master after
+it, as a WebAssembly module. Modules come from libraries (the
 kit) or the film folder; the engine doesn't compile them. [FAUST](https://faust.grame.fr)
 is the easiest way to write one (`faust2wasm`, from the faustwasm package), and Rust or
 C work too.
@@ -79,7 +79,7 @@ C work too.
 [[sound.stage]]
 id = "verb"
 module = "<kit/sound/zita_rev1.wasm>"   # or a film path, "fx/verb.wasm"
-on = "master"                           # or "music", "sfx", "files" (shots come later)
+on = "master"                           # or "music", "sfx", "files", a shot id or a list
 params = { mix = 0.3, decay = { keys = [[0, 2.0], [12, 6.0]] } }
 reset = ["CUE_ACT2_START", 30]          # optional: back to its start state here
 ```
@@ -89,6 +89,16 @@ reset = ["CUE_ACT2_START", 30]          # optional: back to its start state here
   `sfx(samp)` and `files(samp)` in `mainMix` read them processed (or, without a mix
   shader, their sum is). `"master"` is after the mix. `"music"` needs a music track and
   `"files"` placed audio files.
+- **On shots:** `on = "door"` or `on = ["door", "hall"]` runs the stage on each listed
+  shot's own sound, before its `gain` and transition fades, so a reverb tail is part of
+  the shot's sound (let it ring with `sound_tail`). Each shot gets its own copy, starting
+  from the module's start state at the first sample of its sound (`sound_lead`
+  included), so one shot's tail never leaks into another's and retiming the edit moves
+  the processed sound with the shot. `params` keyframes and `reset` numbers are in the
+  shot's seconds (the shot sound's `time`; cues are converted), and the stage stops where
+  the shot's sound ends. A shot stage's side-chain is `"music"` or `"files"` (the sfx bus
+  includes the shot itself). For one effect on every shot sound together, put a stage on
+  `"sfx"` instead.
 - Stages on one place run in file order, each reading the one before. The film's
   `volume` and the final clamp come after the last master stage.
 - **Side-chain:** `sidechain = "sfx"` (or `"music"`, `"files"`) gives the stage a second

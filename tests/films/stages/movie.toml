@@ -3,7 +3,8 @@
 # (mix 0) whose cutoff opens over the film; "echo" rings each pluck on, and resets at
 # 1.25 s, so the echo of the third pluck is cut there. On the buses: knocks during
 # "hold" ring in a short room ("room", on sfx) and duck the music ("duck", on music,
-# keyed by the sfx bus as it is). The modules are checked in (fx/*.wasm, assembled
+# keyed by the sfx bus as it is). On the shot: "hold"'s knocks open from dull to bright
+# ("muffle", a lowpass keyed in the shot's own seconds, so it moves with the shot). The modules are checked in (fx/*.wasm, assembled
 # from fx/*.wat), never from the kit.
 title = "stages"
 fps = 30
@@ -17,6 +18,12 @@ module = "fx/duck.wasm"
 on = "music"
 sidechain = "sfx"
 params = { depth = 0.85 }
+
+[[sound.stage]]
+id = "muffle"
+module = "fx/echo.wasm"
+on = "hold"
+params = { mix = 0.0, feedback = 0.0, cutoff = { keys = [[0, 150], [0.75, 5000]], ease = "linear" } }
 
 [[sound.stage]]
 id = "room"

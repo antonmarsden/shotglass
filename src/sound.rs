@@ -17,7 +17,7 @@ use crate::gfx::{
 };
 use crate::movie::{Movie, StageOn};
 use crate::shader::{Assembled, Builder, Dialect};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
@@ -351,7 +351,9 @@ struct Plan {
     /// Sound stages (#200), by `StageOn::index`: on a bus they read the bus as it is
     /// (its raw key) and the mix reads their output; on the master they read the mix
     /// output, cached under `pre_key`, and their output is `out_key`.
-    stages: [Option<Arc<StageChain>>; 4],
+    /// …and on a shot, its own sound before its gain and fades (the sfx bus reads
+    /// their output).
+    stages: BTreeMap<StageOn, Arc<StageChain>>,
     pre_key: u64,
     out_key: u64,
 }
@@ -443,10 +445,10 @@ pub struct Soundtrack {
     resampled: HashMap<(String, u32), Arc<Vec<f32>>>,
     /// The sound stages' folds (#200), one per place (`StageOn::index`), each for its
     /// chain's `out_key`.
-    folds: [Option<Fold>; 4],
+    folds: HashMap<StageOn, Fold>,
     /// A staged chunk of that place stopped early in this `stream` pass: its later
     /// chunks wait, or they would move the fold past it and throw its work away.
-    fold_held: [bool; 4],
+    fold_held: HashSet<StageOn>,
     /// RAM for the stages' checkpoints (`STAGE_CHECKPOINT_BUDGET`; tests lower it).
     stage_budget: usize,
 }
@@ -476,8 +478,8 @@ impl Soundtrack {
             in_flight: HashMap::new(),
             stats: StreamStats::default(),
             resampled: HashMap::new(),
-            folds: Default::default(),
-            fold_held: [false; 4],
+            folds: HashMap::new(),
+            fold_held: HashSet::new(),
             stage_budget: STAGE_CHECKPOINT_BUDGET,
         }
     }
@@ -621,11 +623,43 @@ impl Soundtrack {
             return Err(errors);
         }
         self.set_audio_files(r, m, sr)?;
+        let files = files_bus(m, sr, total, wrap)?;
+        let stage_err = |e: String| {
+            vec![ShaderError {
+                what: "[[sound.stage]]".into(),
+                messages: vec![e],
+            }]
+        };
+        let (music_key, files_key) = (music.as_ref().map(|t| t.key), files.as_ref().map(|f| f.key));
+        // A bus as it is, before its stages: a stage's side-chain (music or files only for
+        // a shot stage, so the sfx key isn't needed yet).
+        let side_key = |on: StageOn| match on {
+            StageOn::Music => music_key.unwrap_or(0),
+            StageOn::Files => files_key.unwrap_or(0),
+            _ => unreachable!("not a shot stage's side-chain"),
+        };
+        let mut stages: BTreeMap<StageOn, Arc<StageChain>> = BTreeMap::new();
+        // Shot stages: over the shot's own sound, from its first sample, in its time.
+        for (i, t) in &shots {
+            let on = StageOn::Shot(*i);
+            if m.stages.iter().any(|s| s.on == on) {
+                let span = Span {
+                    len: t.count,
+                    wrap: false,
+                    origin: t.first,
+                    t0: t.first as f64 / f64::from(sr) - f64::from(m.shots[*i].start),
+                };
+                let input = hash(&format!("shot {} {total}", t.key));
+                let chain =
+                    StageChain::new(m, sr, span, on, input, &side_key).map_err(stage_err)?;
+                stages.insert(on, Arc::new(chain));
+            }
+        }
         // The sfx bus depends on each shot track and on the fades (transition timing).
         let mut sfx_parts = vec![hash(&cues)];
         for (i, t) in &shots {
             let snd = m.shots[*i].sound.as_ref().unwrap();
-            sfx_parts.push(t.key);
+            sfx_parts.push(stages.get(&StageOn::Shot(*i)).map_or(t.key, |c| c.out_key));
             sfx_parts.push(hash(&format!(
                 "{} {} {} {}",
                 snd.gain, snd.lead, snd.tail, i
@@ -645,57 +679,33 @@ impl Soundtrack {
             mix.as_ref().map(|t| t.key),
             m.volume
         ));
-        let mut tracks = vec![];
-        for a in m.audio.iter().filter(|a| a.at.is_some()) {
-            let Some(source) = a.stream.clone() else {
-                return Err(vec![ShaderError {
-                    what: format!("[audio] {}", a.name),
-                    messages: vec!["the streamed file wasn't loaded".into()],
-                }]);
-            };
-            tracks.push(PlacedFile {
-                source,
-                first: placed_start(a.at.unwrap(), sr, total, wrap),
-                gain: a.gain,
-            });
-        }
-        let files = (!tracks.is_empty()).then(|| {
-            let parts: Vec<_> = tracks
-                .iter()
-                .map(|a| (a.source.identity(), a.first, a.gain.to_bits()))
-                .collect();
-            FilesBus {
-                tracks: Arc::new(tracks),
-                key: hash(&format!("files {sr} {total} {wrap} {parts:?}")),
-            }
-        });
         let out_key = files
             .as_ref()
             .map_or(out_key, |f| hash(&format!("{out_key} {}", f.key)));
-        let stage_err = |e: String| {
-            vec![ShaderError {
-                what: "[[sound.stage]]".into(),
-                messages: vec![e],
-            }]
-        };
         // A bus as it is, before its stages: a bus stage's input, and any side-chain.
-        let (music_key, files_key) = (music.as_ref().map(|t| t.key), files.as_ref().map(|f| f.key));
         let raw_key = |on: StageOn| match on {
-            StageOn::Music => music_key.unwrap_or(0),
             StageOn::Sfx => sfx_key,
-            StageOn::Files => files_key.unwrap_or(0),
-            StageOn::Master => unreachable!("the master isn't a side-chain"),
+            StageOn::Master | StageOn::Shot(_) => unreachable!("not a bus"),
+            b => side_key(b),
         };
-        let mut stages: [Option<Arc<StageChain>>; 4] = Default::default();
+        let film = Span {
+            len: total,
+            wrap,
+            origin: 0,
+            t0: 0.0,
+        };
         for on in [StageOn::Music, StageOn::Sfx, StageOn::Files] {
             if m.stages.iter().any(|s| s.on == on) {
-                let chain = StageChain::new(m, sr, total, wrap, on, raw_key(on), &raw_key)
-                    .map_err(stage_err)?;
-                stages[on.index()] = Some(Arc::new(chain));
+                let chain =
+                    StageChain::new(m, sr, film, on, raw_key(on), &raw_key).map_err(stage_err)?;
+                stages.insert(on, Arc::new(chain));
             }
         }
         // The mix reads the buses' stages' output.
-        let bus_keys: Vec<u64> = stages.iter().flatten().map(|c| c.out_key).collect();
+        let bus_keys: Vec<u64> = [StageOn::Music, StageOn::Sfx, StageOn::Files]
+            .iter()
+            .filter_map(|b| stages.get(b).map(|c| c.out_key))
+            .collect();
         let out_key = if bus_keys.is_empty() {
             out_key
         } else {
@@ -706,30 +716,23 @@ impl Soundtrack {
         let pre_key = hash(&format!("pre {out_key}"));
         let mut out_key = out_key;
         if m.stages.iter().any(|s| s.on == StageOn::Master) {
-            let chain = StageChain::new(m, sr, total, wrap, StageOn::Master, pre_key, &raw_key)
+            let chain = StageChain::new(m, sr, film, StageOn::Master, pre_key, &raw_key)
                 .map_err(stage_err)?;
             out_key = chain.out_key;
-            stages[StageOn::Master.index()] = Some(Arc::new(chain));
+            stages.insert(StageOn::Master, Arc::new(chain));
         }
         // Every new fold is made before any is replaced: a module that fails to start
         // (at this device rate, say) leaves the previous version's folds as they were.
-        let share = self.stage_budget / stages.iter().flatten().count().max(1);
-        let mut fresh: [Option<Fold>; 4] = Default::default();
-        for ((new, old), chain) in fresh.iter_mut().zip(&self.folds).zip(&stages) {
-            if let Some(chain) = chain
-                && old.as_ref().is_none_or(|f| f.key != chain.out_key)
-            {
-                *new = Some(Fold::new(chain, sr, share).map_err(stage_err)?);
+        let share = self.stage_budget / stages.len().max(1);
+        let mut fresh = HashMap::new();
+        for (&on, chain) in &stages {
+            if self.folds.get(&on).is_none_or(|f| f.key != chain.out_key) {
+                fresh.insert(on, Fold::new(chain, sr, share).map_err(stage_err)?);
             }
         }
-        for ((fold, new), chain) in self.folds.iter_mut().zip(fresh).zip(&stages) {
-            if chain.is_none() {
-                *fold = None;
-            } else if new.is_some() {
-                *fold = new;
-            }
-        }
-        for f in self.folds.iter_mut().flatten() {
+        self.folds.retain(|on, _| stages.contains_key(on));
+        self.folds.extend(fresh);
+        for f in self.folds.values_mut() {
             f.set_budget(share);
         }
         progs.sort();
@@ -837,7 +840,7 @@ impl Soundtrack {
         let start = Instant::now();
         self.stats = StreamStats::default();
         r.audio_timing = AudioTiming::default();
-        self.fold_held = [false; 4];
+        self.fold_held.clear();
         self.collect(r, deadline)?;
         self.stats.collect_ms = start.elapsed().as_secs_f32() * 1000.0;
         let mut mode = Mode::Async {
@@ -863,46 +866,40 @@ impl Soundtrack {
     pub fn set_stage_checkpoint_budget(&mut self, bytes: usize) {
         self.stage_budget = bytes;
         let each = self.fold_budget();
-        for f in self.folds.iter_mut().flatten() {
+        for f in self.folds.values_mut() {
             f.set_budget(each);
         }
     }
 
     /// Each fold's share of the checkpoint budget.
     fn fold_budget(&self) -> usize {
-        let n = self.folds.iter().flatten().count().max(1);
+        let n = self.folds.len().max(1);
         self.stage_budget / n
     }
 
     /// Bytes the stages' checkpoints hold now, every place together.
     pub fn stage_checkpoint_bytes(&self) -> usize {
-        self.folds
-            .iter()
-            .flatten()
-            .map(|f| f.checkpoint_bytes)
-            .sum()
+        self.folds.values().map(|f| f.checkpoint_bytes).sum()
     }
 
     /// Blocks the sound stages' folds have run (#200), every place together.
     pub fn stage_blocks(&self) -> usize {
-        self.folds.iter().flatten().map(|f| f.blocks).sum()
+        self.folds.values().map(|f| f.blocks).sum()
     }
 
     /// Bytes the checkpoints of the stages on `on` hold now.
     pub fn stage_checkpoint_bytes_on(&self, on: StageOn) -> usize {
-        self.folds[on.index()]
-            .as_ref()
-            .map_or(0, |f| f.checkpoint_bytes)
+        self.folds.get(&on).map_or(0, |f| f.checkpoint_bytes)
     }
 
     /// Blocks run by the fold of the stages on `on`.
     pub fn stage_blocks_on(&self, on: StageOn) -> usize {
-        self.folds[on.index()].as_ref().map_or(0, |f| f.blocks)
+        self.folds.get(&on).map_or(0, |f| f.blocks)
     }
 
     /// Times the sound stages' folds went back to a checkpoint or the start (#200).
     pub fn stage_restarts(&self) -> usize {
-        self.folds.iter().flatten().map(|f| f.restarts).sum()
+        self.folds.values().map(|f| f.restarts).sum()
     }
 
     /// Where the time of the last `stream` call went.
@@ -1045,7 +1042,7 @@ impl Soundtrack {
         mode: &mut Mode,
     ) -> Result<Option<Arc<Vec<f32>>>, String> {
         let p = self.plan.as_ref().ok_or("no soundtrack")?;
-        if p.stages[StageOn::Master.index()].is_some() {
+        if p.stages.contains_key(&StageOn::Master) {
             return self.staged_chunk(r, c, mode, StageOn::Master);
         }
         let key = p.out_key;
@@ -1196,7 +1193,7 @@ impl Soundtrack {
     fn has_stages(&self, on: StageOn) -> bool {
         self.plan
             .as_ref()
-            .is_some_and(|p| p.stages[on.index()].is_some())
+            .is_some_and(|p| p.stages.contains_key(&on))
     }
 
     /// Chunk `c` of a place as it is before its stages: a bus, or the mix output
@@ -1219,6 +1216,15 @@ impl Soundtrack {
             StageOn::Master => {
                 let key = p.pre_key;
                 self.mixed_chunk(r, c, mode, key, false)
+            }
+            StageOn::Shot(i) => {
+                let t = p
+                    .shots
+                    .iter()
+                    .find(|(j, _)| *j == i)
+                    .map(|(_, t)| t.clone())
+                    .ok_or("no such shot sound")?;
+                self.track_chunk(r, &t, c, mode)
             }
         }
     }
@@ -1423,7 +1429,12 @@ impl Soundtrack {
             if lo + n <= t.first || lo >= t.first + t.count {
                 continue;
             }
-            parts.push((i, self.track_chunk(r, &t, c, mode)?));
+            let d = if self.has_stages(StageOn::Shot(i)) {
+                self.staged_chunk(r, c, mode, StageOn::Shot(i))?
+            } else {
+                self.track_chunk(r, &t, c, mode)?
+            };
+            parts.push((i, d));
         }
         if parts.iter().any(|(_, d)| d.is_none()) {
             return Ok(None);
@@ -1467,7 +1478,7 @@ impl Soundtrack {
             return HashSet::new();
         };
         let mut live: HashSet<u64> = [p.out_key, p.pre_key, p.sfx_key].into();
-        live.extend(p.stages.iter().flatten().map(|c| c.out_key));
+        live.extend(p.stages.values().map(|c| c.out_key));
         live.extend(p.files.iter().map(|f| f.key));
         live.extend(p.music.iter().chain(p.mix.iter()).map(|t| t.key));
         live.extend(p.shots.iter().map(|(_, t)| t.key));
@@ -1493,6 +1504,39 @@ impl Soundtrack {
         }
         Ok(())
     }
+}
+
+/// The film's placed `[audio]` files as the files bus (#199), or None.
+fn files_bus(
+    m: &Movie,
+    sr: u32,
+    total: usize,
+    wrap: bool,
+) -> Result<Option<FilesBus>, Vec<ShaderError>> {
+    let mut tracks = vec![];
+    for a in m.audio.iter().filter(|a| a.at.is_some()) {
+        let Some(source) = a.stream.clone() else {
+            return Err(vec![ShaderError {
+                what: format!("[audio] {}", a.name),
+                messages: vec!["the streamed file wasn't loaded".into()],
+            }]);
+        };
+        tracks.push(PlacedFile {
+            source,
+            first: placed_start(a.at.unwrap(), sr, total, wrap),
+            gain: a.gain,
+        });
+    }
+    Ok((!tracks.is_empty()).then(|| {
+        let parts: Vec<_> = tracks
+            .iter()
+            .map(|a| (a.source.identity(), a.first, a.gain.to_bits()))
+            .collect();
+        FilesBus {
+            tracks: Arc::new(tracks),
+            key: hash(&format!("files {sr} {total} {wrap} {parts:?}")),
+        }
+    }))
 }
 
 /// Global samples lo..hi as pieces within one soundtrack of `total` samples: sample x
@@ -1544,6 +1588,11 @@ fn hash(s: &str) -> u64 {
 /// the seam, so chunk size, streaming and seeks never move a block boundary.
 struct StageChain {
     stages: Vec<StagePlan>,
+    /// The global sample at virtual sample 0 (a shot's first sound sample; else 0).
+    origin: usize,
+    /// The stage's time (seconds) at virtual sample 0: a shot's sound `time` there
+    /// (−lead); 0 for a place. Parameters and resets are in this time.
+    t0: f64,
     /// Block grid restarts, sorted: 0, every stage's resets, the seam, the end.
     grid: Vec<u64>,
     /// A loop film's period (the seam is at virtual `total`).
@@ -1567,6 +1616,16 @@ struct StagePlan {
     side: Option<usize>,
 }
 
+/// What a chain folds over: `len` virtual samples from global sample `origin` (a loop
+/// film's places: `wrap`, two periods), in a time that is `t0` at its start.
+#[derive(Clone, Copy)]
+struct Span {
+    len: usize,
+    wrap: bool,
+    origin: usize,
+    t0: f64,
+}
+
 /// Checkpoint the fold at the first block boundary at or after each multiple of this.
 const STAGE_CHECKPOINT_EVERY: u64 = 32768;
 
@@ -1574,23 +1633,28 @@ const STAGE_CHECKPOINT_EVERY: u64 = 32768;
 const STAGE_CHECKPOINT_BUDGET: usize = 128 << 20;
 
 impl StageChain {
-    /// The stages on `on`, in file order. `raw_key` names a bus as it is (for
-    /// side-chains).
+    /// The stages on `on`, in file order, over `span`. `raw_key` names a bus as it is
+    /// (for side-chains).
     fn new(
         m: &Movie,
         sr: u32,
-        total: usize,
-        wrap: bool,
+        span: Span,
         on: StageOn,
         input_key: u64,
         raw_key: &dyn Fn(StageOn) -> u64,
     ) -> Result<StageChain, String> {
+        let Span {
+            len: total,
+            wrap,
+            origin,
+            t0,
+        } = span;
         let total = total as u64;
         let end = if wrap { 2 * total } else { total };
-        let at = |t: f64| (t * f64::from(sr)).round() as u64;
+        let at = |t: f64| ((t - t0) * f64::from(sr)).round().max(0.0) as u64;
         let mut stages = vec![];
         let mut grid = vec![0, end];
-        let mut key = format!("{sr} {total} {wrap}");
+        let mut key = format!("{sr} {total} {wrap} {origin} {t0}");
         let mut sides = vec![];
         for s in m.stages.iter().filter(|s| s.on == on) {
             let loaded = s
@@ -1643,6 +1707,8 @@ impl StageChain {
         grid.dedup();
         Ok(StageChain {
             stages,
+            origin,
+            t0,
             grid,
             wrap: wrap.then_some(total),
             sr,
@@ -1760,7 +1826,7 @@ impl Fold {
     fn step(&mut self, chain: &StageChain) -> Result<(), String> {
         let v = self.at;
         let n = self.input.len() / 2;
-        let t = chain.real(v) as f64 / f64::from(chain.sr);
+        let t = chain.real(v) as f64 / f64::from(chain.sr) + chain.t0;
         for (inst, s) in self.inst.iter_mut().zip(&chain.stages) {
             if s.resets.binary_search(&v).is_ok() {
                 inst.reset();
@@ -1846,8 +1912,12 @@ impl Soundtrack {
         on: StageOn,
     ) -> Result<Option<Arc<Vec<f32>>>, String> {
         let p = self.plan.as_ref().ok_or("no soundtrack")?;
-        let chain = p.stages[on.index()].clone().ok_or("no stages there")?;
+        let chain = p.stages.get(&on).cloned().ok_or("no stages there")?;
         let (out_key, total, volume) = (chain.out_key, p.total, p.movie.volume);
+        let label = match on {
+            StageOn::Shot(i) => format!("shot \"{}\"", p.movie.shots[i].id),
+            o => o.name().to_string(),
+        };
         if let Some(d) = self.chunks.get(&(out_key, c)) {
             return Ok(Some(d.clone()));
         }
@@ -1856,8 +1926,20 @@ impl Soundtrack {
         if lo >= hi {
             return Ok(Some(Arc::new(vec![])));
         }
-        let i = on.index();
-        if self.fold_held[i] && matches!(mode, Mode::Async { .. }) {
+        // A shot's stages cover its sound's window (zero around it, like its track).
+        let (a, b) = match on {
+            StageOn::Shot(_) => (
+                lo.max(chain.origin),
+                hi.min(chain.origin + chain.end() as usize),
+            ),
+            _ => (lo, hi),
+        };
+        if a >= b {
+            let d = Arc::new(vec![0.0; (hi - lo) * 2]);
+            self.chunks.insert((out_key, c), d.clone());
+            return Ok(Some(d));
+        }
+        if self.fold_held.contains(&on) && matches!(mode, Mode::Async { .. }) {
             // Keep the GPU busy with this chunk's inputs meanwhile.
             self.raw_chunk(r, on, c, mode)?;
             for &b in &chain.sides {
@@ -1865,35 +1947,41 @@ impl Soundtrack {
             }
             return Ok(None);
         }
-        let off = chain.wrap.unwrap_or(0);
-        let (lo_v, hi_v) = (lo as u64 + off, hi as u64 + off);
-        let mut fold = self.folds[i].take().ok_or("no stage fold")?;
+        let off = chain.wrap.unwrap_or(0) as i64 - chain.origin as i64;
+        let (lo_v, hi_v) = ((a as i64 + off) as u64, (b as i64 + off) as u64);
+        let mut fold = self.folds.remove(&on).ok_or("no stage fold")?;
         let res = self.run_fold(r, &mut fold, &chain, mode, lo_v, hi_v);
         let out = match res {
             Ok(true) => {
-                let a = ((lo_v - fold.carry_start) * 2) as usize;
-                let b = ((hi_v - fold.carry_start) * 2) as usize;
-                let d = fold.carry[a..b].to_vec();
+                let x = ((lo_v - fold.carry_start) * 2) as usize;
+                let y = ((hi_v - fold.carry_start) * 2) as usize;
+                let d = if (a, b) == (lo, hi) {
+                    fold.carry[x..y].to_vec()
+                } else {
+                    let mut d = vec![0.0; (hi - lo) * 2];
+                    d[(a - lo) * 2..(b - lo) * 2].copy_from_slice(&fold.carry[x..y]);
+                    d
+                };
                 let d = Arc::new(if on == StageOn::Master {
                     finish_out(d, volume)
                 } else {
                     d
                 });
-                fold.carry.drain(..b);
+                fold.carry.drain(..y);
                 fold.carry_start = hi_v;
                 self.chunks.insert((out_key, c), d.clone());
                 Ok(Some(d))
             }
             Ok(false) => {
-                self.fold_held[i] = true;
+                self.fold_held.insert(on);
                 Ok(None)
             }
             Err(e) => {
                 fold.valid = false;
-                Err(format!("[[sound.stage]] on {}: {e}", on.name()))
+                Err(format!("[[sound.stage]] on {label}: {e}"))
             }
         };
-        self.folds[i] = Some(fold);
+        self.folds.insert(on, fold);
         out
     }
 
@@ -1919,7 +2007,7 @@ impl Soundtrack {
                 return Ok(false);
             }
             let end = chain.block_end(fold.at).min(chain.end());
-            let a = chain.real(fold.at) as usize;
+            let a = chain.real(fold.at) as usize + chain.origin;
             let b = a + (end - fold.at) as usize;
             let on = chain.on;
             let Some(parts) = self.range(a, b, |s, c| s.raw_chunk(r, on, c, mode))? else {
