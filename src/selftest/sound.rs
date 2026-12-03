@@ -1182,6 +1182,119 @@ duration = 0.1
 const DUCK_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/duck.wasm");
 const DUCK_META: &str = include_str!("../../tests/films/stages/fx/duck.json");
 
+const LAG_WASM: &[u8] = include_bytes!("../../tests/films/stages/fx/lag.wasm");
+const LAG_META: &str = include_str!("../../tests/films/stages/fx/lag.json");
+
+fn write_lag(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir.join("fx"))?;
+    std::fs::write(dir.join("fx/lag.wasm"), LAG_WASM)?;
+    std::fs::write(dir.join("fx/lag.json"), LAG_META)?;
+    Ok(())
+}
+
+/// Latency (`sg_latency_frames`, #200): the lag module delays by 100 frames and says
+/// so, so with compensation a chain of lags is no stage at all, bit for bit: on the
+/// master (with a mix shader), on a shot, on a loop film's master (over the seam), and
+/// on the sfx bus before a ducker whose side-chain (the music) must be delayed to match.
+pub(super) fn sound_stages_latency(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    sound_fixture(dir)?;
+    write_lag(dir)?;
+    write_duck(dir)?;
+    let lag = |id: &str, on: &str| {
+        format!("\n[[sound.stage]]\nid = \"{id}\"\nmodule = \"fx/lag.wasm\"\non = {on}\n")
+    };
+    let duck = "\n[[sound.stage]]\nid = \"duck\"\nmodule = \"fx/duck.wasm\"\non = \"sfx\"\nsidechain = \"music\"\nparams = { depth = 0.9 }\n";
+    let no_mix = SOUND_MOVIE.replace("mix = \"mix.glsl\"\n", "");
+    let cases = [
+        (
+            "master",
+            format!(
+                "{SOUND_MOVIE}{}{}",
+                lag("l1", "\"master\""),
+                lag("l2", "\"master\"")
+            ),
+            SOUND_MOVIE.to_string(),
+        ),
+        (
+            "shot",
+            format!("{SOUND_MOVIE}{}", lag("l", "\"b\"")),
+            SOUND_MOVIE.to_string(),
+        ),
+        (
+            "sfx bus with a side-chain after it",
+            format!(
+                "{no_mix}{}{}{duck}",
+                lag("l1", "\"sfx\""),
+                lag("l2", "\"sfx\"")
+            ),
+            format!("{no_mix}{duck}"),
+        ),
+    ];
+    let mut checked = 0;
+    for (what, with, without) in &cases {
+        let want = render_sound(gl, &movie(dir, without)?, crate::gfx::AUDIO_BLOCK)?;
+        let m = movie(dir, with)?;
+        for chunk in [crate::gfx::AUDIO_BLOCK, 7919] {
+            let got = render_sound(gl, &m, chunk)?;
+            if let Some(i) = first_unequal(&got, &want) {
+                sound_mismatch(
+                    gl,
+                    &mut notes,
+                    format!(
+                        "{what}, chunk {chunk}: compensated lag differs from no stage at {:.4}s",
+                        (i / 2) as f32 / 48000.0
+                    ),
+                )?;
+            }
+            checked += 1;
+        }
+        if want.iter().all(|x| x.abs() < 1e-4) {
+            bail!("{what}: the reference is silence");
+        }
+    }
+    // A loop film: the fold reads past the seam into the next period.
+    write(
+        dir,
+        &[(
+            "music.glsl",
+            "vec2 mainSound(int samp, float time) {\n  float t = float(samp % 24000) / 48000.0;\n  float s = 0.3 * exp(-25.0 * t) * sin(6.2831853 * float(samp % 160) / 160.0);\n  return vec2(s, s * 0.8);\n}\n",
+        )],
+    )?;
+    let looped = |stages: &str| {
+        movie(
+            dir,
+            &format!(
+                "fps = 30\nloop = true\n[sound]\nmusic = \"music.glsl\"\n{stages}\n[[shot]]\nid = \"a\"\nscene = \"s.glsl\"\nduration = 0.5\n"
+            ),
+        )
+    };
+    let want = render_sound(gl, &looped("")?, crate::gfx::AUDIO_BLOCK)?;
+    let m = looped(&lag("l", "\"master\""))?;
+    for chunk in [crate::gfx::AUDIO_BLOCK, 7919] {
+        let got = render_sound(gl, &m, chunk)?;
+        if let Some(i) = first_unequal(&got, &want) {
+            sound_mismatch(
+                gl,
+                &mut notes,
+                format!(
+                    "loop film, chunk {chunk}: compensated lag differs at {:.4}s",
+                    (i / 2) as f32 / 48000.0
+                ),
+            )?;
+        }
+        checked += 1;
+    }
+    notes.insert(
+        0,
+        format!("{checked} renders equal their film without the lag"),
+    );
+    Ok(notes.join("; "))
+}
+
 fn write_duck(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir.join("fx"))?;
     std::fs::write(dir.join("fx/duck.wasm"), DUCK_WASM)?;

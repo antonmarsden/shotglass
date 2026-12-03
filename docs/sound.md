@@ -123,6 +123,12 @@ sidechain = "sfx"                       # the music drops while effects play
   start of the film (or its last `reset`) in blocks of 128 samples. Chunk sizes,
   seeking, scrubbing and export all give the same samples. Seeks restore a checkpoint of
   the module's memory, so they don't replay the whole film.
+- **Latency:** a module with look-ahead (a limiter, say) exports
+  `sg_latency_frames(dsp) -> i32`, the frames its output lags its input, read after
+  `init` (0 to one second). The engine runs the stages that far ahead, so their output
+  stays in step with the picture and with every other bus; a later stage's side-chain is
+  delayed by the latency of the stages before it. Past the end the stages read silence
+  (a loop film: the next period), so the last samples come out too.
 - **Loop films:** stages run one warm-up period before the first play, like
   `loop = "warm"` buffers, so a reverb tail rings over the seam into the first play too.
 - A module may only import maths functions (`sinf`, `expf`, `powf`, …) and has 16 MiB

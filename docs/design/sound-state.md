@@ -80,8 +80,9 @@ sidecar JSON                             FAUST's dsp-meta.json: size (bytes of s
 ```
 
 `dsp` is always 0; the engine places its pointer arrays and planar buffers after `size`
-(growing memory if needed). Optional exports reserved for phase 2: `sg_latency_frames`
-and `sg_tail_seconds`; a module without them has no latency and makes no tail claim. A
+(growing memory if needed). Optional exports: `sg_latency_frames(dsp) -> i32` (read
+after `init`, 0 to one second of frames; see "Where it runs") and, reserved,
+`sg_tail_seconds`; a module without them has no latency and makes no tail claim. A
 module's state is its linear memory and exported mutable globals (what checkpoints copy).
 
 - **Fixed block**: the engine always calls `compute` with at most `BLOCK` frames (128),
@@ -132,6 +133,12 @@ CPU: files (#199) ─► files bus ──► [stages on files] ─┘    (or sum
   look-back/ahead window still works. Side-chain inputs are other buses of the same chunk.
 - Master stages run after the mix readback. A limiter with look-ahead declares its latency
   (`sg_latency_frames`); the engine compensates by shifting its output, so picture sync holds.
+  Implemented for every place: a chain's latency L is its stages' sum; the fold runs to
+  its end + L (input past the end is silence, or the next period in a loop film) and
+  output at v is the fold's at v + L. Block boundaries don't move, resets stay at input
+  positions, and a stage's side-chain is read late by the latency of the stages before
+  it, so it meets the delayed input in step. A pure delay that declares itself is then no
+  stage at all, bit for bit (selftest "sound stages: latency …").
 - GLSL can't read a master stage's output; a stage can't read a GLSL pass that reads it. The
   graph is fixed and acyclic.
 - Per-shot stages run before the crossfade, so a shot's reverb tail is part of its sound and

@@ -1593,8 +1593,15 @@ struct StageChain {
     /// The stage's time (seconds) at virtual sample 0: a shot's sound `time` there
     /// (−lead); 0 for a place. Parameters and resets are in this time.
     t0: f64,
-    /// Block grid restarts, sorted: 0, every stage's resets, the seam, the end.
+    /// Block grid restarts, sorted: 0, every stage's resets, the seam, the end of the
+    /// input and the end of the fold (`latency` past it).
     grid: Vec<u64>,
+    /// Virtual samples of input: the span (two periods in a loop film). Past it the
+    /// input is silence, or the next period in a loop film.
+    len: u64,
+    /// The stages' latency in all (`sg_latency_frames`, summed): the fold runs this far
+    /// ahead, so output at v is the fold's at v + latency, in step with its input.
+    latency: u64,
     /// A loop film's period (the seam is at virtual `total`).
     wrap: Option<u64>,
     sr: u32,
@@ -1602,8 +1609,10 @@ struct StageChain {
     /// The cache key of the output: from the input, modules, parameters, resets and
     /// side-chains.
     out_key: u64,
-    /// The buses the stages read as side-chains, each once.
-    sides: Vec<StageOn>,
+    /// The side-chains the stages read, each once: (bus, delay), the delay being the
+    /// latency of the stages before the reader, so the bus reaches it in step with the
+    /// (delayed) input.
+    sides: Vec<(StageOn, u64)>,
 }
 
 struct StagePlan {
@@ -1656,11 +1665,19 @@ impl StageChain {
         let mut grid = vec![0, end];
         let mut key = format!("{sr} {total} {wrap} {origin} {t0}");
         let mut sides = vec![];
+        let mut latency = 0u64;
         for s in m.stages.iter().filter(|s| s.on == on) {
             let loaded = s
                 .loaded
                 .clone()
                 .ok_or_else(|| format!("{}: the module wasn't loaded", s.id))?;
+            let delay = latency;
+            latency += u64::from(
+                loaded
+                    .module
+                    .latency(sr)
+                    .map_err(|e| format!("{}: {e:#}", s.id))?,
+            );
             let meta = &loaded.module.meta;
             let mut params = vec![];
             for (name, a) in &s.params {
@@ -1684,10 +1701,10 @@ impl StageChain {
             grid.extend(&resets);
             let side = s.sidechain.map(|b| {
                 key += &format!(" side {} {}", b.name(), raw_key(b));
-                match sides.iter().position(|&x| x == b) {
+                match sides.iter().position(|&x| x == (b, delay)) {
                     Some(i) => i,
                     None => {
-                        sides.push(b);
+                        sides.push((b, delay));
                         sides.len() - 1
                     }
                 }
@@ -1703,6 +1720,7 @@ impl StageChain {
         if wrap {
             grid.push(total);
         }
+        grid.push(end + latency);
         grid.sort();
         grid.dedup();
         Ok(StageChain {
@@ -1710,6 +1728,8 @@ impl StageChain {
             origin,
             t0,
             grid,
+            len: end,
+            latency,
             wrap: wrap.then_some(total),
             sr,
             on,
@@ -1731,6 +1751,7 @@ impl StageChain {
         self.wrap.map_or(v, |t| v % t)
     }
 
+    /// The end of the fold: the input's, plus the latency.
     fn end(&self) -> u64 {
         *self.grid.last().unwrap()
     }
@@ -1930,7 +1951,7 @@ impl Soundtrack {
         let (a, b) = match on {
             StageOn::Shot(_) => (
                 lo.max(chain.origin),
-                hi.min(chain.origin + chain.end() as usize),
+                hi.min(chain.origin + chain.len as usize),
             ),
             _ => (lo, hi),
         };
@@ -1942,13 +1963,17 @@ impl Soundtrack {
         if self.fold_held.contains(&on) && matches!(mode, Mode::Async { .. }) {
             // Keep the GPU busy with this chunk's inputs meanwhile.
             self.raw_chunk(r, on, c, mode)?;
-            for &b in &chain.sides {
+            for &(b, _) in &chain.sides {
                 self.raw_chunk(r, b, c, mode)?;
             }
             return Ok(None);
         }
         let off = chain.wrap.unwrap_or(0) as i64 - chain.origin as i64;
-        let (lo_v, hi_v) = ((a as i64 + off) as u64, (b as i64 + off) as u64);
+        // The fold's output runs `latency` behind its input: read it that far ahead.
+        let (lo_v, hi_v) = (
+            (a as i64 + off) as u64 + chain.latency,
+            (b as i64 + off) as u64 + chain.latency,
+        );
         let mut fold = self.folds.remove(&on).ok_or("no stage fold")?;
         let res = self.run_fold(r, &mut fold, &chain, mode, lo_v, hi_v);
         let out = match res {
@@ -2007,24 +2032,18 @@ impl Soundtrack {
                 return Ok(false);
             }
             let end = chain.block_end(fold.at).min(chain.end());
-            let a = chain.real(fold.at) as usize + chain.origin;
-            let b = a + (end - fold.at) as usize;
-            let on = chain.on;
-            let Some(parts) = self.range(a, b, |s, c| s.raw_chunk(r, on, c, mode))? else {
+            let mut wants = vec![(chain.on, 0)];
+            wants.extend(&chain.sides);
+            let mut got = vec![];
+            for &(bus, delay) in &wants {
+                got.push(self.fold_input(r, chain, bus, fold.at, end, delay, mode)?);
+            }
+            let Some(mut got) = got.into_iter().collect::<Option<Vec<_>>>() else {
                 return Ok(false);
             };
-            let mut sides = vec![];
-            for &bus in &chain.sides {
-                let Some(p) = self.range(a, b, |s, c| s.raw_chunk(r, bus, c, mode))? else {
-                    return Ok(false);
-                };
-                sides.push(p);
-            }
-            fold.input.clear();
-            self.append_range(&mut fold.input, &parts, a, b);
-            for (dst, p) in fold.sides.iter_mut().zip(&sides) {
-                dst.clear();
-                self.append_range(dst, p, a, b);
+            fold.input = got.remove(0);
+            for (dst, p) in fold.sides.iter_mut().zip(got) {
+                *dst = p;
             }
             // Getting the input may have queued GPU work and copied samples.
             if late(mode) {
@@ -2039,6 +2058,64 @@ impl Soundtrack {
             }
         }
         Ok(true)
+    }
+
+    /// `bus` as the fold reads it for virtual samples `v0..v1`, `delay` samples late:
+    /// virtual u = v − delay; before virtual 0 silence, past the input's end silence
+    /// (or the next period in a loop film). None = not ready (streaming), every chunk
+    /// asked for first.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_input(
+        &mut self,
+        r: &mut Renderer,
+        chain: &StageChain,
+        bus: StageOn,
+        v0: u64,
+        v1: u64,
+        delay: u64,
+        mode: &mut Mode,
+    ) -> Result<Option<Vec<f32>>, String> {
+        // Pieces: Err(n) = n samples of silence, Ok((a, b)) = global samples a..b.
+        let mut pieces: Vec<Result<(usize, usize), u64>> = vec![];
+        let (mut u, end) = (v0 as i64 - delay as i64, v1 as i64 - delay as i64);
+        if u < 0 {
+            let n = (-u).min(end - u) as u64;
+            pieces.push(Err(n));
+            u += n as i64;
+        }
+        while u < end {
+            let x = u as u64;
+            let stop = match chain.wrap {
+                Some(t) => (x / t + 1) * t,
+                None if x < chain.len => chain.len,
+                None => {
+                    pieces.push(Err(end as u64 - x));
+                    break;
+                }
+            }
+            .min(end as u64);
+            let a = chain.real(x) as usize + chain.origin;
+            pieces.push(Ok((a, a + (stop - x) as usize)));
+            u = stop as i64;
+        }
+        let mut parts = vec![];
+        for p in &pieces {
+            if let Ok((a, b)) = *p {
+                parts.push(self.range(a, b, |s, c| s.raw_chunk(r, bus, c, mode))?);
+            }
+        }
+        let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(((v1 - v0) * 2) as usize);
+        let mut parts = parts.iter();
+        for p in pieces {
+            match p {
+                Err(n) => out.resize(out.len() + n as usize * 2, 0.0),
+                Ok((a, b)) => self.append_range(&mut out, parts.next().unwrap(), a, b),
+            }
+        }
+        Ok(Some(out))
     }
 }
 

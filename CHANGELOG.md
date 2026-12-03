@@ -36,7 +36,9 @@ breaking, the next release should be **0.2.0** (see the policy).
   fold over fixed blocks. Behind the `sound-stages` feature (on by default) (#200).
   On the master, on the music, sfx and files buses before the mix, or on shots (a copy
   per listed shot, in the shot's time, before its fades); `sidechain` keys a stage by
-  another bus (4-input modules).
+  another bus (4-input modules). A module may export `sg_latency_frames` (frames its
+  output lags, up to a second): the engine compensates, so a look-ahead limiter stays
+  in sync, and a later stage's side-chain is delayed to match.
 - Depth and velocity outputs: scene MRT, `@depth` / `@velocity` (#177).
 - Player: sub-frame preview with an adaptive count (#176); control channel (#146).
 - `shotglass quality`: temporal metrics, `@prev_reference`, cuts skipped (#164).

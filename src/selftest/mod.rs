@@ -417,6 +417,10 @@ const CHECKS: &[Check] = &[
         run: sound_stages_shots,
     },
     Check {
+        name: "sound stages: latency (sg_latency_frames) is compensated: a lag is no stage, on the master, a shot, a bus before a side-chain, and a loop film",
+        run: sound_stages_latency,
+    },
+    Check {
         name: "export writes every frame and sample, matching still and wav",
         run: export_lossless,
     },
