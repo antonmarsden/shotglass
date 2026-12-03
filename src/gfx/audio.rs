@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub struct MixInputs<'a> {
+    pub music: &'a [f32],
+    pub sfx: &'a [f32],
+    pub files: Option<&'a [f32]>,
+    pub base: i64,
+}
+
 impl Renderer {
     /// Compile (or reuse) an audio program. Returns its key for `render_audio`.
     pub fn audio_program(
@@ -107,8 +114,8 @@ impl Renderer {
     }
 
     /// Queue audio program `key` for global samples `first .. first + count`
-    /// (count ≤ AUDIO_BLOCK). `inputs` = (music, sfx, global index of their first sample),
-    /// bound for the mix pass as `sg_music` / `sg_sfx`.
+    /// (count ≤ AUDIO_BLOCK). Mix inputs share a global sample base and are bound
+    /// as `sg_music`, `sg_sfx` and, for placed audio, `sg_files`.
     ///
     /// Never waits for the GPU: the block is drawn, read back into a pixel pack buffer
     /// and fenced. Collect it with `poll_audio` (never blocks) or `wait_audio` (blocks).
@@ -120,7 +127,7 @@ impl Renderer {
         count: usize,
         sample_rate: u32,
         shot: (f32, f32),
-        inputs: Option<(&[f32], &[f32], i64)>,
+        inputs: Option<MixInputs<'_>>,
     ) -> std::result::Result<AudioTicket, String> {
         let r = self.submit_audio_inner(key, first, count, sample_rate, shot, inputs);
         self.audit("submit_audio");
@@ -134,7 +141,7 @@ impl Renderer {
         count: usize,
         sample_rate: u32,
         shot: (f32, f32),
-        inputs: Option<(&[f32], &[f32], i64)>,
+        inputs: Option<MixInputs<'_>>,
     ) -> std::result::Result<AudioTicket, String> {
         const W: i32 = 1024;
         assert!(count <= AUDIO_BLOCK);
@@ -215,7 +222,21 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE0);
             let mut staging = None;
             let t_upload = std::time::Instant::now();
-            if let Some((music, sfx, base)) = inputs {
+            if let Some(MixInputs {
+                music,
+                sfx,
+                files,
+                base,
+            }) = inputs
+            {
+                // Unit 2 is reserved for random-access audio.
+                let buses = [
+                    ("sg_music", music),
+                    ("sg_sfx", sfx),
+                    ("sg_files", files.unwrap_or(&[])),
+                ];
+                let buses = &buses[..if files.is_some() { 3 } else { 2 }];
+                let unit_for = |i| if i == 2 { 3 } else { i };
                 let rows = (music.len() / 2).max(1).div_ceil(TRACK_WIDTH);
                 if rows > self.max_texture_size {
                     return Err(format!(
@@ -232,9 +253,9 @@ impl Renderer {
                         &mut self.audio_staging,
                         self.persistent,
                         false,
-                        (2 * rows * row) as i32,
+                        (buses.len() * rows * row) as i32,
                     )?;
-                    for (k, data) in [music, sfx].into_iter().enumerate() {
+                    for (k, &(_, data)) in buses.iter().enumerate() {
                         let bytes =
                             std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4);
                         let off = k * rows * row;
@@ -244,19 +265,19 @@ impl Renderer {
                     }
                     // Allocate before binding the unpack buffer: tex_image_2d uses a
                     // null client pointer to reserve storage for the texture.
-                    for unit in 0..self.audio_inputs.len() {
-                        if self.audio_inputs[unit].is_some_and(|(_, r)| r >= rows) {
+                    for (unit, input) in self.audio_inputs[..buses.len()].iter_mut().enumerate() {
+                        if input.is_some_and(|(_, r)| r >= rows) {
                             continue;
                         }
-                        gl.active_texture(glow::TEXTURE0 + unit as u32);
+                        gl.active_texture(glow::TEXTURE0 + unit_for(unit) as u32);
                         let tex = new_track_texture(&gl, rows)?;
-                        if let Some((old, _)) = self.audio_inputs[unit].replace((tex, rows)) {
+                        if let Some((old, _)) = input.replace((tex, rows)) {
                             gl.free_texture(old);
                         }
                     }
                     gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(st.buf));
-                    for (unit, name) in ["sg_music", "sg_sfx"].into_iter().enumerate() {
-                        gl.active_texture(glow::TEXTURE0 + unit as u32);
+                    for (unit, &(name, _)) in buses.iter().enumerate() {
+                        gl.active_texture(glow::TEXTURE0 + unit_for(unit) as u32);
                         let (tex, _) = self.audio_inputs[unit].unwrap();
                         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                         gl.tex_sub_image_2d(
@@ -271,24 +292,21 @@ impl Renderer {
                             glow::PixelUnpackData::BufferOffset((unit * rows * row) as u32),
                         );
                         if let Some(l) = prog.loc(name) {
-                            gl.uniform_1_i32(Some(l), unit as i32);
+                            gl.uniform_1_i32(Some(l), unit_for(unit) as i32);
                         }
                     }
                     gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
                     staging = Some(st);
                 } else {
-                    for (unit, (name, data)) in [("sg_music", music), ("sg_sfx", sfx)]
-                        .into_iter()
-                        .enumerate()
-                    {
+                    for (unit, &(name, data)) in buses.iter().enumerate() {
                         // select the unit first: upload_track binds the new texture to it
-                        gl.active_texture(glow::TEXTURE0 + unit as u32);
+                        gl.active_texture(glow::TEXTURE0 + unit_for(unit) as u32);
                         let tex = upload_track(&gl, data, self.max_texture_size)?;
                         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                         if let Some(l) = prog.loc(name) {
-                            gl.uniform_1_i32(Some(l), unit as i32);
+                            gl.uniform_1_i32(Some(l), unit_for(unit) as i32);
                         }
-                        bindings.input_tex.push(tex);
+                        bindings.input_tex.push((unit_for(unit) as u32, tex));
                     }
                 }
                 if let Some(l) = prog.loc("sg_len") {

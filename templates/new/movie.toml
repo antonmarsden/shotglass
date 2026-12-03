@@ -22,6 +22,7 @@ volume = 0.8
 # read in any sound shader as audio_voice(samp):
 # [audio]
 # voice = "audio/line-01.flac"
+# score = { file = "music/score.flac", at = 12.0, gain = 0.8 }
 
 [[shot]]
 id = "first"

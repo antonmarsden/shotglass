@@ -12,12 +12,14 @@
 //! re-synthesises the chunks it touches.
 
 use crate::anim::GLSL_EASE;
-use crate::gfx::{AUDIO_BLOCK, AudioTicket, AudioTiming, Renderer, ShaderError, TRACK_WIDTH};
+use crate::gfx::{
+    AUDIO_BLOCK, AudioTicket, AudioTiming, MixInputs, Renderer, ShaderError, TRACK_WIDTH,
+};
 use crate::movie::Movie;
 use crate::shader::{Assembled, Builder, Dialect};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 /// Samples per chunk (≈0.68 s at 48 kHz).
@@ -110,7 +112,7 @@ out vec4 shotglass_out;
 /// (silence outside 0 .. `audio_<name>_frames()`). The comment carries the file's
 /// hash, so an edited file gets new programs and so new cache keys.
 pub fn audio_header(m: &Movie) -> String {
-    if m.audio.is_empty() {
+    if m.audio.iter().all(|a| a.at.is_some()) {
         return String::new();
     }
     // All files are packed into one texture; each has its start and length.
@@ -124,7 +126,7 @@ vec2 sg_audio_fetch(int start, int frames, int samp) {{
 ",
         w = TRACK_WIDTH
     );
-    for a in &m.audio {
+    for a in m.audio.iter().filter(|a| a.at.is_none()) {
         let n = &a.name;
         let hash = a.pcm.as_ref().map_or("", |p| p.hash.as_str());
         s += &format!(
@@ -175,6 +177,7 @@ pub fn unused_audio(m: &Movie) -> Option<Vec<String>> {
     Some(
         m.audio
             .iter()
+            .filter(|a| a.at.is_none())
             .filter(|a| {
                 !words.contains(&format!("audio_{}", a.name))
                     && !words.contains(&format!("audio_{}_frames", a.name))
@@ -222,12 +225,61 @@ pub fn shot_sound_source(d: Dialect, m: &Movie, cues: &str, i: usize) -> anyhow:
         .build())
 }
 
+pub const UNREAD_FILES_WARNING: &str =
+    "[audio] placed tracks are silent because the custom mix never reads files(samp)";
+
+const FILES_HELPER: &str =
+    "uniform sampler2D sg_files;\nvec2 files(int samp) { return sg_fetch(sg_files, samp); }\n";
+
+/// Like the unused random-access check, inspect the assembled source so calls
+/// through includes count. Skip the generated declaration and comments.
+pub fn unread_files_bus(m: &Movie) -> bool {
+    let Some(path) = m
+        .mix
+        .as_ref()
+        .filter(|_| m.audio.iter().any(|a| a.at.is_some()))
+    else {
+        return false;
+    };
+    let Ok(source) = mix_source(Dialect::BASELINE, m, &m.cue_defines(), path) else {
+        return false;
+    };
+    let text = source.text.replacen(FILES_HELPER, "", 1);
+    let mut code = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find('/') {
+        code.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.split_once('\n').map_or("", |(_, tail)| tail);
+            code.push(' ');
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, tail)| tail);
+            code.push(' ');
+        } else {
+            code.push('/');
+            rest = &rest[1..];
+        }
+    }
+    code.push_str(rest);
+    !code.match_indices("files").any(|(i, word)| {
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        (i == 0 || !ident(code.as_bytes()[i - 1]))
+            && code[i + word.len()..].trim_start().starts_with('(')
+    })
+}
+
 /// The final mix shader (`mainMix`, reading `music()` and `sfx()`).
 pub fn mix_source(d: Dialect, m: &Movie, cues: &str, path: &Path) -> anyhow::Result<Assembled> {
+    let files = if m.audio.iter().any(|a| a.at.is_some()) {
+        FILES_HELPER
+    } else {
+        ""
+    };
     Ok(
         Builder::new(
             d,
-            &format!("{COMMON}{GLSL_EASE}{}{cues}{}", audio_header(m), mix_helpers()),
+            &format!("{COMMON}{GLSL_EASE}{}{cues}{}{files}", audio_header(m), mix_helpers()),
             &m.root,
         )
             .libraries(&m.libraries)
@@ -294,7 +346,75 @@ struct Plan {
     /// circularly (sample x is sample x mod total), so an echo rings over the seam.
     wrap: bool,
     sfx_key: u64,
+    files: Option<FilesBus>,
     out_key: u64,
+}
+
+struct PlacedFile {
+    source: crate::audiofile::Streamed,
+    first: usize,
+    gain: f32,
+}
+
+struct FilesBus {
+    tracks: Arc<Vec<PlacedFile>>,
+    key: u64,
+}
+
+type PendingFiles = ((u64, usize), mpsc::Receiver<Result<Vec<f32>, String>>);
+
+fn placed_start(at: f64, rate: u32, total: usize, wrap: bool) -> usize {
+    let rate_f64 = f64::from(rate);
+    let samples = (at * rate_f64).round();
+    if !wrap || total == 0 {
+        return samples as usize;
+    }
+    if samples < (1u64 << 53) as f64 {
+        return (samples as u64 % total as u64) as usize;
+    }
+    // Reduce integral seconds before multiplying by rate. The modulus here is
+    // an integer, so a fractional-second film period cannot amplify rounding error.
+    let seconds = at.trunc().rem_euclid(total as f64) as u128;
+    let fraction = (at.fract() * rate_f64).round() as u128;
+    ((seconds * u128::from(rate) + fraction) % total as u128) as usize
+}
+
+fn render_files(
+    tracks: &[PlacedFile],
+    lo: usize,
+    hi: usize,
+    rate: u32,
+    total: usize,
+    wrap: bool,
+) -> Result<Vec<f32>, String> {
+    let mut mixed = vec![0.0; (hi - lo) * 2];
+    for track in tracks {
+        let first = track.first;
+        let frames = track.source.frames_at(rate).min(total as u64) as usize;
+        let end = first.saturating_add(frames);
+        let head = (first, end.min(total), 0);
+        let tail = (
+            0,
+            if wrap { end.saturating_sub(total) } else { 0 },
+            total.saturating_sub(first),
+        );
+        for (a, b, offset) in [head, tail] {
+            let start = lo.max(a);
+            let end = hi.min(b);
+            if start >= end {
+                continue;
+            }
+            let src = ((start - a) + offset) as u64..((end - a) + offset) as u64;
+            let samples = track
+                .source
+                .read(rate, src)
+                .map_err(|e| format!("reading streamed audio: {e:#}"))?;
+            for (dst, sample) in mixed[(start - lo) * 2..].iter_mut().zip(samples) {
+                *dst += sample * track.gain;
+            }
+        }
+    }
+    Ok(mixed)
 }
 
 pub struct Soundtrack {
@@ -307,6 +427,7 @@ pub struct Soundtrack {
     music_silence: Option<Chunk>,
     /// The mix's effects bus, reused from block to block (#215).
     mix_scratch: Vec<f32>,
+    pending_files: Option<PendingFiles>,
     /// Names of tracks synthesised since the last call to `take_rendered`.
     rendered: Vec<String>,
     /// Blocks queued on the GPU by `stream`, keyed like `chunks`.
@@ -336,6 +457,7 @@ impl Soundtrack {
             chunks: HashMap::new(),
             music_silence: None,
             mix_scratch: vec![],
+            pending_files: None,
             rendered: vec![],
             in_flight: HashMap::new(),
             stats: StreamStats::default(),
@@ -506,6 +628,33 @@ impl Soundtrack {
             mix.as_ref().map(|t| t.key),
             m.volume
         ));
+        let mut tracks = vec![];
+        for a in m.audio.iter().filter(|a| a.at.is_some()) {
+            let Some(source) = a.stream.clone() else {
+                return Err(vec![ShaderError {
+                    what: format!("[audio] {}", a.name),
+                    messages: vec!["the streamed file wasn't loaded".into()],
+                }]);
+            };
+            tracks.push(PlacedFile {
+                source,
+                first: placed_start(a.at.unwrap(), sr, total, wrap),
+                gain: a.gain,
+            });
+        }
+        let files = (!tracks.is_empty()).then(|| {
+            let parts: Vec<_> = tracks
+                .iter()
+                .map(|a| (a.source.identity(), a.first, a.gain.to_bits()))
+                .collect();
+            FilesBus {
+                tracks: Arc::new(tracks),
+                key: hash(&format!("files {sr} {total} {wrap} {parts:?}")),
+            }
+        });
+        let out_key = files
+            .as_ref()
+            .map_or(out_key, |f| hash(&format!("{out_key} {}", f.key)));
         progs.sort();
         progs.dedup();
         r.retain_audio(&progs);
@@ -520,6 +669,7 @@ impl Soundtrack {
             lookahead,
             wrap,
             sfx_key,
+            files,
             out_key,
         });
         self.forget_stale();
@@ -552,7 +702,7 @@ impl Soundtrack {
             }]
         };
         let mut files = vec![];
-        for a in &m.audio {
+        for a in m.audio.iter().filter(|a| a.at.is_none()) {
             let Some(p) = &a.pcm else {
                 return Err(err(
                     format!("[audio] {}", a.name),
@@ -787,6 +937,7 @@ impl Soundtrack {
             p.movie.duration,
             p.wrap,
         );
+        let has_files = p.files.is_some();
         match mix {
             Some(mix) => {
                 // A mix block can only be queued once its inputs have arrived; until
@@ -805,6 +956,16 @@ impl Soundtrack {
                     let segs = circular_segments(in_lo, in_hi, total);
                     let music = self.segments(&segs, |s, a, b| s.music_range(r, a, b, mode))?;
                     let sfx = self.segments(&segs, |s, a, b| s.sfx_range(r, a, b, mode))?;
+                    let files = if has_files {
+                        let Some(parts) =
+                            self.segments(&segs, |s, a, b| s.files_range(a, b, mode))?
+                        else {
+                            return Ok(None);
+                        };
+                        Some(parts)
+                    } else {
+                        None
+                    };
                     let (Some(music), Some(sfx)) = (music, sfx) else {
                         return Ok(None);
                     };
@@ -812,6 +973,7 @@ impl Soundtrack {
                     if !self.can_submit(mode) {
                         return Ok(None);
                     }
+                    let files = files.map(|parts| self.splice_segments(&segs, &parts));
                     let music = self.splice_segments(&segs, &music);
                     let sfx = self.splice_segments(&segs, &sfx);
                     return self.block(r, key, mode, |r| {
@@ -821,7 +983,12 @@ impl Soundtrack {
                             hi - lo,
                             sr,
                             (0.0, dur),
-                            Some((&music, &sfx, in_lo)),
+                            Some(MixInputs {
+                                music: &music,
+                                sfx: &sfx,
+                                files: files.as_deref(),
+                                base: in_lo,
+                            }),
                         )?;
                         Ok(InFlight::new(t, mix.name, Place::Mix { volume }))
                     });
@@ -831,6 +998,14 @@ impl Soundtrack {
             None => {
                 let music = self.music_range(r, lo, hi, mode)?;
                 let sfx_chunks = self.sfx_range(r, lo, hi, mode)?;
+                let files = if has_files {
+                    let Some(files) = self.files_chunk(c, mode)? else {
+                        return Ok(None);
+                    };
+                    Some(files)
+                } else {
+                    None
+                };
                 let (Some(music), Some(sfx_chunks)) = (music, sfx_chunks) else {
                     return Ok(None);
                 };
@@ -843,12 +1018,79 @@ impl Soundtrack {
                 for (a, b) in o.iter_mut().zip(&sfx) {
                     *a += b;
                 }
+                if let Some(files) = files {
+                    for (dst, src) in o.iter_mut().zip(files.iter()) {
+                        *dst += src;
+                    }
+                }
                 self.mix_scratch = sfx;
                 let d = Arc::new(finish_out(o, volume));
                 self.chunks.insert(key, d.clone());
                 Ok(Some(d))
             }
         }
+    }
+
+    fn files_range(
+        &mut self,
+        lo: usize,
+        hi: usize,
+        mode: &Mode,
+    ) -> Result<Option<Vec<Chunk>>, String> {
+        self.range(lo, hi, |s, c| s.files_chunk(c, mode))
+    }
+
+    fn files_chunk(&mut self, c: usize, mode: &Mode) -> Result<Option<Chunk>, String> {
+        if let Some((key, rx)) = &self.pending_files {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let key = *key;
+                    self.pending_files = None;
+                    if self
+                        .plan
+                        .as_ref()
+                        .and_then(|p| p.files.as_ref())
+                        .is_some_and(|f| f.key == key.0)
+                    {
+                        self.chunks.insert(key, Arc::new(result?));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_files = None;
+                    return Err("streamed audio worker stopped".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let p = self.plan.as_ref().unwrap();
+        let files = p.files.as_ref().unwrap();
+        let key = (files.key, c);
+        if let Some(d) = self.chunks.get(&key) {
+            return Ok(Some(d.clone()));
+        }
+        let (rate, total, wrap) = (p.sr, p.total, p.wrap);
+        let lo = c * self.chunk_size;
+        let hi = (lo + self.chunk_size).min(total);
+        let tracks = files.tracks.clone();
+        let render = move || render_files(&tracks, lo, hi, rate, total, wrap);
+        if matches!(mode, Mode::Blocking) {
+            let chunk = Arc::new(render()?);
+            self.chunks.insert(key, chunk.clone());
+            return Ok(Some(chunk));
+        }
+        if self.pending_files.is_none()
+            && matches!(mode, Mode::Async { deadline, .. } if Instant::now() < *deadline)
+        {
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("shotglass-files".into())
+                .spawn(move || {
+                    let _ = tx.send(render());
+                })
+                .map_err(|e| format!("starting streamed audio worker: {e}"))?;
+            self.pending_files = Some((key, rx));
+        }
+        Ok(None)
     }
 
     /// The music chunks covering global samples lo..hi (None: not all ready).
@@ -1036,6 +1278,7 @@ impl Soundtrack {
             return HashSet::new();
         };
         let mut live: HashSet<u64> = [p.out_key, p.sfx_key].into();
+        live.extend(p.files.iter().map(|f| f.key));
         live.extend(p.music.iter().chain(p.mix.iter()).map(|t| t.key));
         live.extend(p.shots.iter().map(|(_, t)| t.key));
         live
@@ -1173,6 +1416,18 @@ mod tests {
         }
         std::fs::write(d.join("movie.toml"), toml).unwrap();
         assert_eq!(audio_header(&Movie::load(d).unwrap()), "");
+    }
+
+    #[test]
+    fn loop_placement_reduces_large_offsets_before_narrowing() {
+        let at = (1u128 << 100) as f64;
+        let rate = 48000;
+        let total = 32123;
+        let expected = (((1u128 << 100) * u128::from(rate)) % total as u128) as usize;
+        assert_eq!(placed_start(at, rate, total, true), expected);
+        assert_eq!(placed_start(0.749999, rate, 36000, true), 0);
+        assert_eq!(placed_start(0.875, rate, 36000, true), 6000);
+        assert_eq!(placed_start(at, rate, total, false), usize::MAX);
     }
 
     #[test]

@@ -90,6 +90,10 @@ pub fn run(
 
 /// A control command that takes more than one frame (#146).
 enum Op {
+    Reload {
+        req: Request,
+        started: Instant,
+    },
     Wait {
         req: Request,
         started: Instant,
@@ -362,6 +366,56 @@ impl LiveReload {
     }
 }
 
+/// Only one load may read or decode assets at a time. Further requests coalesce
+/// into one fresh load so an older result never replaces a newer edit.
+#[derive(Default)]
+struct MovieLoader {
+    result: Option<Receiver<anyhow::Result<Movie>>>,
+    superseded: bool,
+    /// Keep weak-cached audio snapshots alive until the replacement load finishes.
+    retained: Option<Movie>,
+}
+
+enum LoadOutcome {
+    Retry,
+    Ready(Box<anyhow::Result<Movie>>),
+}
+
+impl MovieLoader {
+    fn request(&mut self, start: impl FnOnce(Sender<anyhow::Result<Movie>>)) {
+        if self.pending() {
+            self.superseded = true;
+            return;
+        }
+        let (tx, rx) = channel();
+        self.result = Some(rx);
+        start(tx);
+    }
+
+    fn pending(&self) -> bool {
+        self.result.is_some()
+    }
+
+    fn poll(&mut self) -> Option<LoadOutcome> {
+        let result = match self.result.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("movie loader stopped"))
+            }
+        };
+        self.result = None;
+        if std::mem::take(&mut self.superseded) {
+            if let Ok(movie) = result {
+                self.retained = Some(movie);
+            }
+            return Some(LoadOutcome::Retry);
+        }
+        self.retained = None;
+        Some(LoadOutcome::Ready(Box::new(result)))
+    }
+}
+
 struct Player {
     path: PathBuf,
     movie: Option<Arc<Movie>>,
@@ -384,6 +438,7 @@ struct Player {
     live_reload: LiveReload,
     rx: Receiver<()>,
     reload_at: Option<Instant>,
+    loader: MovieLoader,
     reloads: u32,
     status: Option<(String, Instant)>,
     tex: Option<(glow::Texture, egui::TextureId)>,
@@ -494,6 +549,7 @@ impl Player {
             live_reload: LiveReload::new(&root, tx, cc.egui_ctx.clone()),
             rx,
             reload_at: None,
+            loader: MovieLoader::default(),
             reloads: 0,
             status: None,
             tex: None,
@@ -551,14 +607,24 @@ impl Player {
             started: Instant::now(),
         };
         p.clock.set_gain(p.volume);
-        p.reload();
+        p.reload(&cc.egui_ctx);
         Ok(p)
     }
 
     // ------------------------------------------------------------ loading
 
-    fn reload(&mut self) {
-        let loaded = Movie::load(&self.path);
+    fn reload(&mut self, ctx: &egui::Context) {
+        let path = self.path.clone();
+        let ctx = ctx.clone();
+        self.loader.request(move |tx| {
+            std::thread::spawn(move || {
+                let _ = tx.send(Movie::load(&path));
+                ctx.request_repaint();
+            });
+        });
+    }
+
+    fn apply_reload(&mut self, loaded: anyhow::Result<Movie>) {
         if let Ok(m) = &loaded {
             self.live_reload.follow_movie(m);
         }
@@ -896,7 +962,7 @@ impl Player {
             self.show_panel = !self.show_panel;
         }
         if k(none, Key::R) {
-            self.reload();
+            self.reload(ctx);
         }
         if k(none, Key::B) {
             self.subframe_preview = !self.subframe_preview;
@@ -2001,6 +2067,9 @@ impl Player {
                 .push(at.elapsed().as_secs_f32() * 1000.0);
             self.scrub_release = None;
         }
+        if self.loader.pending() && self.movie.is_none() {
+            return;
+        }
         loop {
             if let Some(op) = self.op.take() {
                 match self.poll_op(op) {
@@ -2155,12 +2224,9 @@ impl Player {
                 Ok(s)
             }
             Command::Reload => {
-                self.reload();
-                if self.load_error.is_none() && self.shader_errors.is_empty() {
-                    Ok(json!({ "reloads": self.reloads.saturating_sub(1) }))
-                } else {
-                    Err("the reload failed: showing the last working version".into())
-                }
+                self.reload(ctx);
+                self.op = Some(Op::Reload { req, started });
+                return;
             }
             Command::Resize { w, h } => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
@@ -2206,6 +2272,18 @@ impl Player {
     /// Advance a multi-frame command: Some(op) while it continues.
     fn poll_op(&mut self, op: Op) -> Option<Op> {
         match op {
+            Op::Reload { req, started } => {
+                if self.loader.pending() {
+                    return Some(Op::Reload { req, started });
+                }
+                let result = if self.load_error.is_none() && self.shader_errors.is_empty() {
+                    Ok(json!({ "reloads": self.reloads.saturating_sub(1) }))
+                } else {
+                    Err("the reload failed: showing the last working version".into())
+                };
+                self.respond(&req, started, result);
+                None
+            }
             Op::Wait {
                 req,
                 started,
@@ -2386,7 +2464,8 @@ impl Player {
     fn finish_control(&mut self) {
         // A command still running gets its reply: it didn't finish.
         if let Some(op) = self.op.take() {
-            let (Op::Wait { req, started, .. }
+            let (Op::Reload { req, started }
+            | Op::Wait { req, started, .. }
             | Op::Scrub { req, started, .. }
             | Op::Screenshot { req, started, .. }) = op;
             let e = format!("the player quit while `{}` was running", req.command.name());
@@ -2434,7 +2513,12 @@ impl eframe::App for Player {
         }
         if self.reload_at.is_some_and(|t| Instant::now() >= t) {
             self.reload_at = None;
-            self.reload();
+            self.reload(&ctx);
+        }
+        match self.loader.poll() {
+            Some(LoadOutcome::Retry) => self.reload(&ctx),
+            Some(LoadOutcome::Ready(loaded)) => self.apply_reload(*loaded),
+            None => {}
         }
         self.run_control(&ctx);
         self.handle_keys(&ctx);
@@ -2566,6 +2650,18 @@ impl eframe::App for Player {
                     view.left_top() + Vec2::new(10.0, 30.0),
                     egui::Align2::LEFT_TOP,
                     "Live reload is limited. Press R to retry.",
+                    egui::FontId::proportional(13.0),
+                    Color32::from_rgb(255, 205, 120),
+                );
+            }
+            if let Some(m) = &self.movie
+                && m.warnings.iter().any(|w| w == crate::sound::UNREAD_FILES_WARNING)
+            {
+                let y = if self.live_reload.warning.is_some() { 50.0 } else { 30.0 };
+                ui.painter().text(
+                    view.left_top() + Vec2::new(10.0, y),
+                    egui::Align2::LEFT_TOP,
+                    "Placed audio is silent. Add files(samp) to the custom mix.",
                     egui::FontId::proportional(13.0),
                     Color32::from_rgb(255, 205, 120),
                 );
@@ -3010,4 +3106,72 @@ mod tests {
         assert!(up > 0.9, "{up}");
         assert_eq!(next_scale(1.0, 2.0, 33.3), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn movie_loader_coalesces_edits_without_waiting_for_decode() {
+    let mut loader = MovieLoader::default();
+    let mut first = None;
+    loader.request(|tx| first = Some(tx));
+    assert!(loader.pending());
+    assert!(loader.poll().is_none());
+    loader.request(|_| panic!("a second decode started before the first completed"));
+    loader.request(|_| panic!("a third decode started before the first completed"));
+    first
+        .unwrap()
+        .send(Err(anyhow::anyhow!("superseded")))
+        .unwrap();
+    assert!(matches!(loader.poll(), Some(LoadOutcome::Retry)));
+    assert!(!loader.pending());
+
+    loader.request(|tx| tx.send(Err(anyhow::anyhow!("latest"))).unwrap());
+    let Some(LoadOutcome::Ready(result)) = loader.poll() else {
+        panic!("expected the latest result");
+    };
+    assert_eq!(result.unwrap_err().to_string(), "latest");
+    assert!(!loader.pending());
+}
+
+#[cfg(test)]
+#[test]
+fn movie_loader_reuses_placed_snapshots_across_superseded_loads() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    std::fs::write(
+        path.join("clip.wav"),
+        crate::audiofile::wav_bytes(8000, 1, &[0.25; 8]),
+    )?;
+    std::fs::write(path.join("scene.glsl"), "")?;
+    std::fs::write(
+        path.join("movie.toml"),
+        r#"[audio]
+clip = { file = "clip.wav", at = 0 }
+[[shot]]
+id = "a"
+scene = "scene.glsl"
+duration = 1
+"#,
+    )?;
+    let identity = |m: &Movie| m.audio[0].stream.as_ref().unwrap().identity();
+    let movie = Movie::load(path)?;
+    let original = identity(&movie);
+    let mut loader = MovieLoader::default();
+    loader.request(|tx| tx.send(Ok(movie)).unwrap());
+    for _ in 0..2 {
+        loader.request(|_| panic!("a replacement load started early"));
+        assert!(matches!(loader.poll(), Some(LoadOutcome::Retry)));
+        assert_eq!(identity(loader.retained.as_ref().unwrap()), original);
+        loader.request(|tx| {
+            let replacement = Movie::load(path).unwrap();
+            assert_eq!(identity(&replacement), original);
+            tx.send(Ok(replacement)).unwrap();
+        });
+    }
+    let Some(LoadOutcome::Ready(result)) = loader.poll() else {
+        panic!("expected the replacement movie");
+    };
+    assert_eq!(identity(&(*result)?), original);
+    assert!(loader.retained.is_none());
+    Ok(())
 }

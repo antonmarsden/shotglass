@@ -634,3 +634,11 @@ fn demo_soundtrack() {
     }
     golden_sound("big-shadow", &root().join("movies").join("big-shadow"));
 }
+
+#[test]
+fn placed_soundtrack() {
+    if skip() {
+        return;
+    }
+    golden_sound("placed", &root().join("tests").join("films").join("placed"));
+}

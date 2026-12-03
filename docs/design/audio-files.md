@@ -1,6 +1,6 @@
 # Design: audio files for sound shaders (#32, first slice)
 
-Status: **implemented** (this slice). Builds on the GLSL soundtrack (`sound.rs`) and follows
+Status: **implemented**. The first section covers random access. See Placed files (#199) below for timeline playback. Builds on the GLSL soundtrack (`sound.rs`) and follows
 the `[textures]` pattern of [ichannel.md](ichannel.md). Clip audio from video (#75) and voices
 (#34) are later slices; see the end.
 
@@ -24,8 +24,8 @@ voice = "audio/line-01.flac"       # or { file = "audio/line-01.flac" }
 - Paths are film-relative and pass `library::check_rel_path`. `<lib/…>` is refused for now
   ("not supported yet"): the table form leaves room for `{ file = "<pack/…>" }` once asset
   packs (#32's storage part) exist, with sha256 in `shotglass.lock` like libraries.
-- The table form takes only `file` today. Later keys (`gain`, `channels = "left"`,
-  `rate` overrides) can be added without breaking films.
+- The random-access table takes only `file`. The table with `at` and optional
+  `gain` is described under Placed files below.
 - Nothing goes in `shotglass.toml`: the engine contract version is the only project-level
   part. Films with `[audio]` need `shotglass = "0.1.13"` (`contract_warning`).
 - Up to 256 files per film (`audiofile::MAX_FILES`). They are packed into one texture (one
@@ -164,9 +164,7 @@ longer than the period is fine; only the part the shaders read is heard.
   refused edit keeps the old texture.
 - Chunk caching and eviction are unchanged: chunks of tracks that read a file are cached
   like any other track's.
-- Long material (a feature-length score) would want streaming decode into a ring of
-  textures instead of one texture holding every file. That is a later slice, and the contract
-  (`audio_<name>(samp)`) doesn't change.
+- Long material can use timeline placement and the files bus described below.
 
 ## Live reload and broken files
 
@@ -190,3 +188,28 @@ plays an old take is worse than an error in the status bar.
   (a new source kind in the table form) through exactly this contract.
 - **Asset packs:** `{ file = "<pack/…>" }` once packs are fetched and locked like libraries.
 - **Web player (#2):** decoding is pure Rust (Opus aside), and the GLSL is WebGL 2-compatible.
+
+## Placed files (#199)
+
+`{ file = "score.flac", at = 12.0, gain = 0.8 }` selects the CPU path.
+`Movie::load` validates the source and creates an anonymous, seekable stereo
+PCM snapshot. Decode advances once in source order with bounded working memory.
+This retains the complete codec state for MP3, Vorbis and Opus and preserves the
+exact samples from a sequential whole-file decode. The cost is initial decode
+time and temporary disk use proportional to source duration. A weak cache
+reuses live snapshots by path and file stamp. Rejected edits leave the accepted
+movie's snapshot available. The player runs `Movie::load` on a worker and applies
+the result on the UI thread. Edits arriving during a load coalesce into a fresh
+load before the player adopts a result.
+
+The soundtrack reads the input range spanned by the resampler's taps, derives
+its phase from the absolute output index, and caches the summed files chunks.
+Playback queues a bounded CPU job and polls it on the synthesis side.
+Blocking rendering computes identical chunks directly. Volume and clipping
+remain at final output. In a loop, a file can cross the seam once and the mix
+uses circular bus segments, as it does for music and shot audio.
+
+Only the custom mix receives the files bus, on texture unit 3. Unit 2 still
+holds the random-access pack. Without a mix the CPU adds the files bus after
+music and shot sounds. Films without placed files keep their shader headers
+and two-input mix upload.

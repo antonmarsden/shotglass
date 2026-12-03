@@ -159,7 +159,7 @@ struct MovieFile {
     audio: BTreeMap<String, toml::Value>,
 }
 
-/// An `[audio]` entry (#32): a file sound shaders and the mix read by sample index.
+/// A random-access or timeline-placed `[audio]` entry.
 #[derive(Clone, Debug)]
 pub struct AudioFile {
     pub name: String,
@@ -168,6 +168,10 @@ pub struct AudioFile {
     pub path: PathBuf,
     /// The decoded file; filled by `load` (None after a bare `parse`).
     pub pcm: Option<crate::audiofile::Pcm>,
+    /// A placed file starts at this many seconds on the soundtrack clock.
+    pub at: Option<f64>,
+    pub gain: f32,
+    pub stream: Option<crate::audiofile::Streamed>,
 }
 
 /// The most sub-frames a film or shot may ask for.
@@ -1728,6 +1732,10 @@ impl Movie {
     /// `audiofile::MAX_FRAMES` in all.
     fn load_audio(&mut self) -> Result<()> {
         self.load_audio_files()?;
+        if crate::sound::unread_files_bus(self) {
+            self.warnings
+                .push(crate::sound::UNREAD_FILES_WARNING.into());
+        }
         for name in crate::sound::unused_audio(self).unwrap_or_default() {
             self.warnings.push(format!(
                 "[audio] {name} isn't read by any sound shader (call audio_{name}(samp) in \
@@ -1740,6 +1748,13 @@ impl Movie {
     fn load_audio_files(&mut self) -> Result<()> {
         let mut total = 0usize;
         for a in &mut self.audio {
+            if a.at.is_some() {
+                a.stream = Some(
+                    crate::audiofile::Streamed::load(&a.path)
+                        .with_context(|| format!("[audio] {} (\"{}\")", a.name, a.rel))?,
+                );
+                continue;
+            }
             let pcm = crate::audiofile::load(&a.path)
                 .with_context(|| format!("[audio] {} (\"{}\")", a.name, a.rel))?;
             total += pcm.frames();
@@ -2973,7 +2988,9 @@ impl Movie {
     }
 
     pub fn has_sound(&self) -> bool {
-        self.music.is_some() || self.shots.iter().any(|s| s.sound.is_some())
+        self.music.is_some()
+            || self.shots.iter().any(|s| s.sound.is_some())
+            || self.audio.iter().any(|a| a.at.is_some())
     }
 
     /// Where a shot's sound plays: (from, to) in movie seconds.
@@ -3258,24 +3275,47 @@ fn uniform_name_error(name: &str) -> Option<String> {
 /// `[audio]` (#32): names are GLSL identifiers (they become `audio_<name>`), values a
 /// film-relative path or `{ file = "…" }`.
 fn parse_audio(t: &BTreeMap<String, toml::Value>, root: &Path) -> Result<Vec<AudioFile>> {
-    if t.len() > crate::audiofile::MAX_FILES {
-        bail!(
-            "[audio]: {} files, at most {} (combine them into fewer files)",
-            t.len(),
-            crate::audiofile::MAX_FILES
-        );
-    }
     let mut v = vec![];
     for (name, val) in t {
         let what = format!("[audio] {name}");
         if !is_ident(name) {
             bail!("{what}: the name must be a GLSL identifier (it becomes audio_{name}())");
         }
+        let mut at = None;
+        let mut gain = 1.0;
         let file = match val {
             toml::Value::String(s) => s.clone(),
             toml::Value::Table(t) => {
-                if let Some(k) = t.keys().find(|k| *k != "file") {
-                    bail!("{what}: unknown key \"{k}\" (only `file`)");
+                if let Some(k) = t
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "file" | "at" | "gain"))
+                {
+                    bail!("{what}: unknown key \"{k}\"");
+                }
+                let number = |key: &str, value: &toml::Value| -> Result<f64> {
+                    value
+                        .as_float()
+                        .or_else(|| value.as_integer().map(|n| n as f64))
+                        .filter(|n| n.is_finite())
+                        .with_context(|| format!("{what}: {key} must be a finite number"))
+                };
+                if let Some(value) = t.get("at") {
+                    let seconds = number("at", value)?;
+                    if seconds < 0.0 {
+                        bail!("{what}: at must be non-negative");
+                    }
+                    at = Some(seconds);
+                }
+                if let Some(value) = t.get("gain") {
+                    if at.is_none() {
+                        bail!(
+                            "{what}: unknown key \"gain\" for a random-access file (gain needs at)"
+                        );
+                    }
+                    gain = number("gain", value)? as f32;
+                    if !gain.is_finite() {
+                        bail!("{what}: gain must fit in a finite f32");
+                    }
                 }
                 match t.get("file") {
                     Some(toml::Value::String(s)) => s.clone(),
@@ -3290,8 +3330,10 @@ fn parse_audio(t: &BTreeMap<String, toml::Value>, root: &Path) -> Result<Vec<Aud
             );
         }
         library::check_rel_path(&file).map_err(|e| anyhow!("{what}: {e}"))?;
-        if let Some(base) = name.strip_suffix("_frames")
-            && t.contains_key(base)
+        if at.is_none()
+            && let Some(base) = name.strip_suffix("_frames")
+            && t.get(base)
+                .is_some_and(|val| val.as_table().is_none_or(|t| !t.contains_key("at")))
         {
             bail!(
                 "{what}: audio_{name}() would be confused with audio_{base}_frames(); rename \
@@ -3303,7 +3345,18 @@ fn parse_audio(t: &BTreeMap<String, toml::Value>, root: &Path) -> Result<Vec<Aud
             path: root.join(&file),
             rel: file,
             pcm: None,
+            at,
+            gain,
+            stream: None,
         });
+    }
+    let packed = v.iter().filter(|a| a.at.is_none()).count();
+    if packed > crate::audiofile::MAX_FILES {
+        bail!(
+            "[audio]: {} files, at most {} (combine them into fewer files)",
+            packed,
+            crate::audiofile::MAX_FILES
+        );
     }
     Ok(v)
 }
