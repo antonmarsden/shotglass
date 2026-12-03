@@ -445,6 +445,8 @@ pub struct Soundtrack {
     /// A staged chunk stopped early in this `stream` pass: later chunks wait, or they
     /// would move the fold past it and throw its work away.
     fold_held: bool,
+    /// RAM for the stages' checkpoints (`STAGE_CHECKPOINT_BUDGET`; tests lower it).
+    stage_budget: usize,
 }
 
 impl Default for Soundtrack {
@@ -474,6 +476,7 @@ impl Soundtrack {
             resampled: HashMap::new(),
             fold: None,
             fold_held: false,
+            stage_budget: STAGE_CHECKPOINT_BUDGET,
         }
     }
 
@@ -667,7 +670,9 @@ impl Soundtrack {
         let out_key = files
             .as_ref()
             .map_or(out_key, |f| hash(&format!("{out_key} {}", f.key)));
-        let pre_key = out_key;
+        // Raw (the stages' input) and finished (volume, clamp) audio never share a key,
+        // queued blocks included, so adding or removing a stage can't reuse the other.
+        let pre_key = hash(&format!("pre {out_key}"));
         let stages = (!m.stages.is_empty())
             .then(|| StageChain::new(m, sr, total, wrap))
             .transpose()
@@ -683,7 +688,7 @@ impl Soundtrack {
             .map_or(out_key, |c| hash(&format!("stages {pre_key} {}", c.key)));
         if let Some(chain) = &stages {
             if self.fold.as_ref().is_none_or(|f| f.key != out_key) {
-                let fold = Fold::new(chain, out_key, sr).map_err(|e| {
+                let fold = Fold::new(chain, out_key, sr, self.stage_budget).map_err(|e| {
                     vec![ShaderError {
                         what: "[[sound.stage]]".into(),
                         messages: vec![e],
@@ -819,6 +824,24 @@ impl Soundtrack {
         self.stats.cpu_ms = (total - self.stats.collect_ms - self.stats.submit_ms).max(0.0);
         self.stats.gl = r.audio_timing;
         Ok(done)
+    }
+
+    /// Bytes of memory the stages' checkpoints may take (#200; tests lower it).
+    pub fn set_stage_checkpoint_budget(&mut self, bytes: usize) {
+        self.stage_budget = bytes;
+        if let Some(f) = &mut self.fold {
+            f.budget = bytes;
+        }
+    }
+
+    /// Bytes the stages' checkpoints hold now.
+    pub fn stage_checkpoint_bytes(&self) -> usize {
+        self.fold.as_ref().map_or(0, |f| f.checkpoint_bytes)
+    }
+
+    /// Blocks the sound stages' fold has run (#200).
+    pub fn stage_blocks(&self) -> usize {
+        self.fold.as_ref().map_or(0, |f| f.blocks)
     }
 
     /// Times the sound stages' fold went back to a checkpoint or the start (#200).
@@ -1533,14 +1556,21 @@ struct Fold {
     /// States at block boundaries; the seam's is never thinned out.
     checkpoints: std::collections::BTreeMap<u64, Vec<crate::stage::Snapshot>>,
     checkpoint_bytes: usize,
+    /// The most bytes checkpoints may take.
+    budget: usize,
     /// Times the fold went back (restored a checkpoint or started over): seeks only.
     restarts: usize,
+    /// Blocks run so far (each through every stage).
+    blocks: usize,
+    /// False after a block failed: some stages may have stepped and others not, so the
+    /// next run starts from a checkpoint (or the start), never from here.
+    valid: bool,
     input: Vec<f32>,
     output: Vec<f32>,
 }
 
 impl Fold {
-    fn new(chain: &StageChain, key: u64, sr: u32) -> Result<Fold, String> {
+    fn new(chain: &StageChain, key: u64, sr: u32, budget: usize) -> Result<Fold, String> {
         let mut inst = vec![];
         for s in &chain.stages {
             inst.push(
@@ -1555,7 +1585,10 @@ impl Fold {
             carry_start: 0,
             checkpoints: Default::default(),
             checkpoint_bytes: 0,
+            budget,
             restarts: 0,
+            blocks: 0,
+            valid: true,
             input: vec![],
             output: vec![],
         })
@@ -1564,12 +1597,12 @@ impl Fold {
     /// Move to the best starting point for output from `lo`: here if the fold can go on
     /// from where it is, else the nearest checkpoint at or before `lo`, else the start.
     fn seek(&mut self, lo: u64) -> Result<(), String> {
-        if self.carry_start <= lo && lo <= self.at {
+        if self.valid && self.carry_start <= lo && lo <= self.at {
             return Ok(());
         }
         let cp = self.checkpoints.range(..=lo).next_back().map(|(k, _)| *k);
         let from = cp.unwrap_or(0);
-        if self.at <= lo && self.at >= from {
+        if self.valid && self.at <= lo && self.at >= from {
             self.carry.clear();
             self.carry_start = self.at;
             return Ok(());
@@ -1584,6 +1617,7 @@ impl Fold {
         self.at = from;
         self.carry.clear();
         self.carry_start = from;
+        self.valid = true;
         Ok(())
     }
 
@@ -1612,35 +1646,42 @@ impl Fold {
                 .map_err(|e| format!("{e:#}"))?;
         }
         self.carry.extend_from_slice(&self.output);
+        self.blocks += 1;
         self.at = v + n as u64;
         let boundary = v / STAGE_CHECKPOINT_EVERY != self.at / STAGE_CHECKPOINT_EVERY;
         if (boundary || Some(self.at) == chain.wrap) && !self.checkpoints.contains_key(&self.at) {
-            let snaps: Vec<_> = self.inst.iter_mut().map(|i| i.snapshot()).collect();
-            self.checkpoint_bytes += snaps.iter().map(|s| s.bytes()).sum::<usize>();
-            self.checkpoints.insert(self.at, snaps);
-            self.thin(chain);
+            // Sized before copying: a checkpoint that can't fit (with the seam's) is
+            // skipped; a seek then runs from an earlier one, still exact.
+            let need = self.inst.iter().map(|i| i.state_bytes()).sum();
+            if self.make_room(chain, need) {
+                let snaps: Vec<_> = self.inst.iter_mut().map(|i| i.snapshot()).collect();
+                self.checkpoint_bytes += need;
+                self.checkpoints.insert(self.at, snaps);
+            }
         }
         Ok(())
     }
 
-    /// Keep checkpoints under budget: drop the one far from the fold whose position is
-    /// least round (distance / 2^trailing zeros of its interval number), never the seam.
-    fn thin(&mut self, chain: &StageChain) {
-        while self.checkpoint_bytes > STAGE_CHECKPOINT_BUDGET && self.checkpoints.len() > 1 {
+    /// Make room for a checkpoint of `need` bytes under the budget: drop the one far
+    /// from the fold whose position is least round (distance / 2^trailing zeros of its
+    /// interval number), never the seam. False if it can't fit even so.
+    fn make_room(&mut self, chain: &StageChain, need: usize) -> bool {
+        while self.checkpoint_bytes + need > self.budget {
             let at = self.at;
             let victim = self
                 .checkpoints
                 .keys()
-                .filter(|&&k| Some(k) != chain.wrap && k != at)
+                .filter(|&&k| Some(k) != chain.wrap)
                 .max_by_key(|&&k| {
                     let n = (k / STAGE_CHECKPOINT_EVERY).max(1);
                     (k.abs_diff(at) >> n.trailing_zeros().min(40), k)
                 })
                 .copied();
-            let Some(k) = victim else { break };
+            let Some(k) = victim else { return false };
             let s = self.checkpoints.remove(&k).unwrap();
             self.checkpoint_bytes -= s.iter().map(|s| s.bytes()).sum::<usize>();
         }
+        true
     }
 }
 
@@ -1689,7 +1730,10 @@ impl Soundtrack {
                 self.fold_held = true;
                 Ok(None)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                fold.valid = false;
+                Err(e)
+            }
         };
         self.fold = Some(fold);
         out
@@ -1708,8 +1752,13 @@ impl Soundtrack {
         hi_v: u64,
     ) -> Result<bool, String> {
         fold.seek(lo_v)?;
-        let mut steps = 0usize;
         while fold.at < hi_v {
+            // Streaming: no block starts after the deadline (each runs every stage).
+            if let Mode::Async { deadline, .. } = mode
+                && Instant::now() > *deadline
+            {
+                return Ok(false);
+            }
             let end = chain.block_end(fold.at).min(chain.end());
             let a = chain.real(fold.at) as usize;
             let b = a + (end - fold.at) as usize;
@@ -1727,13 +1776,6 @@ impl Soundtrack {
                 let drop = ((lo_v.min(fold.at) - fold.carry_start) * 2) as usize;
                 fold.carry.drain(..drop);
                 fold.carry_start = lo_v.min(fold.at);
-            }
-            steps += 1;
-            if let Mode::Async { deadline, .. } = mode
-                && steps.is_multiple_of(64)
-                && Instant::now() > *deadline
-            {
-                return Ok(false);
             }
         }
         Ok(true)

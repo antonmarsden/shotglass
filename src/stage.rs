@@ -36,7 +36,7 @@ pub const MAX_MEMORY: usize = 16 << 20;
 /// with an error instead of hanging the player. A FAUST reverb + compressor block needs
 /// well under 1% of this.
 #[cfg_attr(not(feature = "sound-stages"), allow(dead_code))]
-pub const FUEL_PER_BLOCK: u64 = 200_000_000;
+pub const FUEL_PER_BLOCK: u64 = 50_000_000;
 
 /// The maths a module may import: (name without the leading `_`, arity, f64?).
 #[cfg_attr(not(feature = "sound-stages"), allow(dead_code))]
@@ -268,6 +268,9 @@ mod stub {
         pub fn reset(&mut self) {
             match *self {}
         }
+        pub fn state_bytes(&self) -> usize {
+            match *self {}
+        }
         pub fn snapshot(&mut self) -> Snapshot {
             match *self {}
         }
@@ -319,11 +322,77 @@ mod imp {
         format!("({}) -> ({})", n(params), n(results))
     }
 
+    /// Refuse state a checkpoint can't hold. Checkpoints copy linear memory and
+    /// exported mutable globals; so a module may not keep a mutable global private, or
+    /// change tables or drop segments at run time (both are hidden state).
+    fn check_restorable(wasm: &[u8]) -> Result<()> {
+        use wasmparser::{Operator, Parser, Payload};
+        let mut mutable = vec![];
+        let mut exported = std::collections::HashSet::new();
+        let mut imported_globals = 0u32;
+        for payload in Parser::new(0).parse_all(wasm) {
+            match payload? {
+                Payload::ImportSection(r) => {
+                    for imp in r.into_imports() {
+                        if matches!(imp?.ty, wasmparser::TypeRef::Global(_)) {
+                            imported_globals += 1;
+                        }
+                    }
+                }
+                Payload::GlobalSection(r) => {
+                    for (i, g) in r.into_iter().enumerate() {
+                        if g?.ty.mutable {
+                            mutable.push(imported_globals + i as u32);
+                        }
+                    }
+                }
+                Payload::ExportSection(r) => {
+                    for e in r {
+                        let e = e?;
+                        if e.kind == wasmparser::ExternalKind::Global {
+                            exported.insert(e.index);
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    let mut ops = body.get_operators_reader()?;
+                    while !ops.eof() {
+                        let what = match ops.read()? {
+                            Operator::TableSet { .. } => "table.set",
+                            Operator::TableGrow { .. } => "table.grow",
+                            Operator::TableFill { .. } => "table.fill",
+                            Operator::TableCopy { .. } => "table.copy",
+                            Operator::TableInit { .. } => "table.init",
+                            Operator::ElemDrop { .. } => "elem.drop",
+                            Operator::DataDrop { .. } => "data.drop",
+                            _ => continue,
+                        };
+                        bail!(
+                            "uses {what}: a stage's state must live in its memory and \
+                             exported globals (what checkpoints copy), not in tables or \
+                             segments"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(g) = mutable.iter().find(|g| !exported.contains(g)) {
+            bail!(
+                "has a private mutable global (global {g}): checkpoints can't copy it, so \
+                 a seek could sound different; export it (Rust: \
+                 -C link-arg=--export=__stack_pointer) or keep the state in memory"
+            );
+        }
+        Ok(())
+    }
+
     impl Module {
         /// Compile and check the module against the ABI (exports, imports, stereo).
         pub fn load(wasm: &[u8], meta: Meta) -> Result<Module> {
             let module = wasmtime::Module::new(engine(), wasm)
                 .map_err(|e| anyhow!("not a WebAssembly module the engine can compile: {e:#}"))?;
+            check_restorable(wasm)?;
             if (meta.inputs, meta.outputs) != (2, 2) {
                 bail!(
                     "has {} inputs and {} outputs; a stage is stereo in, stereo out (2 and 2)",
@@ -643,6 +712,11 @@ mod imp {
             self.start = s;
         }
 
+        /// What a snapshot of this instance takes, without making one.
+        pub fn state_bytes(&self) -> usize {
+            self.memory.data_size(&self.store)
+        }
+
         pub fn snapshot(&mut self) -> Snapshot {
             Snapshot {
                 mem: self.memory.data(&self.store).to_vec(),
@@ -731,20 +805,30 @@ mod tests {
             .unwrap()
         }
 
+        /// The checked-in test modules are their WAT (`SHOTGLASS_BLESS=1` rebuilds them).
         #[test]
-        fn the_checked_in_module_is_its_wat() {
-            let built = wat::parse_str(ECHO_WAT).unwrap();
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/films/stages/fx/echo.wasm");
-            if std::env::var_os("SHOTGLASS_BLESS").is_some() {
-                std::fs::write(&path, &built).unwrap();
+        fn the_checked_in_modules_are_their_wat() {
+            let dir =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/films/stages/fx");
+            for name in ["echo", "counter", "trap"] {
+                let wat = std::fs::read_to_string(dir.join(format!("{name}.wat"))).unwrap();
+                let built = wat::parse_str(&wat).unwrap();
+                let path = dir.join(format!("{name}.wasm"));
+                if std::env::var_os("SHOTGLASS_BLESS").is_some() {
+                    std::fs::write(&path, &built).unwrap();
+                }
+                let file = std::fs::read(&path).unwrap_or_default();
+                assert!(
+                    built == file,
+                    "tests/films/stages/fx/{name}.wasm is stale: rebuild it from {name}.wat                      (SHOTGLASS_BLESS=1 cargo test the_checked_in_modules) and re-bless                      the stages golden if it's the echo"
+                );
+                let meta = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
+                Instance::new(
+                    &Module::load(&built, Meta::parse(&meta).unwrap()).unwrap(),
+                    48000,
+                )
+                .unwrap();
             }
-            let file = std::fs::read(&path).unwrap_or_default();
-            assert!(
-                built == file,
-                "tests/films/stages/fx/echo.wasm is stale: rebuild it from echo.wat \
-                 (wat::parse_str) and re-bless the stages golden"
-            );
         }
 
         fn run(inst: &mut Instance, input: &[f32]) -> Vec<f32> {
@@ -849,6 +933,60 @@ mod tests {
             .unwrap();
             let e = format!("{:#}", Instance::new(&m, 48000).err().unwrap());
             assert!(e.contains("trial block") && e.contains("fuel"), "{e}");
+        }
+
+        /// State checkpoints can't restore is refused at load (and `restore` covers
+        /// what is allowed: exported mutable globals).
+        #[test]
+        fn hidden_state_is_refused_and_exported_globals_are_restored() {
+            let meta = Meta::parse(r#"{"size":0,"inputs":2,"outputs":2}"#).unwrap();
+            let abi = r#"
+                (memory (export "memory") 1)
+                (func (export "init") (param i32 i32))
+                (func (export "setParamValue") (param i32 i32 f32))
+                (func (export "getNumInputs") (param i32) (result i32) i32.const 2)
+                (func (export "getNumOutputs") (param i32) (result i32) i32.const 2)"#;
+            // A counter in a global, written to both outputs: state that a checkpoint
+            // must cover.
+            let counter = |export: &str| {
+                format!(
+                    r#"(module {abi}
+                    (global $n {export} (mut f32) (f32.const 0))
+                    (func (export "compute") (param i32 i32 i32 i32)
+                      (global.set $n (f32.add (global.get $n) (f32.const 1)))
+                      (f32.store (i32.load (local.get 3)) (global.get $n))
+                      (f32.store (i32.load offset=4 (local.get 3)) (global.get $n))))"#
+                )
+            };
+            let load = |w: &str| Module::load(&wat::parse_str(w).unwrap(), meta.clone());
+            let e = load(&counter("")).unwrap_err().to_string();
+            assert!(e.contains("private mutable global"), "{e}");
+            let m = load(&counter(r#"(export "n")"#)).unwrap();
+            let mut i = Instance::new(&m, 48000).unwrap();
+            let x = [0.0; 2];
+            let mut o = [0.0; 2];
+            i.process(&x, &mut o).unwrap();
+            let snap = i.snapshot();
+            i.process(&x, &mut o).unwrap();
+            assert_eq!(o[0], 2.0, "the trial block didn't leave state behind");
+            i.restore(&snap).unwrap();
+            i.process(&x, &mut o).unwrap();
+            assert_eq!(o[0], 2.0, "a restore brings the global back");
+            i.reset();
+            i.process(&x, &mut o).unwrap();
+            assert_eq!(o[0], 1.0, "a reset too");
+            for op in [
+                "(table.set $t (i32.const 0) (ref.null func))",
+                "(drop (table.grow $t (ref.null func) (i32.const 1)))",
+                "(data.drop $d)",
+            ] {
+                let w = format!(
+                    r#"(module {abi} (table $t 1 funcref) (data $d "x")
+                    (func (export "compute") (param i32 i32 i32 i32) {op}))"#
+                );
+                let e = load(&w).unwrap_err().to_string();
+                assert!(e.contains("tables or segments"), "{op}: {e}");
+            }
         }
 
         #[test]

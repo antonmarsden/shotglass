@@ -97,7 +97,10 @@ reset = ["CUE_ACT2_START", 30]          # optional: back to its start state here
 - **Loop films:** stages run one warm-up period before the first play, like
   `loop = "warm"` buffers, so a reverb tail rings over the seam into the first play too.
 - A module may only import maths functions (`sinf`, `expf`, `powf`, …) and has 16 MiB
-  of memory. One that runs away (an endless loop) or breaks the interface refuses the
+  of memory. Its state must be in its memory (grown only in `init`) or in exported
+  globals, so checkpoints can copy it: a private mutable global, or changing tables or
+  dropping segments, is refused (FAUST modules are fine; for Rust, export
+  `__stack_pointer`). One that runs away (an endless loop) or breaks the interface refuses the
   edit, and the previous soundtrack keeps playing.
 - Stages need the `sound-stages` feature (on by default; it brings wasmtime).
 

@@ -385,8 +385,16 @@ const CHECKS: &[Check] = &[
         run: sound_placed_files,
     },
     Check {
-        name: "sound stages: same samples whatever the chunk size, seek order or streaming; resets cut exactly",
+        name: "sound stages: same samples whatever the chunk size, seek order, checkpoint budget or streaming; resets cut exactly",
         run: sound_stages,
+    },
+    Check {
+        name: "sound stages: live reload adding and removing the last stage equals a fresh soundtrack",
+        run: sound_stages_reload,
+    },
+    Check {
+        name: "sound stages: a failed block leaves the fold safe to retry; an expired deadline starts no block",
+        run: sound_stages_failure,
     },
     Check {
         name: "sound stages: a loop film's fold is warm over the seam (= an unlooped second period)",

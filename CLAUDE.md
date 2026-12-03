@@ -338,8 +338,15 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
   stage's state at a sample is its `init` state stepped from 0 (resets restore that
   state), so chunk size, seeks (restore the nearest checkpoint, else from 0) and
   streaming give the same bits. Loop films fold over virtual samples 0..2·total (a warm
-  period first; the seam checkpoint is never thinned). While playing the fold is sliced
-  by `stream`'s deadline; `fill` never sees it. Selftests "sound stages: …".
+  period first; the seam checkpoint is never thinned, but skipped if it can't fit).
+  Raw and finished audio never share a cache key. While playing the fold checks
+  `stream`'s deadline before every block, and a chunk that stops early holds the fold for
+  the rest of that pass (later chunks only queue input); `fill` never sees it. A failed
+  block invalidates the fold (the next run restores a checkpoint or starts over).
+  Checkpoints are sized before copying and kept under the budget. A module's state must
+  be restorable: memory (grown only in `init`) and exported mutable globals; private
+  mutable globals and table/segment mutation are refused at load, and each module runs a
+  trial block of silence at load. Selftests "sound stages: …".
 - **Text blocks are deterministic and laid out off the render thread.** Bytes depend only on
   the font files, the `[texts]` entry and the engine (no system fonts, no hinting, plain
   IEEE maths, exact EDT; `text::tests::raster_is_pinned` pins a sha256: bump it on purpose,

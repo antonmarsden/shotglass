@@ -64,6 +64,9 @@ smallvec = "1.16"
 # imports comes from libm, so its bits don't depend on the platform's maths library.
 wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "anyhow"] }
 libm = { version = "0.2.16", optional = true }
+# Reads a module's globals and code to refuse state checkpoints can't restore (the
+# version wasmtime 51 uses: no new crate).
+wasmparser = { version = "0.263.0", optional = true }
 
 # Video footage (#73): rav1d, the Rust port of dav1d (BSD-2-Clause). Its asm needs nasm
 # on x86 (as SVT-AV1's does). Not on 32-bit ARM or RISC-V: rav1d needs a nightly
@@ -93,7 +96,7 @@ cmake = { version = "0.1.54", optional = true }
 default = ["strict-glsl", "webm", "video", "sound-stages"]
 # Sound stages (#200): `[sound.stage.<id>]` WebAssembly effects on the CPU (wasmtime).
 # Without it, a film with stages is refused with what brings them.
-sound-stages = ["dep:wasmtime", "dep:libm"]
+sound-stages = ["dep:wasmtime", "dep:libm", "dep:wasmparser"]
 # Video footage (#73): AV1 in WebM, decoded in-process by rav1d.
 video = ["dep:rav1d", "dep:libc"]
 # `export --format webm` without ffmpeg: SVT-AV1 (vendor/SVT-AV1, or SVT_AV1_SRC /

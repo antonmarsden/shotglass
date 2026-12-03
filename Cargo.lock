@@ -3335,6 +3335,7 @@ dependencies = [
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",
+ "wasmparser 0.263.0",
  "wasmtime",
  "wat",
  "winit",
