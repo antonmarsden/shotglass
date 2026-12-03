@@ -213,6 +213,10 @@ impl Movie {
             }
             let module = crate::stage::Module::load(&wasm, meta)
                 .with_context(|| format!("{what}: module \"{}\"", s.module.label))?;
+            // Start it once (with a trial block), so `check` and live reload refuse a
+            // module that can't run, not the player mid-film.
+            crate::stage::Instance::new(&module, 48000)
+                .with_context(|| format!("{what}: module \"{}\"", s.module.label))?;
             let mut h = sha2::Sha256::new();
             h.update((wasm.len() as u64).to_le_bytes());
             h.update(&wasm);

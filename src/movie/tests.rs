@@ -4047,6 +4047,24 @@ fn sound_stage_modules_load_and_check_params() {
     std::fs::remove_file(d.join("fx/echo.json")).unwrap();
     let e = load("").unwrap_err();
     assert!(e.contains("fx/echo.json") && e.contains("meta"), "{e}");
+    // A module that runs away is refused at load, not mid-film.
+    std::fs::copy(root.join("echo.json"), d.join("fx/echo.json")).unwrap();
+    std::fs::write(
+        d.join("fx/echo.wasm"),
+        wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1)
+            (func (export "init") (param i32 i32))
+            (func (export "setParamValue") (param i32 i32 f32))
+            (func (export "getNumInputs") (param i32) (result i32) i32.const 2)
+            (func (export "getNumOutputs") (param i32) (result i32) i32.const 2)
+            (func (export "compute") (param i32 i32 i32 i32) (loop br 0)))"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let e = load("").unwrap_err();
+    assert!(e.contains("[[sound.stage]] e") && e.contains("fuel"), "{e}");
     std::fs::write(d.join("fx/echo.json"), "{}").unwrap();
     std::fs::write(d.join("fx/echo.wasm"), b"not wasm").unwrap();
     let e = load("").unwrap_err();

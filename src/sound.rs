@@ -442,6 +442,9 @@ pub struct Soundtrack {
     resampled: HashMap<(String, u32), Arc<Vec<f32>>>,
     /// The sound stages' fold (#200), for the current `out_key`.
     fold: Option<Fold>,
+    /// A staged chunk stopped early in this `stream` pass: later chunks wait, or they
+    /// would move the fold past it and throw its work away.
+    fold_held: bool,
 }
 
 impl Default for Soundtrack {
@@ -470,6 +473,7 @@ impl Soundtrack {
             stats: StreamStats::default(),
             resampled: HashMap::new(),
             fold: None,
+            fold_held: false,
         }
     }
 
@@ -795,6 +799,7 @@ impl Soundtrack {
         let start = Instant::now();
         self.stats = StreamStats::default();
         r.audio_timing = AudioTiming::default();
+        self.fold_held = false;
         self.collect(r, deadline)?;
         self.stats.collect_ms = start.elapsed().as_secs_f32() * 1000.0;
         let mut mode = Mode::Async {
@@ -814,6 +819,11 @@ impl Soundtrack {
         self.stats.cpu_ms = (total - self.stats.collect_ms - self.stats.submit_ms).max(0.0);
         self.stats.gl = r.audio_timing;
         Ok(done)
+    }
+
+    /// Times the sound stages' fold went back to a checkpoint or the start (#200).
+    pub fn stage_restarts(&self) -> usize {
+        self.fold.as_ref().map_or(0, |f| f.restarts)
     }
 
     /// Where the time of the last `stream` call went.
@@ -1523,6 +1533,8 @@ struct Fold {
     /// States at block boundaries; the seam's is never thinned out.
     checkpoints: std::collections::BTreeMap<u64, Vec<crate::stage::Snapshot>>,
     checkpoint_bytes: usize,
+    /// Times the fold went back (restored a checkpoint or started over): seeks only.
+    restarts: usize,
     input: Vec<f32>,
     output: Vec<f32>,
 }
@@ -1543,6 +1555,7 @@ impl Fold {
             carry_start: 0,
             checkpoints: Default::default(),
             checkpoint_bytes: 0,
+            restarts: 0,
             input: vec![],
             output: vec![],
         })
@@ -1561,6 +1574,7 @@ impl Fold {
             self.carry_start = self.at;
             return Ok(());
         }
+        self.restarts += 1;
         // Without a checkpoint the fold starts over: block 0 resets every stage.
         if let Some(k) = cp {
             for (i, s) in self.inst.iter_mut().zip(&self.checkpoints[&k]) {
@@ -1651,6 +1665,12 @@ impl Soundtrack {
         if lo >= hi {
             return Ok(Some(Arc::new(vec![])));
         }
+        if self.fold_held && matches!(mode, Mode::Async { .. }) {
+            // Keep the GPU busy with this chunk's input meanwhile.
+            let (a, b) = (lo, hi);
+            self.range(a, b, |s, c| s.mixed_chunk(r, c, mode, pre_key, false))?;
+            return Ok(None);
+        }
         let off = chain.wrap.unwrap_or(0);
         let (lo_v, hi_v) = (lo as u64 + off, hi as u64 + off);
         let mut fold = self.fold.take().ok_or("no stage fold")?;
@@ -1665,7 +1685,10 @@ impl Soundtrack {
                 self.chunks.insert((out_key, c), d.clone());
                 Ok(Some(d))
             }
-            Ok(false) => Ok(None),
+            Ok(false) => {
+                self.fold_held = true;
+                Ok(None)
+            }
             Err(e) => Err(e),
         };
         self.fold = Some(fold);
@@ -1707,7 +1730,7 @@ impl Soundtrack {
             }
             steps += 1;
             if let Mode::Async { deadline, .. } = mode
-                && steps % 64 == 0
+                && steps.is_multiple_of(64)
                 && Instant::now() > *deadline
             {
                 return Ok(false);

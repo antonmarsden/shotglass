@@ -836,6 +836,14 @@ pub(super) fn sound_stages(gl: &Gl, dir: &Path) -> Result<String> {
         frames += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    // Streaming in order never makes the fold go back: a chunk that stops early (its
+    // input still on the GPU) holds the fold until it's done.
+    if st.stage_restarts() != 0 {
+        bail!(
+            "streaming in order made the stage fold go back {} time(s)",
+            st.stage_restarts()
+        );
+    }
     if r.blocking_audio_reads != 0 {
         bail!(
             "streaming staged sound waited for the GPU {} time(s)",

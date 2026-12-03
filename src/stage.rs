@@ -559,6 +559,13 @@ mod imp {
                 },
             };
             me.start = me.snapshot();
+            // A trial block of silence, so a module that runs away or grows its memory
+            // refuses the edit at load instead of failing during playback.
+            let zeros = [0.0; BLOCK * 2];
+            let mut out = [0.0; BLOCK * 2];
+            me.process(&zeros, &mut out)
+                .context("a trial block of silence")?;
+            me.reset();
             Ok(me)
         }
 
@@ -566,7 +573,21 @@ mod imp {
             self.store.set_fuel(FUEL_PER_BLOCK)?;
             self.set_param
                 .call(&mut self.store, (0, index, v))
-                .map_err(|e| anyhow!("setParamValue failed: {e:#}"))
+                .map_err(|e| anyhow!("setParamValue failed: {e:#}"))?;
+            self.check_size()
+        }
+
+        /// Memory may only grow in `init`: a checkpoint can't shrink it back, so a seek
+        /// wouldn't see the same `memory.size` as a straight run.
+        fn check_size(&self) -> Result<()> {
+            let now = self.memory.data_size(&self.store);
+            if now != self.start.mem.len() {
+                bail!(
+                    "grew its memory while running ({} to {now} bytes); a stage may only                      grow it in init",
+                    self.start.mem.len()
+                );
+            }
+            Ok(())
         }
 
         /// Run one block: `input` interleaved stereo, `out` the same length (≤ BLOCK
@@ -596,6 +617,7 @@ mod imp {
                         anyhow!("compute failed: {e:#}")
                     }
                 })?;
+            self.check_size()?;
             let d = self.memory.data(&self.store);
             for (i, o) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 for (ch, v) in o.iter_mut().enumerate() {
@@ -616,9 +638,7 @@ mod imp {
                     globals: vec![],
                 },
             );
-            // The start state has the size memory had then, and memory never shrinks
-            // during `new`, so this only fails if a module grew it later; then the
-            // grown tail is zeroed by `restore`.
+            // Memory never grows after `new` (`check_size`), so this can't fail.
             let _ = self.restore(&s);
             self.start = s;
         }
@@ -635,17 +655,11 @@ mod imp {
         }
 
         pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-            let size = self.memory.data_size(&self.store);
-            if s.mem.len() > size {
-                let pages = (s.mem.len() - size).div_ceil(PAGE);
-                self.memory
-                    .grow(&mut self.store, pages as u64)
-                    .map_err(|e| anyhow!("restoring a checkpoint: {e:#}"))?;
-            }
             let d = self.memory.data_mut(&mut self.store);
-            d[..s.mem.len()].copy_from_slice(&s.mem);
-            // Memory a module grew after the snapshot: zero, as it was before.
-            d[s.mem.len()..].fill(0);
+            if d.len() != s.mem.len() {
+                bail!("restoring a checkpoint of another memory size");
+            }
+            d.copy_from_slice(&s.mem);
             for (g, v) in self.globals.iter().zip(&s.globals) {
                 g.set(&mut self.store, *v)?;
             }
@@ -833,11 +847,31 @@ mod tests {
                 meta,
             )
             .unwrap();
-            let mut i = Instance::new(&m, 48000).unwrap();
-            let x = vec![0.0; BLOCK * 2];
-            let mut o = x.clone();
-            let e = i.process(&x, &mut o).unwrap_err().to_string();
-            assert!(e.contains("fuel"), "{e}");
+            let e = format!("{:#}", Instance::new(&m, 48000).err().unwrap());
+            assert!(e.contains("trial block") && e.contains("fuel"), "{e}");
+        }
+
+        #[test]
+        fn growing_memory_while_running_is_refused() {
+            let meta = Meta::parse(r#"{"size":0,"inputs":2,"outputs":2}"#).unwrap();
+            let m = Module::load(
+                &wat::parse_str(
+                    r#"(module
+                (memory (export "memory") 1)
+                (func (export "init") (param i32 i32) (drop (memory.grow (i32.const 1))))
+                (func (export "setParamValue") (param i32 i32 f32))
+                (func (export "getNumInputs") (param i32) (result i32) i32.const 2)
+                (func (export "getNumOutputs") (param i32) (result i32) i32.const 2)
+                (func (export "compute") (param i32 i32 i32 i32)
+                  (drop (memory.grow (i32.const 1)))))"#,
+                )
+                .unwrap(),
+                meta,
+            )
+            .unwrap();
+            // Growing in init is fine; in compute it isn't.
+            let e = format!("{:#}", Instance::new(&m, 48000).err().unwrap());
+            assert!(e.contains("grew its memory"), "{e}");
         }
 
         #[test]
