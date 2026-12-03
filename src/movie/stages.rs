@@ -13,9 +13,9 @@ pub(super) struct StageFile {
     module: String,
     /// Its parameters' JSON (FAUST's `dsp-meta.json`); default: the module with `.json`.
     meta: Option<String>,
-    /// Where it runs: "music", "sfx" or "files" (a bus, before the mix) or "master"
-    /// (after it). Shots come later.
-    on: String,
+    /// Where it runs: "music", "sfx" or "files" (a bus, before the mix), "master"
+    /// (after it), or a shot id or a list of them (each shot's own sound, a copy each).
+    on: OnSpec,
     /// A second input: a bus as it is before its own stages (ducking, gating).
     sidechain: Option<String>,
     /// Constants or keyframes, by the module's parameter names.
@@ -26,7 +26,15 @@ pub(super) struct StageFile {
     reset: Vec<toml::Value>,
 }
 
-/// A stage as the film describes it, its module loaded by `Movie::load`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum OnSpec {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// A stage as the film describes it, its module loaded by `Movie::load`. A stage on a
+/// list of shots is one `SoundStage` per shot (same id), each with its own state.
 #[derive(Clone, Debug)]
 pub struct SoundStage {
     pub id: String,
@@ -37,7 +45,8 @@ pub struct SoundStage {
     pub meta: FileRef,
     /// By the module's parameter names (checked at load), in name order.
     pub params: Vec<(String, Anim)>,
-    /// Reset points in film seconds, sorted, besides the start (0 is dropped).
+    /// Reset points, sorted, besides the start (dropped): in film seconds, or for a
+    /// shot stage in the shot's seconds (its sound's `time`; its start is −lead).
     pub resets: Vec<f64>,
     /// Filled by `load_stages`.
     pub loaded: Option<Arc<LoadedStage>>,
@@ -51,13 +60,15 @@ pub struct LoadedStage {
     pub hash: String,
 }
 
-/// Where a stage runs (#200): on a bus before the mix, or on the master after it.
+/// Where a stage runs (#200): on a bus before the mix, on the master after it, or on
+/// one shot's own sound (by shot index), before its gain and fades.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StageOn {
     Music,
     Sfx,
     Files,
     Master,
+    Shot(usize),
 }
 
 impl StageOn {
@@ -74,11 +85,8 @@ impl StageOn {
             StageOn::Sfx => "sfx",
             StageOn::Files => "files",
             StageOn::Master => "master",
+            StageOn::Shot(_) => "shot",
         }
-    }
-
-    pub fn index(self) -> usize {
-        self as usize
     }
 
     fn bus(name: &str) -> Option<StageOn> {
@@ -86,9 +94,9 @@ impl StageOn {
     }
 }
 
-/// Where stages may run so far.
-const PLACES: &str = "\"music\", \"sfx\", \"files\" or \"master\" (stages on shots arrive in \
-                      a later version)";
+/// Where stages may run.
+const PLACES: &str = "\"music\", \"sfx\", \"files\", \"master\", or a shot id (or a list of \
+                      shot ids)";
 
 pub(super) fn parse_stages(
     files: &[StageFile],
@@ -120,14 +128,44 @@ pub(super) fn parse_stages(
         if out.iter().any(|s| s.id == f.id) {
             bail!("{what}: two stages have this id");
         }
-        let on = match f.on.as_str() {
-            "master" => StageOn::Master,
-            o => StageOn::bus(o)
-                .ok_or_else(|| anyhow!("{what}: on = \"{o}\": the place must be {PLACES}"))?,
+        let shot = |o: &str| -> Result<StageOn> {
+            let i = shots.iter().position(|s| s.id == o).ok_or_else(|| {
+                anyhow!("{what}: on = \"{o}\": the place must be {PLACES}; no shot has that id")
+            })?;
+            if shots[i].sound.is_none() {
+                bail!("{what}: on = \"{o}\": that shot has no sound (sound = \"…\")");
+            }
+            Ok(StageOn::Shot(i))
         };
-        if let Some(why) = missing(on) {
-            bail!("{what}: on = \"{}\", but {why}", f.on);
+        let targets: Vec<StageOn> = match &f.on {
+            OnSpec::One(o) => vec![match o.as_str() {
+                "master" => StageOn::Master,
+                o => match StageOn::bus(o) {
+                    Some(b) => b,
+                    None => shot(o)?,
+                },
+            }],
+            OnSpec::Many(list) => {
+                if list.is_empty() {
+                    bail!("{what}: on = []: name at least one shot");
+                }
+                let mut v = vec![];
+                for o in list {
+                    let t = shot(o)?;
+                    if v.contains(&t) {
+                        bail!("{what}: on lists shot \"{o}\" twice");
+                    }
+                    v.push(t);
+                }
+                v
+            }
+        };
+        for &on in &targets {
+            if let Some(why) = missing(on) {
+                bail!("{what}: on = \"{}\", but {why}", on.name());
+            }
         }
+        let on_shot = matches!(targets[0], StageOn::Shot(_));
         let sidechain = match &f.sidechain {
             None => None,
             Some(b) => {
@@ -137,7 +175,13 @@ pub(super) fn parse_stages(
                          \"files\""
                     )
                 })?;
-                if side == on {
+                if on_shot && side == StageOn::Sfx {
+                    bail!(
+                        "{what}: sidechain = \"sfx\": the sfx bus includes this shot's own \
+                         sound; a shot stage's side-chain is \"music\" or \"files\""
+                    );
+                }
+                if targets[0] == side {
                     bail!(
                         "{what}: sidechain = \"{b}\" is the bus the stage is on; a side-chain \
                          is another bus"
@@ -173,7 +217,9 @@ pub(super) fn parse_stages(
             }
             params.push((name.clone(), a));
         }
-        let mut resets = vec![];
+        // Reset times as given: film seconds for a place; for a shot, numbers are the
+        // shot's seconds and cues are converted below.
+        let mut given = vec![];
         for r in &f.reset {
             let t = match r {
                 toml::Value::Float(x) => *x,
@@ -189,25 +235,65 @@ pub(super) fn parse_stages(
                 }
                 other => bail!("{what}: reset takes seconds or cue names, not {other}"),
             };
-            if !t.is_finite() || t < 0.0 || t >= f64::from(duration) {
-                bail!("{what}: reset at {t} s is outside the film (0..{duration} s)");
-            }
-            if t > 0.0 {
-                resets.push(t);
-            }
+            given.push((t, matches!(r, toml::Value::String(_))));
         }
-        resets.sort_by(f64::total_cmp);
-        resets.dedup();
-        out.push(SoundStage {
-            id: f.id.clone(),
-            on,
-            sidechain,
-            module,
-            meta,
-            params,
-            resets,
-            loaded: None,
-        });
+        for &on in &targets {
+            let mut resets = vec![];
+            for &(t, cue) in &given {
+                match on {
+                    StageOn::Shot(i) => {
+                        let s = &shots[i];
+                        let snd = s.sound.as_ref().unwrap();
+                        let t = if cue { t - f64::from(s.start) } else { t };
+                        // The window `Movie::sound_window` renders: lead and tail clipped
+                        // to the film. Bounds are the authored shot-relative values where
+                        // they don't clip, compared in f32 (the fields' type), so
+                        // `reset = [-0.2]` with `sound_lead = 0.2` is the sound's start.
+                        let lo = if s.start - snd.lead < 0.0 {
+                            0.0 - s.start
+                        } else {
+                            -snd.lead
+                        };
+                        let hi = if s.end() + snd.tail > duration {
+                            duration - s.start
+                        } else {
+                            s.duration + snd.tail
+                        };
+                        let t32 = t as f32;
+                        if !t.is_finite() || t32 < lo || t32 >= hi {
+                            bail!(
+                                "{what}: reset at {t} s (shot \"{}\" time) is outside its sound \
+                                 ({lo}..{hi} s)",
+                                s.id
+                            );
+                        }
+                        if t32 > lo {
+                            resets.push(t);
+                        }
+                    }
+                    _ => {
+                        if !t.is_finite() || t < 0.0 || t >= f64::from(duration) {
+                            bail!("{what}: reset at {t} s is outside the film (0..{duration} s)");
+                        }
+                        if t > 0.0 {
+                            resets.push(t);
+                        }
+                    }
+                }
+            }
+            resets.sort_by(f64::total_cmp);
+            resets.dedup();
+            out.push(SoundStage {
+                id: f.id.clone(),
+                on,
+                sidechain,
+                module: module.clone(),
+                meta: meta.clone(),
+                params: params.clone(),
+                resets,
+                loaded: None,
+            });
+        }
     }
     Ok(out)
 }
@@ -246,7 +332,16 @@ impl Movie {
     /// the version, like a missing sound shader.
     pub(super) fn load_stages(&mut self) -> Result<()> {
         use sha2::Digest;
+        // Copies of one declaration (a list of shots) share one compiled module.
+        let mut done: Vec<(String, PathBuf, PathBuf, Arc<LoadedStage>)> = vec![];
         for s in &mut self.stages {
+            if let Some((.., l)) = done
+                .iter()
+                .find(|(id, m, j, _)| *id == s.id && *m == s.module.file && *j == s.meta.file)
+            {
+                s.loaded = Some(l.clone());
+                continue;
+            }
             let what = format!("[[sound.stage]] {}", s.id);
             let wasm = std::fs::read(&s.module.file)
                 .with_context(|| format!("{what}: reading module \"{}\"", s.module.label))?;
@@ -315,7 +410,14 @@ impl Movie {
                 .take(12)
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            s.loaded = Some(Arc::new(LoadedStage { module, hash }));
+            let l = Arc::new(LoadedStage { module, hash });
+            done.push((
+                s.id.clone(),
+                s.module.file.clone(),
+                s.meta.file.clone(),
+                l.clone(),
+            ));
+            s.loaded = Some(l);
         }
         Ok(())
     }

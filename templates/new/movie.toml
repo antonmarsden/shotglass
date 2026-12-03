@@ -25,8 +25,9 @@ volume = 0.8
 # score = { file = "music/score.flac", at = 12.0, gain = 0.8 }
 
 # Sound stages: effects with memory (reverb, filters, compressors) as WebAssembly modules,
-# on a bus ("music", "sfx", "files") or after the mix ("master"), in file order
-# (docs/sound.md); sidechain = "sfx" keys one by another bus:
+# on a shot's sound (on = "second", or a list of shot ids), a bus ("music", "sfx",
+# "files") or after the mix ("master"), in file order (docs/sound.md); sidechain = "sfx"
+# keys one by another bus:
 # [[sound.stage]]
 # id = "verb"
 # module = "fx/verb.wasm"     # its parameters in fx/verb.json (FAUST's dsp-meta.json)

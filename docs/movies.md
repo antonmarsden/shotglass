@@ -56,7 +56,8 @@ volume = 0.9
 # [[sound.stage]]             # optional, any number, run in file order (docs/sound.md)
 # id = "verb"
 # module = "<kit/sound/zita_rev1.wasm>"   # WebAssembly; its parameters in <module>.json
-# on = "master"               # or a bus before the mix: "music", "sfx", "files"
+# on = "master"               # or a bus before the mix: "music", "sfx", "files"; or
+#                             # a shot id or list: each shot's own sound, a copy each
 # sidechain = "sfx"           # optional: a second input, another bus (a 4-input module)
 # params = { mix = 0.3 }      # by the module's parameter names; constants or keyframes
 # reset = ["CUE_WALL_END"]    # optional: cues or seconds

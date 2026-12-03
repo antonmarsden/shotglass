@@ -630,7 +630,8 @@ fn sampled_soundtrack() {
 /// Sound stages (#200): tests/films/stages, plucks through two WebAssembly stages on the
 /// master (a lowpass opening over the film, then an echo that resets at 1.25 s), and on
 /// the buses: knocks ringing in a room on the sfx bus, ducking the music through a
-/// side-chain. The modules are checked in (fx/*.wasm, from fx/*.wat).
+/// side-chain, and a shot stage opening those knocks over the shot's own time. The
+/// modules are checked in (fx/*.wasm, from fx/*.wat).
 #[test]
 fn stages_soundtrack() {
     if skip() {

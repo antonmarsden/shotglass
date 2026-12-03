@@ -3992,7 +3992,7 @@ on = \"master\"
     assert!(err(&one("params = { a = [1, 2] }")).contains("must be a number"));
     assert!(err(&one("bypass = true")).contains("unknown field"));
     let e = err(&one("").replace("master", "shot"));
-    assert!(e.contains("later version"), "{e}");
+    assert!(e.contains("no shot has that id"), "{e}");
     let e = err(&one("").replace("master", "music"));
     assert!(e.contains("no music track"), "{e}");
     let e = err(&one("").replace("master", "files"));
@@ -4053,9 +4053,111 @@ fn sound_stages_on_buses_and_side_chains() {
     assert!(e.contains("places no audio files"), "{e}");
     let e = err(&stage("bus", ""));
     assert!(
-        e.contains("\"music\", \"sfx\", \"files\" or \"master\""),
+        e.contains("\"music\", \"sfx\", \"files\", \"master\""),
         "{e}"
     );
+}
+
+#[test]
+fn sound_stages_on_shots() {
+    // b: 4 s from 4 (after a 1 s crossfade), its sound from 3.5 to 8.5; a has a sound
+    // without lead or tail; c has none.
+    let shots = M
+        .replace(
+            "duration = 5\n",
+            "duration = 5\n        sound = \"a.glsl\"\n",
+        )
+        .replace(
+            "duration = 4\n",
+            "duration = 4\n        sound = \"b.glsl\"\n        sound_lead = 0.5\n        sound_tail = 0.5\n",
+        );
+    let film = |stages: &str| fixture(&format!("{shots}\n{stages}\n"), Path::new("/f"));
+    let stage = |on: &str, extra: &str| {
+        format!("[[sound.stage]]\nid = \"x\"\nmodule = \"fx/x.wasm\"\non = {on}\n{extra}\n")
+    };
+    // A list: one copy per shot, in list order, the same id.
+    let m = film(&stage("[\"b\", \"a\"]", "reset = [1.0]")).unwrap();
+    let on: Vec<_> = m.stages.iter().map(|s| (s.id.as_str(), s.on)).collect();
+    assert_eq!(on, [("x", StageOn::Shot(1)), ("x", StageOn::Shot(0))]);
+    assert_eq!(
+        (&m.stages[0].resets, &m.stages[1].resets),
+        (&vec![1.0], &vec![1.0])
+    );
+    // Shot seconds: 1.0 as given, −0.5 (b's sound start) dropped, CUE_B_SETTLED
+    // (film 5) is b's 1.0 too.
+    let b = film(&stage("\"b\"", "reset = [1.0, -0.5, \"CUE_B_SETTLED\"]")).unwrap();
+    assert_eq!(b.stages[0].resets, [1.0]);
+    // For a, CUE_B_SETTLED is a's 5.0: outside its sound (0..5).
+    let e = format!(
+        "{:#}",
+        film(&stage("\"a\"", "reset = [\"CUE_B_SETTLED\"]")).unwrap_err()
+    );
+    assert!(e.contains("outside its sound"), "{e}");
+    assert_eq!(
+        film(&stage("\"b\"", "reset = [4.25]")).unwrap().stages[0].resets,
+        [4.25]
+    );
+    let err = |s: &str| format!("{:#}", film(s).unwrap_err());
+    assert!(err(&stage("\"c\"", "")).contains("that shot has no sound"));
+    assert!(err(&stage("\"nope\"", "")).contains("no shot has that id"));
+    assert!(err(&stage("[\"a\", \"a\"]", "")).contains("twice"));
+    assert!(err(&stage("[]", "")).contains("at least one shot"));
+    assert!(err(&stage("[\"a\", \"master\"]", "")).contains("no shot has that id"));
+    assert!(err(&stage("\"b\"", "reset = [4.5]")).contains("outside its sound"));
+    // Clipped to the film, as `sound_window`: a lead on the first shot or a tail on the
+    // last one isn't rendered, so a reset there is refused, not silently dropped.
+    let edges = M
+        .replace(
+            "duration = 5\n",
+            "duration = 5\n        sound = \"a.glsl\"\n        sound_lead = 0.5\n",
+        )
+        .replace(
+            "duration = 3\n",
+            "duration = 3\n        sound = \"c.glsl\"\n        sound_tail = 0.5\n",
+        );
+    let edge = |on: &str, reset: &str| {
+        fixture(
+            &format!("{edges}\n{}", stage(on, &format!("reset = [{reset}]"))),
+            Path::new("/f"),
+        )
+        .map(|m| m.stages[0].resets.clone())
+        .map_err(|e| format!("{e:#}"))
+    };
+    assert!(
+        edge("\"a\"", "-0.25")
+            .unwrap_err()
+            .contains("outside its sound (0..5")
+    );
+    assert_eq!(edge("\"a\"", "0.25").unwrap(), [0.25]);
+    assert!(
+        edge("\"c\"", "3.25")
+            .unwrap_err()
+            .contains("outside its sound")
+    );
+    assert_eq!(edge("\"c\"", "2.75").unwrap(), [2.75]);
+    // An unclipped fractional lead: b starts at 4 with a 0.2 s lead (f32: lo isn't
+    // exactly −0.2), and `reset = [-0.2]` is its sound's start (the implicit reset).
+    let frac = M.replace(
+        "duration = 4\n",
+        "duration = 4\n        sound = \"b.glsl\"\n        sound_lead = 0.2\n        sound_tail = 0.3\n",
+    );
+    let frac = |reset: &str| {
+        fixture(
+            &format!("{frac}\n{}", stage("\"b\"", &format!("reset = [{reset}]"))),
+            Path::new("/f"),
+        )
+        .map(|m| m.stages[0].resets.clone())
+        .map_err(|e| format!("{e:#}"))
+    };
+    assert_eq!(frac("-0.2").unwrap(), Vec::<f64>::new());
+    assert_eq!(frac("-0.1").unwrap(), [-0.1]);
+    assert!(frac("-0.3").unwrap_err().contains("outside its sound"));
+    assert_eq!(frac("4.2").unwrap(), [4.2]);
+    assert!(frac("4.3").unwrap_err().contains("outside its sound"));
+    let e = err(&stage("\"b\"", "sidechain = \"sfx\""));
+    assert!(e.contains("includes this shot's own sound"), "{e}");
+    let e = err(&stage("\"b\"", "sidechain = \"music\""));
+    assert!(e.contains("no music track"), "{e}");
 }
 
 #[test]
@@ -4085,6 +4187,26 @@ fn sound_stage_modules_load_and_check_params() {
     }
     let m = load("mix = 0.2, cutoff = { keys = [[0, 100], [3, 9000]] }").unwrap();
     assert!(m.stages[0].loaded.is_some());
+    // One declaration on a list of shots compiles its module once.
+    let shots = M
+        .replace(
+            "duration = 5\n",
+            "duration = 5\n        sound = \"a.glsl\"\n",
+        )
+        .replace(
+            "duration = 4\n",
+            "duration = 4\n        sound = \"b.glsl\"\n",
+        );
+    std::fs::write(
+        d.join("movie.toml"),
+        format!(
+            "{shots}\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = [\"a\", \"b\"]\n"
+        ),
+    )
+    .unwrap();
+    let m = Movie::load(d).unwrap();
+    let (x, y) = (m.stages[0].loaded.as_ref(), m.stages[1].loaded.as_ref());
+    assert!(std::sync::Arc::ptr_eq(x.unwrap(), y.unwrap()));
     let e = load("wet = 0.2").unwrap_err();
     assert!(
         e.contains("no such parameter") && e.contains("cutoff, feedback, mix"),

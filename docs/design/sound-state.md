@@ -1,10 +1,9 @@
 # Design: sound effects with memory (#200)
 
-Status: **accepted; phases 1 and 2a built** (master stages: `src/stage.rs`, the fold in
+Status: **accepted; phases 1 and 2 built** (master stages: `src/stage.rs`, the fold in
 `src/sound.rs`, `[[sound.stage]]` in `src/movie/stages.rs`; then stages on the music, sfx
-and files buses and side-chains, one fold per place; user docs in
-[sound.md](../sound.md#sound-stages)). Per-shot stages, latency and the tail shortcut
-are next (Plan, step 3). Answers the questions in #200. Builds on the GLSL
+and files buses, side-chains and per-shot stages, one fold per place or shot; user docs
+in [sound.md](../sound.md#sound-stages)). Latency and the tail shortcut are next. Answers the questions in #200. Builds on the GLSL
 soundtrack (`sound.rs`), the CPU files bus of #199, and the fold model of feedback buffers
 ([feedback.md](feedback.md)).
 
@@ -261,6 +260,10 @@ keyframes with the picture. Put only the stateful stages on the CPU, as proposed
   another bus *before* its stages, so the graph stays acyclic whatever stages read
   what; modules with a side-chain have 4 inputs (FAUST's order: input L, R, then side
   L, R).
+- Shot stages (phase 2b): `on` = a shot id or a list, one copy (and fold) per shot,
+  over the shot's own sound window before its gain and fades, in shot time (`params`,
+  `reset`), from `init` at the first sample of its sound, so a retimed edit moves the
+  output unchanged. Side-chains from music or files only (sfx contains the shot).
 - Per-stage resets don't make a common restart point, so a cold seek with no checkpoint
   before it runs from the film's start (block 0 resets every stage).
 

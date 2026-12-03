@@ -1579,11 +1579,13 @@ pub(super) fn sound_stages_reload_places(gl: &Gl, dir: &Path) -> Result<String> 
     for c in 1..st.total_chunks() {
         got.extend_from_slice(&st.chunk(&mut r, c).map_err(|e| anyhow!(e))?);
     }
+    let mut notes = vec![];
     if let Some(i) = first_difference(&got, &want) {
-        bail!(
+        let msg = format!(
             "after a failed reload the previous version differs at {:.4}s",
             (i / 2) as f32 / sr as f32
         );
+        sound_mismatch(gl, &mut notes, msg)?;
     }
 
     // Budget shares: a loop film whose music fold's seam checkpoint fits the whole
@@ -1630,5 +1632,249 @@ pub(super) fn sound_stages_reload_places(gl: &Gl, dir: &Path) -> Result<String> 
             budget / 2
         );
     }
-    Ok("a failed reload keeps the old folds; shares shrink at once".into())
+    notes.insert(
+        0,
+        "a failed reload keeps the old folds; shares shrink at once".into(),
+    );
+    Ok(notes.join("; "))
+}
+
+/// Stages on shots (#200): each listed shot's own sound runs through its own copy, in
+/// the shot's time, from the first sample of its sound. Retiming the edit (shot a
+/// 0.25 s longer) moves shot b's processed sound unchanged; a reset in shot seconds
+/// cuts at its sample; the fold runs only over the shot's sound; a side-chain from the
+/// music changes the shot only; chunk sizes, seeks and streaming agree.
+pub(super) fn sound_stages_shots(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    use crate::movie::StageOn;
+    let mut notes = vec![];
+    sound_fixture(dir)?;
+    write_echo(dir)?;
+    write_duck(dir)?;
+    // Times exact in binary, so the shifted edit moves by exactly 12000 samples.
+    let film = |a: f32, music: bool, stages: &str| {
+        movie(
+            dir,
+            &format!(
+                r#"
+[sound]
+{}
+
+[[shot]]
+id = "a"
+scene = "s.glsl"
+duration = {a}
+uniforms.uPitch = 1.0
+sound = "tone.glsl"
+
+[[shot]]
+id = "b"
+scene = "s.glsl"
+duration = 1.0
+uniforms.uPitch = 1.5
+sound = "tone.glsl"
+sound_lead = 0.25
+sound_tail = 0.25
+transition = {{ type = "fx/crossfade.glsl", duration = 0.5 }}
+
+[[shot]]
+id = "c"
+scene = "s.glsl"
+duration = 0.5
+{stages}
+"#,
+                if music { "music = \"music.glsl\"" } else { "" }
+            ),
+        )
+    };
+    let echo = |on: &str, reset: &str| {
+        format!(
+            "\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = {on}\nparams = {{ feedback = 0.6, mix = 0.7, cutoff = {{ keys = [[0, 500], [1, 6000]] }} }}\n{reset}\n"
+        )
+    };
+    let staged = echo("[\"b\"]", "reset = [0.5]");
+    let m1 = film(1.0, false, &staged)?;
+    let m2 = film(1.25, false, &staged)?;
+    let s1 = render_sound(gl, &m1, crate::gfx::AUDIO_BLOCK)?;
+    let s2 = render_sound(gl, &m2, crate::gfx::AUDIO_BLOCK)?;
+    let plain = render_sound(gl, &film(1.0, false, "")?, crate::gfx::AUDIO_BLOCK)?;
+    if first_difference(&s1, &plain).is_none() {
+        bail!("the shot stage changed nothing");
+    }
+    // Shot b's processed sound moves with b. Its GLSL time at shifted samples rounds
+    // differently (~1e-4 for this tone), so the staged shift may differ only about as
+    // much as the unstaged one does.
+    let shift = 12000 * 2;
+    let from = 12000 * 2; // b's sound starts at 0.25 s
+    let moved = |x: &[f32], y: &[f32]| {
+        x.iter()
+            .enumerate()
+            .skip(from)
+            .zip(&y[from + shift..])
+            .filter(|((k, _), _)| m1.sound_gain(0, (*k / 2) as f32 / 48000.0) == 0.0)
+            .map(|((_, a), b)| (a - b).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let plain2 = render_sound(gl, &film(1.25, false, "")?, crate::gfx::AUDIO_BLOCK)?;
+    let (worst, raw) = (moved(&s1, &s2), moved(&plain, &plain2));
+    if worst > 3.0 * raw + 1e-6 {
+        bail!("retiming the edit changed shot b's processed sound by up to {worst} (raw: {raw})");
+    }
+
+    // The reset at b's 0.5 s cuts there, at film 0.5 + 0.5 s = sample 48000.
+    let unreset = render_sound(
+        gl,
+        &film(1.0, false, &echo("\"b\"", ""))?,
+        crate::gfx::AUDIO_BLOCK,
+    )?;
+    match first_difference(&unreset, &s1) {
+        Some(i) if i / 2 == 48000 => {}
+        Some(i) if i / 2 < 48000 => sound_mismatch(
+            gl,
+            &mut notes,
+            format!(
+                "the shot reset at sample 48000 changed sample {} first",
+                i / 2
+            ),
+        )?,
+        Some(i) => bail!(
+            "the shot reset at sample 48000 changed nothing until sample {}",
+            i / 2
+        ),
+        None => bail!("the shot reset changed nothing"),
+    }
+
+    // Only b's sound is folded: 1.5 s from 0.25 s, blocks restarting at the reset.
+    {
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(crate::gfx::AUDIO_BLOCK);
+        st.set_movie(&mut r, &m1, 48000)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        st.render_all(&mut r, |_| {}).map_err(|e| anyhow!(e))?;
+        let blocks = st.stage_blocks_on(StageOn::Shot(1));
+        let want = 2 * 36000usize.div_ceil(128); // 0.75 s each side of the reset
+        if blocks != want {
+            bail!("the shot fold ran {blocks} blocks; its sound is {want}");
+        }
+    }
+
+    // A side-chain from the music ducks shot b only.
+    let duck = |depth: f32| {
+        format!(
+            "\n[[sound.stage]]\nid = \"d\"\nmodule = \"fx/duck.wasm\"\non = \"b\"\nsidechain = \"music\"\nparams = {{ depth = {depth} }}\n"
+        )
+    };
+    let keyed = render_sound(gl, &film(1.0, true, &duck(0.9))?, crate::gfx::AUDIO_BLOCK)?;
+    let flat = render_sound(gl, &film(1.0, true, &duck(0.0))?, crate::gfx::AUDIO_BLOCK)?;
+    let (lo, hi) = (12000, 84000); // b's sound window
+    if first_difference(&keyed[lo * 2..hi * 2], &flat[lo * 2..hi * 2]).is_none() {
+        bail!("the music side-chain didn't change shot b");
+    }
+    if let Some(i) = first_difference(&keyed[..lo * 2], &flat[..lo * 2]).or(first_difference(
+        &keyed[hi * 2..],
+        &flat[hi * 2..],
+    )
+    .map(|i| i + hi * 2))
+    {
+        sound_mismatch(
+            gl,
+            &mut notes,
+            format!(
+                "shot b's side-chain changed sample {} outside its sound",
+                i / 2
+            ),
+        )?;
+    }
+
+    // Two shots, one copy each, plus chunk sizes, seeks and streaming.
+    let m = film(
+        1.0,
+        true,
+        &format!(
+            "{}{}",
+            echo("[\"a\", \"b\"]", "reset = [0.5]"),
+            duck(0.7).replace("\"d\"", "\"d2\"")
+        ),
+    )?;
+    let whole = render_sound(gl, &m, crate::gfx::AUDIO_BLOCK)?;
+    for chunk in [7919, 128 * 3 + 1] {
+        if let Some(i) = first_difference(&render_sound(gl, &m, chunk)?, &whole) {
+            let msg = format!(
+                "chunk {chunk}: shot-staged sound differs at {:.4}s",
+                (i / 2) as f32 / 48000.0
+            );
+            sound_mismatch(gl, &mut notes, msg)?;
+        }
+    }
+    let chunk = 7919;
+    {
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(chunk);
+        st.set_movie(&mut r, &m, 48000)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let n = st.total_chunks();
+        let mut order = vec![n - 1, 6, 0, n / 2, 1];
+        order.extend((0..n).filter(|c| ![n - 1, 6, 0, n / 2, 1].contains(c)));
+        for c in order {
+            let d = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+            let want = &whole[c * chunk * 2..(c * chunk * 2 + d.len())];
+            if let Some(i) = first_difference(&d, want) {
+                let msg = format!(
+                    "seeking to chunk {c}: shot-staged sound differs at {:.4}s",
+                    (c * chunk + i / 2) as f32 / 48000.0
+                );
+                sound_mismatch(gl, &mut notes, msg)?;
+            }
+            st.evict(c..c + 1);
+        }
+        for i in [0, 1] {
+            if st.stage_blocks_on(StageOn::Shot(i)) == 0 {
+                bail!("shot {i}'s copy of the stage never ran");
+            }
+        }
+    }
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    st.set_movie(&mut r, &m, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let n = st.total_chunks();
+    let mut got: Vec<Option<Arc<Vec<f32>>>> = vec![None; n];
+    let start = Instant::now();
+    let mut frames = 0;
+    while got.iter().any(|c| c.is_none()) {
+        if start.elapsed().as_secs() > 60 {
+            bail!("streaming shot-staged sound didn't finish in 60 s");
+        }
+        let wanted: Vec<usize> = (0..n).filter(|&c| got[c].is_none()).collect();
+        let deadline = Instant::now() + std::time::Duration::from_millis(4);
+        for (c, d) in st
+            .stream(&mut r, &wanted, 2, deadline)
+            .map_err(|e| anyhow!(e))?
+        {
+            got[c] = Some(d);
+        }
+        frames += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if r.blocking_audio_reads != 0 {
+        bail!("streaming shot-staged sound waited for the GPU");
+    }
+    if st.stage_restarts() != 0 {
+        bail!(
+            "streaming in order made a shot fold go back {} time(s)",
+            st.stage_restarts()
+        );
+    }
+    let streamed: Vec<f32> = got.into_iter().flat_map(|c| c.unwrap().to_vec()).collect();
+    if let Some(i) = first_difference(&streamed, &whole) {
+        let msg = format!(
+            "streamed shot-staged sound differs at {:.4}s",
+            (i / 2) as f32 / 48000.0
+        );
+        sound_mismatch(gl, &mut notes, msg)?;
+    }
+    notes.push(format!("{frames} streaming frames"));
+    Ok(notes.join("; "))
 }

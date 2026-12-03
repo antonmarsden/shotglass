@@ -413,6 +413,10 @@ const CHECKS: &[Check] = &[
         run: sound_stages_reload_places,
     },
     Check {
+        name: "sound stages: on shots, a copy per shot in its time (a retimed edit moves it unchanged, resets, side-chain, chunks, seeks, streaming)",
+        run: sound_stages_shots,
+    },
+    Check {
         name: "export writes every frame and sample, matching still and wav",
         run: export_lossless,
     },
