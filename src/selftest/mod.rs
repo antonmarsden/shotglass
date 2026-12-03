@@ -421,6 +421,10 @@ const CHECKS: &[Check] = &[
         run: sound_stages_latency,
     },
     Check {
+        name: "sound stages: tails (sg_tail_seconds) let a seek start a tail back, exactly; without every stage's promise, no",
+        run: sound_stages_tail,
+    },
+    Check {
         name: "export writes every frame and sample, matching still and wav",
         run: export_lossless,
     },

@@ -897,6 +897,11 @@ impl Soundtrack {
         self.folds.get(&on).map_or(0, |f| f.blocks)
     }
 
+    /// Seeks that started a fold from `init` a tail back (`sg_tail_seconds`, #200).
+    pub fn stage_cold_starts(&self) -> usize {
+        self.folds.values().map(|f| f.cold_starts).sum()
+    }
+
     /// Times the sound stages' folds went back to a checkpoint or the start (#200).
     pub fn stage_restarts(&self) -> usize {
         self.folds.values().map(|f| f.restarts).sum()
@@ -1602,6 +1607,9 @@ struct StageChain {
     /// The stages' latency in all (`sg_latency_frames`, summed): the fold runs this far
     /// ahead, so output at v is the fold's at v + latency, in step with its input.
     latency: u64,
+    /// The stages' tail promise (`sg_tail_seconds`) in all, frames, if every stage makes
+    /// one: started from `init` at a block, the fold's output is exact this far on.
+    tail: Option<u64>,
     /// A loop film's period (the seam is at virtual `total`).
     wrap: Option<u64>,
     sr: u32,
@@ -1666,6 +1674,7 @@ impl StageChain {
         let mut key = format!("{sr} {total} {wrap} {origin} {t0}");
         let mut sides = vec![];
         let mut latency = 0u64;
+        let mut tail = Some(0u64);
         for s in m.stages.iter().filter(|s| s.on == on) {
             let loaded = s
                 .loaded
@@ -1678,6 +1687,11 @@ impl StageChain {
                     .latency(sr)
                     .map_err(|e| format!("{}: {e:#}", s.id))?,
             );
+            let t = loaded
+                .module
+                .tail(sr)
+                .map_err(|e| format!("{}: {e:#}", s.id))?;
+            tail = tail.zip(t).map(|(a, b)| a + b);
             let meta = &loaded.module.meta;
             let mut params = vec![];
             for (name, a) in &s.params {
@@ -1730,6 +1744,7 @@ impl StageChain {
             grid,
             len: end,
             latency,
+            tail,
             wrap: wrap.then_some(total),
             sr,
             on,
@@ -1744,6 +1759,13 @@ impl StageChain {
         let (start, next) = (self.grid[i - 1], self.grid[i]);
         let e = start + ((v - start) / crate::stage::BLOCK as u64 + 1) * crate::stage::BLOCK as u64;
         e.min(next)
+    }
+
+    /// The start of the block that holds `v`.
+    fn block_start(&self, v: u64) -> u64 {
+        let i = self.grid.partition_point(|&g| g <= v);
+        let start = self.grid[i - 1];
+        start + (v - start) / crate::stage::BLOCK as u64 * crate::stage::BLOCK as u64
     }
 
     /// The real sample at virtual sample `v`.
@@ -1778,6 +1800,10 @@ struct Fold {
     budget: usize,
     /// Times the fold went back (restored a checkpoint or started over): seeks only.
     restarts: usize,
+    /// Seeks that started from `init` a tail before the target (`sg_tail_seconds`).
+    cold_starts: usize,
+    /// After such a start the state is exact only from here: no checkpoint before it.
+    exact_from: u64,
     /// Blocks run so far (each through every stage).
     blocks: usize,
     /// False after a block failed: some stages may have stepped and others not, so the
@@ -1808,6 +1834,8 @@ impl Fold {
             checkpoint_bytes: 0,
             budget,
             restarts: 0,
+            cold_starts: 0,
+            exact_from: 0,
             blocks: 0,
             valid: true,
             input: vec![],
@@ -1818,18 +1846,39 @@ impl Fold {
 
     /// Move to the best starting point for output from `lo`: here if the fold can go on
     /// from where it is, else the nearest checkpoint at or before `lo`, else the start.
-    fn seek(&mut self, lo: u64) -> Result<(), String> {
+    fn seek(&mut self, chain: &StageChain, lo: u64) -> Result<(), String> {
         if self.valid && self.carry_start <= lo && lo <= self.at {
             return Ok(());
         }
         let cp = self.checkpoints.range(..=lo).next_back().map(|(k, _)| *k);
         let from = cp.unwrap_or(0);
+        // With every stage's tail promise, `init` at the block a tail back is exact
+        // from lo on: better than a checkpoint or going on from further back.
+        let cold = chain
+            .tail
+            .and_then(|t| lo.checked_sub(t))
+            .map(|x| chain.block_start(x))
+            .filter(|&c| c > from && !(self.valid && self.at <= lo && self.at >= c));
+        if let Some(c) = cold {
+            self.restarts += 1;
+            self.cold_starts += 1;
+            for i in &mut self.inst {
+                i.reset();
+            }
+            self.at = c;
+            self.exact_from = lo;
+            self.carry.clear();
+            self.carry_start = c;
+            self.valid = true;
+            return Ok(());
+        }
         if self.valid && self.at <= lo && self.at >= from {
             self.carry.clear();
             self.carry_start = self.at;
             return Ok(());
         }
         self.restarts += 1;
+        self.exact_from = 0;
         // Without a checkpoint the fold starts over: block 0 resets every stage.
         if let Some(k) = cp {
             for (i, s) in self.inst.iter_mut().zip(&self.checkpoints[&k]) {
@@ -1872,7 +1921,10 @@ impl Fold {
         self.blocks += 1;
         self.at = v + n as u64;
         let boundary = v / STAGE_CHECKPOINT_EVERY != self.at / STAGE_CHECKPOINT_EVERY;
-        if (boundary || Some(self.at) == chain.wrap) && !self.checkpoints.contains_key(&self.at) {
+        if (boundary || Some(self.at) == chain.wrap)
+            && self.at >= self.exact_from
+            && !self.checkpoints.contains_key(&self.at)
+        {
             // Sized before copying: a checkpoint that can't fit (with the seam's) is
             // skipped; a seek then runs from an earlier one, still exact.
             let need = self.inst.iter().map(|i| i.state_bytes()).sum();
@@ -2026,7 +2078,7 @@ impl Soundtrack {
         if late(mode) {
             return Ok(false);
         }
-        fold.seek(lo_v)?;
+        fold.seek(chain, lo_v)?;
         while fold.at < hi_v {
             if late(mode) {
                 return Ok(false);

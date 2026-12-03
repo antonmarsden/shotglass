@@ -1,18 +1,23 @@
 ;; A latency test module (#200): a pure delay of 100 frames that says so with
 ;; sg_latency_frames, so the engine's compensation makes its output its input, exactly.
-;; 100 isn't a multiple of the 128-frame block. tests/films/stages/fx/lag.wasm is this
+;; 100 isn't a multiple of the 128-frame block. Its output forgets everything before the
+;; last 100 frames, so it promises a tail of exactly that (sg_tail_seconds = 100 / rate). tests/films/stages/fx/lag.wasm is this
 ;; file assembled (a unit test keeps the two in step).
 ;;
-;; State at dsp = 0:  0 write position (i32)   4 line L (100 f32)   404 line R: 804 bytes.
+;; State at dsp = 0:  0 write position (i32)   4 line L (100 f32)   404 line R
+;;                    804 rate (i32): 808 bytes.
 (module
   (memory (export "memory") 1)
 
   (func (export "getNumInputs") (param i32) (result i32) i32.const 2)
   (func (export "getNumOutputs") (param i32) (result i32) i32.const 2)
   (func (export "sg_latency_frames") (param i32) (result i32) i32.const 100)
+  (func (export "sg_tail_seconds") (param $dsp i32) (result f32)
+    (f32.div (f32.const 100) (f32.convert_i32_s (i32.load offset=804 (local.get $dsp)))))
 
   (func (export "init") (param $dsp i32) (param $rate i32)
-    (memory.fill (local.get $dsp) (i32.const 0) (i32.const 804)))
+    (memory.fill (local.get $dsp) (i32.const 0) (i32.const 804))
+    (i32.store offset=804 (local.get $dsp) (local.get $rate)))
 
   (func (export "setParamValue") (param $dsp i32) (param $index i32) (param $v f32))
 

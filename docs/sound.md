@@ -129,6 +129,13 @@ sidechain = "sfx"                       # the music drops while effects play
   stays in step with the picture and with every other bus; a later stage's side-chain is
   delayed by the latency of the stages before it. Past the end the stages read silence
   (a loop film: the next period), so the last samples come out too.
+- **Tail:** a module whose output depends only on its last T seconds of input (a
+  delay, an FIR filter, a look-ahead window) may export `sg_tail_seconds(dsp) -> f32`
+  (0 to 60). It's a promise: started from `init` at any block, its output T seconds on
+  is exactly what it would have been. When every stage on a place promises, a seek far
+  from a checkpoint starts the sum of their tails back instead of from the start. A
+  reverb or IIR filter never quite forgets, so it shouldn't export it (a wrong promise
+  makes seeks sound different).
 - **Loop films:** stages run one warm-up period before the first play, like
   `loop = "warm"` buffers, so a reverb tail rings over the seam into the first play too.
 - A module may only import maths functions (`sinf`, `expf`, `powf`, …) and has 16 MiB

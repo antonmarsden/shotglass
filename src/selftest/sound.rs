@@ -1295,6 +1295,75 @@ pub(super) fn sound_stages_latency(gl: &Gl, dir: &Path) -> Result<String> {
     Ok(notes.join("; "))
 }
 
+/// Tails (`sg_tail_seconds`, #200): the lag promises its output forgets all but the
+/// last 100 frames. With every stage on the master promising, a seek with no checkpoint
+/// (budget 0) starts from `init` a tail back: a few blocks per seek, not a replay from
+/// the start, and the same samples as a straight run. Two lags need both tails (a chain
+/// sums them). A stage without a promise (the echo) keeps the old path.
+pub(super) fn sound_stages_tail(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    sound_fixture(dir)?;
+    write_lag(dir)?;
+    write_echo(dir)?;
+    let lag = |id: &str| {
+        format!("\n[[sound.stage]]\nid = \"{id}\"\nmodule = \"fx/lag.wasm\"\non = \"master\"\n")
+    };
+    let echo = "\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = \"master\"\n";
+    let chunk = 7919;
+    let mut per_seek = 0;
+    for (what, stages, promised) in [
+        ("two lags", format!("{}{}", lag("l1"), lag("l2")), true),
+        ("a lag and an echo", format!("{}{echo}", lag("l1")), false),
+    ] {
+        let m = movie(dir, &format!("{SOUND_MOVIE}{stages}"))?;
+        let straight = render_sound(gl, &m, chunk)?;
+        let mut r = Renderer::new(gl.clone())?;
+        let mut st = Soundtrack::with_chunk(chunk);
+        st.set_stage_checkpoint_budget(0);
+        st.set_movie(&mut r, &m, 48000)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let n = st.total_chunks();
+        for c in [n - 3, 3, n / 2, 0, n - 1, n - 2] {
+            let before = st.stage_blocks();
+            let got = st.chunk(&mut r, c).map_err(|e| anyhow!(e))?;
+            let want = &straight[c * chunk * 2..(c * chunk * 2 + got.len()).min(straight.len())];
+            if let Some(i) = first_unequal(&got, want) {
+                sound_mismatch(
+                    gl,
+                    &mut notes,
+                    format!(
+                        "{what}: seeking to chunk {c} differs from the straight run at {:.4}s",
+                        (c * chunk + i / 2) as f32 / 48000.0
+                    ),
+                )?;
+            }
+            let ran = st.stage_blocks() - before;
+            if promised {
+                // The chunk, the latency (2 × 100) and the tails (2 × ≤ 101), in blocks.
+                let most = (chunk + 200 + 202).div_ceil(crate::stage::BLOCK) + 3;
+                if ran > most {
+                    bail!("{what}: seeking to chunk {c} ran {ran} blocks, more than {most}");
+                }
+                per_seek = per_seek.max(ran);
+            }
+        }
+        let cold = st.stage_cold_starts();
+        match (promised, cold) {
+            (true, 0) => bail!("{what}: no seek started a tail back"),
+            (false, k) if k > 0 => bail!("{what}: {k} cold starts without every stage's promise"),
+            _ => {}
+        }
+        if st.stage_checkpoint_bytes() != 0 {
+            bail!("{what}: checkpoints under a budget of 0");
+        }
+    }
+    notes.insert(0, format!("at most {per_seek} blocks per seek"));
+    Ok(notes.join("; "))
+}
+
 fn write_duck(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir.join("fx"))?;
     std::fs::write(dir.join("fx/duck.wasm"), DUCK_WASM)?;
