@@ -744,6 +744,11 @@ impl Soundtrack {
         self.folds
             .retain(|on, f| stages.get(on).is_some_and(|c| c.out_key == f.key));
         self.folds.extend(fresh);
+        // A job for another version is retired: its receiver goes, so the worker's
+        // answer (fold, output or error) is dropped there, and the current fold runs
+        // at once, blocking or streaming, instead of waiting for it.
+        self.away
+            .retain(|on, a| stages.get(on).is_some_and(|c| c.out_key == a.job.out_key));
         for f in self.folds.values_mut() {
             f.set_budget(share);
         }

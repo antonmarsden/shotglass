@@ -1559,6 +1559,9 @@ pub(super) fn sound_stages_worker(gl: &Gl, dir: &Path) -> Result<String> {
     send(&mut st, &mut r, 3)?;
     st.set_movie(&mut r, &m2, 48000)
         .map_err(|e| anyhow!("{e:?}"))?;
+    if st.stage_jobs_away() != 0 {
+        bail!("a superseded job still holds its place after a reload");
+    }
     st.finish_stage_jobs().map_err(|e| anyhow!(e))?;
     let mut after = vec![];
     st.render_all(&mut r, |d| after.extend_from_slice(d))
