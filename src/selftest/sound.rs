@@ -1144,10 +1144,15 @@ duration = 0.1
             fresh.stage_blocks()
         );
     }
-    let later = Instant::now() + std::time::Duration::from_secs(5);
-    let done = fresh
-        .stream(&mut r2, &[0], 4, later)
-        .map_err(|e| anyhow!(e))?;
+    // With time left the fold goes to the worker; the chunk comes back a pass later.
+    let mut done = vec![];
+    let start = Instant::now();
+    while done.is_empty() && start.elapsed().as_secs() < 20 {
+        let later = Instant::now() + std::time::Duration::from_secs(5);
+        done = fresh
+            .stream(&mut r2, &[0], 4, later)
+            .map_err(|e| anyhow!(e))?;
+    }
     if done.len() != 1 || fresh.stage_blocks() != 4096 / 128 {
         bail!(
             "with time left, streaming ran {} blocks and finished {} chunk(s)",
@@ -1438,14 +1443,17 @@ pub(super) fn sound_stages_tail(gl: &Gl, dir: &Path) -> Result<String> {
         .map_err(|e| anyhow!("{e:?}"))?;
     st.set_stage_block_limit(Some(20));
     let start = Instant::now();
-    while st.stage_blocks() == 0 {
+    // Stream until the first job is out (its input ready), then let it come back
+    // without starting another: the fold stops 20 blocks into the warm-up.
+    while st.stage_jobs_away() == 0 {
         if start.elapsed().as_secs() > 20 {
-            bail!("streaming chunk 20 never ran a stage block");
+            bail!("streaming chunk 20 never sent the fold to the worker");
         }
         let deadline = Instant::now() + std::time::Duration::from_secs(1);
         st.stream(&mut r, &[20], 4, deadline)
             .map_err(|e| anyhow!(e))?;
     }
+    st.finish_stage_jobs().map_err(|e| anyhow!(e))?;
     if st.stage_cold_starts() != 1 || st.stage_blocks() > 20 {
         bail!(
             "the interrupted seek: {} cold starts, {} blocks (want 1 and at most 20)",
@@ -1469,6 +1477,144 @@ pub(super) fn sound_stages_tail(gl: &Gl, dir: &Path) -> Result<String> {
         }
     }
     notes.insert(0, format!("at most {per_seek} blocks per seek"));
+    Ok(notes.join("; "))
+}
+
+/// Streaming folds on a worker (#200): a stream pass sends the fold out and the main
+/// thread runs no stage block; the chunk comes back a pass later, equal to the blocking
+/// render. A reload while a job is out: to a changed stage, the returning fold is
+/// dropped (its key is stale) and the new version renders as a fresh soundtrack does;
+/// to the same film, the fold comes home and goes on.
+pub(super) fn sound_stages_worker(gl: &Gl, dir: &Path) -> Result<String> {
+    if !cfg!(feature = "sound-stages") {
+        return Ok("skipped: built without the sound-stages feature".into());
+    }
+    let mut notes = vec![];
+    sound_fixture(dir)?;
+    write_echo(dir)?;
+    let echo = |feedback: f32| {
+        format!(
+            "{SOUND_MOVIE}\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/echo.wasm\"\non = \"master\"\nparams = {{ feedback = {feedback} }}\n"
+        )
+    };
+    let (m1, m2) = (movie(dir, &echo(0.5))?, movie(dir, &echo(0.9))?);
+    let chunk = 7919;
+    let want1 = render_sound(gl, &m1, chunk)?;
+    let want2 = render_sound(gl, &m2, chunk)?;
+    let mut r = Renderer::new(gl.clone())?;
+    let mut st = Soundtrack::with_chunk(chunk);
+    st.set_movie(&mut r, &m1, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    // Out to the worker: the pass that sends it runs no block here.
+    let send = |st: &mut Soundtrack, r: &mut Renderer, c: usize| -> Result<()> {
+        let start = Instant::now();
+        while st.stage_jobs_away() == 0 {
+            if start.elapsed().as_secs() > 20 {
+                bail!("chunk {c}'s fold never went to the worker");
+            }
+            let before = st.stage_main_blocks();
+            let deadline = Instant::now() + std::time::Duration::from_secs(1);
+            st.stream(r, &[c], 4, deadline).map_err(|e| anyhow!(e))?;
+            if st.stage_main_blocks() != before {
+                bail!("a stream pass ran stage blocks on the main thread");
+            }
+        }
+        Ok(())
+    };
+    let compare =
+        |what: &str, got: &[f32], want: &[f32], notes: &mut Vec<String>| match first_unequal(
+            got, want,
+        ) {
+            Some(i) => sound_mismatch(
+                gl,
+                notes,
+                format!("{what} differs at {:.4}s", (i / 2) as f32 / 48000.0),
+            ),
+            None => Ok(()),
+        };
+    send(&mut st, &mut r, 0)?;
+    // Streamed to the end, equal to the blocking render.
+    let mut got = vec![None; st.total_chunks()];
+    let start = Instant::now();
+    while got.iter().any(|g| g.is_none()) {
+        if start.elapsed().as_secs() > 60 {
+            bail!("streaming never finished");
+        }
+        let wanted: Vec<usize> = (0..got.len()).filter(|&c| got[c].is_none()).collect();
+        let deadline = Instant::now() + std::time::Duration::from_millis(4);
+        for (c, d) in st
+            .stream(&mut r, &wanted, 4, deadline)
+            .map_err(|e| anyhow!(e))?
+        {
+            got[c] = Some(d);
+        }
+        if st.stage_main_blocks() != 0 {
+            bail!("streaming ran stage blocks on the main thread");
+        }
+    }
+    let streamed: Vec<f32> = got.into_iter().flat_map(|d| d.unwrap().to_vec()).collect();
+    compare("streamed on the worker", &streamed, &want1, &mut notes)?;
+    // A reload to a changed stage while a job is out.
+    st.evict(0..0);
+    send(&mut st, &mut r, 3)?;
+    st.set_movie(&mut r, &m2, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    if st.stage_jobs_away() != 0 {
+        bail!("a superseded job still holds its place after a reload");
+    }
+    st.finish_stage_jobs().map_err(|e| anyhow!(e))?;
+    let mut after = vec![];
+    st.render_all(&mut r, |d| after.extend_from_slice(d))
+        .map_err(|e| anyhow!(e))?;
+    compare(
+        "after a reload while a job was out",
+        &after,
+        &want2,
+        &mut notes,
+    )?;
+    // A reload to the same film while a job is out: the fold comes home and goes on.
+    st.evict(0..0);
+    send(&mut st, &mut r, 5)?;
+    st.set_movie(&mut r, &m2, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    st.finish_stage_jobs().map_err(|e| anyhow!(e))?;
+    let blocks = st.stage_blocks();
+    let d = st.chunk(&mut r, 5).map_err(|e| anyhow!(e))?;
+    compare(
+        "chunk 5 after a same-film reload",
+        &d,
+        &want2[5 * chunk * 2..5 * chunk * 2 + d.len()],
+        &mut notes,
+    )?;
+    if blocks == 0 {
+        bail!("the fold that was out didn't come home after a reload to the same film");
+    }
+    // A → B → A while A's fold is out: B's fold (another module) must not stand in
+    // for A's.
+    write_lag(dir)?;
+    let lag = movie(
+        dir,
+        &format!(
+            "{SOUND_MOVIE}\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/lag.wasm\"\non = \"master\"\n"
+        ),
+    )?;
+    st.evict(0..0);
+    send(&mut st, &mut r, 7)?;
+    st.set_movie(&mut r, &lag, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    st.set_movie(&mut r, &m2, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    st.finish_stage_jobs().map_err(|e| anyhow!(e))?;
+    let mut back = vec![];
+    st.render_all(&mut r, |d| back.extend_from_slice(d))
+        .map_err(|e| anyhow!(e))?;
+    compare(
+        "after reloads A → B → A while A's job was out",
+        &back,
+        &want2,
+        &mut notes,
+    )?;
+    notes.insert(0, "the fold streams on the worker".into());
     Ok(notes.join("; "))
 }
 
