@@ -1586,6 +1586,31 @@ pub(super) fn sound_stages_worker(gl: &Gl, dir: &Path) -> Result<String> {
     if blocks == 0 {
         bail!("the fold that was out didn't come home after a reload to the same film");
     }
+    // A → B → A while A's fold is out: B's fold (another module) must not stand in
+    // for A's.
+    write_lag(dir)?;
+    let lag = movie(
+        dir,
+        &format!(
+            "{SOUND_MOVIE}\n[[sound.stage]]\nid = \"e\"\nmodule = \"fx/lag.wasm\"\non = \"master\"\n"
+        ),
+    )?;
+    st.evict(0..0);
+    send(&mut st, &mut r, 7)?;
+    st.set_movie(&mut r, &lag, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    st.set_movie(&mut r, &m2, 48000)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    st.finish_stage_jobs().map_err(|e| anyhow!(e))?;
+    let mut back = vec![];
+    st.render_all(&mut r, |d| back.extend_from_slice(d))
+        .map_err(|e| anyhow!(e))?;
+    compare(
+        "after reloads A → B → A while A's job was out",
+        &back,
+        &want2,
+        &mut notes,
+    )?;
     notes.insert(0, "the fold streams on the worker".into());
     Ok(notes.join("; "))
 }

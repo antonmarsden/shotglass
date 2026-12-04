@@ -739,7 +739,10 @@ impl Soundtrack {
                 fresh.insert(on, Fold::new(chain, sr, share).map_err(stage_err)?);
             }
         }
-        self.folds.retain(|on, _| stages.contains_key(on));
+        // A resident fold for another version goes (A → B → A while A's fold is away:
+        // B's fold must not stand in for A's, which comes home when it returns).
+        self.folds
+            .retain(|on, f| stages.get(on).is_some_and(|c| c.out_key == f.key));
         self.folds.extend(fresh);
         for f in self.folds.values_mut() {
             f.set_budget(share);
@@ -881,8 +884,13 @@ impl Soundtrack {
     }
 
     /// Each fold's share of the checkpoint budget.
+    /// Counted by the plan's chains, so a fold away on a worker keeps its share.
     fn fold_budget(&self) -> usize {
-        let n = self.folds.len().max(1);
+        let n = self
+            .plan
+            .as_ref()
+            .map_or(self.folds.len(), |p| p.stages.len())
+            .max(1);
         self.stage_budget / n
     }
 
@@ -2270,21 +2278,25 @@ impl Soundtrack {
         }
         let input = inputs.remove(0);
         let mut fold = self.folds.remove(&on).unwrap();
-        let chain = chain.clone();
+        let worker_chain = chain.clone();
         let (tx, rx) = mpsc::channel();
         let (lo_v, hi_v) = (job.lo_v, job.hi_v);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("shotglass-stages".into())
             .spawn(move || {
                 let res = fold
-                    .run_job(&chain, lo_v, hi_v, start, end, &input, &inputs)
+                    .run_job(&worker_chain, lo_v, hi_v, start, end, &input, &inputs)
                     .map(|done| done.then(|| fold.take(lo_v, hi_v)));
                 if res.is_err() {
                     fold.valid = false;
                 }
                 let _ = tx.send((fold, res));
-            })
-            .map_err(|e| format!("starting the sound stage worker: {e}"))?;
+            });
+        if let Err(e) = spawned {
+            // The fold went with the closure: start over so the next request can retry.
+            self.restore_fold(on);
+            return Err(format!("starting the sound stage worker: {e}"));
+        }
         self.away.insert(
             on,
             Away {
@@ -2319,27 +2331,34 @@ impl Soundtrack {
                 }
             };
             let away = self.away.remove(&on).unwrap();
-            let Ok((mut fold, res)) = msg else {
-                first_err.get_or_insert(format!(
-                    "[[sound.stage]] on {}: the stage worker stopped",
-                    away.label
-                ));
-                continue;
-            };
             let current = self
                 .plan
                 .as_ref()
                 .and_then(|p| p.stages.get(&on))
                 .map(|c| c.out_key);
-            let home = current == Some(fold.key) && !self.folds.contains_key(&on);
+            // A superseded job's answer (an error included) concerns no current film.
+            let live = current == Some(away.job.out_key) && !self.folds.contains_key(&on);
+            let Ok((mut fold, res)) = msg else {
+                if live {
+                    // The fold went with the worker: start over so synthesis can retry.
+                    self.restore_fold(on);
+                    first_err.get_or_insert(format!(
+                        "[[sound.stage]] on {}: the stage worker stopped",
+                        away.label
+                    ));
+                }
+                continue;
+            };
+            let home = live && current == Some(fold.key);
             match res {
                 Ok(Some(d)) if home => {
                     self.finish_staged(on, &away.job, d);
                 }
                 Ok(_) => {}
-                Err(e) => {
+                Err(e) if home => {
                     first_err.get_or_insert(format!("[[sound.stage]] on {}: {e}", away.label));
                 }
+                Err(_) => {}
             }
             if home {
                 fold.set_budget(self.fold_budget());
@@ -2347,6 +2366,21 @@ impl Soundtrack {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// A fresh fold for `on`'s current chain, if it has none (a lost worker's fold).
+    fn restore_fold(&mut self, on: StageOn) {
+        if self.folds.contains_key(&on) || self.away.contains_key(&on) {
+            return;
+        }
+        let budget = self.fold_budget();
+        let Some(p) = self.plan.as_ref() else { return };
+        let Some(chain) = p.stages.get(&on) else {
+            return;
+        };
+        if let Ok(f) = Fold::new(chain, p.sr, budget) {
+            self.folds.insert(on, f);
+        }
     }
 
     /// Fold until `hi_v` (blocking synthesis; streaming sends the fold to a worker).
