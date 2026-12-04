@@ -2010,7 +2010,13 @@ duration = 0.5
     let plain2 = render_sound(gl, &film(1.25, false, "")?, crate::gfx::AUDIO_BLOCK)?;
     let (worst, raw) = (moved(&s1, &s2), moved(&plain, &plain2));
     if worst > 3.0 * raw + 1e-6 {
-        bail!("retiming the edit changed shot b's processed sound by up to {worst} (raw: {raw})");
+        sound_mismatch(
+            gl,
+            &mut notes,
+            format!(
+                "retiming the edit changed shot b's processed sound by up to {worst} (raw: {raw})"
+            ),
+        )?;
     }
 
     // The reset at b's 0.5 s cuts there, at film 0.5 + 0.5 s = sample 48000.
