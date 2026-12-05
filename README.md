@@ -58,6 +58,16 @@ assertions aborts `shotglass check` on valid shaders. Inside this repository,
 `.cargo/config.toml` sets it for you, but Cargo ignores that file when installing
 from crates.io.
 
+On Apple Silicon and other 64-bit ARM, the crates.io install fails while building the
+video decoder: rav1d 1.1.0 as published leaves out a header its arm64 assembly needs
+(this repository patches it, but Cargo ignores patches when installing from crates.io).
+Install from the repository instead, or leave video footage out:
+
+```sh
+CXXFLAGS=-DNDEBUG cargo install --git https://github.com/antonmarsden/shotglass shotglass
+CXXFLAGS=-DNDEBUG cargo install shotglass --no-default-features --features strict-glsl,webm,sound-stages
+```
+
 The [msdfgen core](https://github.com/Chlumsky/msdfgen) requires a C++14 compiler.
 In a clone, fetch the pinned sources with `git submodule update --init`.
 
