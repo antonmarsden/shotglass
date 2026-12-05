@@ -1309,7 +1309,7 @@ mod tests {
 
         let fz = Project::read(&a).unwrap();
         assert!(fz.frozen);
-        assert_eq!(fz.shotglass.as_deref(), Some("0.1"));
+        assert_eq!(fz.shotglass.as_deref(), Some("0.2"));
         let libs = a.join(LIBS_DIR);
         for f in [
             "kit/noise.glsl",

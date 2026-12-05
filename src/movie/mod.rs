@@ -1949,9 +1949,17 @@ impl Movie {
                 library::parse_req(r).is_ok_and(|r| older.iter().any(|v| *v < need && r.matches(v)))
             }
         };
+        // The pin to suggest: `need`, unless this engine is on a later breaking line
+        // (0.2 refuses "0.1.13"): then this engine's own "major.minor".
+        let have = library::contract();
+        let pin = if (have.major, have.minor) == (need.major, need.minor) {
+            need.to_string()
+        } else {
+            format!("{}.{}", have.major, have.minor)
+        };
         allows_old.then(|| {
             format!(
-                "this film uses {}; write shotglass = \"{need}\" in shotglass.toml so older \
+                "this film uses {}; write shotglass = \"{pin}\" in shotglass.toml so older \
                  shotglass versions ask for an upgrade instead of failing on an unknown field{}",
                 features.join(" and "),
                 self.shotglass

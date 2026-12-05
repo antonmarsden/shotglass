@@ -2254,8 +2254,8 @@ fn unused_textures_warn_and_contract_is_checked() {
     );
     let w = m.contract_warning().unwrap();
     assert!(w.contains("shotglass = \"0.2\""), "{w}");
-    let m = channels_film("shotglass = \"0.2\"\n", "", &["channels = [\"n.png\"]"]).unwrap();
-    assert!(m.contract_warning().unwrap().contains("it says \"0.1\""));
+    let m = channels_film("shotglass = \">=0.1\"\n", "", &["channels = [\"n.png\"]"]).unwrap();
+    assert!(m.contract_warning().unwrap().contains("it says \">=0.1\""));
     let m = channels_film("shotglass = \"0.2\"\n", "", &["channels = [\"n.png\"]"]).unwrap();
     assert_eq!(m.contract_warning(), None);
 }
@@ -2540,7 +2540,7 @@ fn loop_warm() {
     assert!(m.warnings.is_empty(), "{:?}", m.warnings);
     assert_eq!(m.contract_warning(), None);
     let m = fixture(
-        &format!("shotglass = \"0.2\"\nloop = \"warm\"\n{one}{buf}"),
+        &format!("shotglass = \">=0.1\"\nloop = \"warm\"\n{one}{buf}"),
         Path::new("."),
     )
     .unwrap();
@@ -2674,8 +2674,8 @@ fn loop_needs_contract_0_1_2() {
         w.contains("loop") && w.contains("shotglass = \"0.2\""),
         "{w}"
     );
-    let m = loop_film("shotglass = \"0.2\"", M).unwrap();
-    assert!(m.contract_warning().unwrap().contains("it says \"0.1.1\""));
+    let m = loop_film("shotglass = \">=0.1\"", M).unwrap();
+    assert!(m.contract_warning().unwrap().contains("it says \">=0.1\""));
     let m = loop_film("shotglass = \"0.2\"", M).unwrap();
     assert_eq!(m.contract_warning(), None);
 }
@@ -2854,7 +2854,7 @@ fn comp_buffers() {
     assert_eq!(m.contract_warning(), None);
     // An older contract is told about 0.1.10.
     let (_d, m) = comps_film(
-        "shotglass = \"0.2\"\n[comps]\nc = \"c.toml\"\n\
+        "shotglass = \">=0.1\"\n[comps]\nc = \"c.toml\"\n\
              [[shot]]\nid = \"s\"\ncomp = \"c\"\nduration = 1\n",
         &[("c.toml", C)],
     );
@@ -3081,8 +3081,8 @@ fn buffers_after_a_layer() {
             )
             .unwrap()
     };
-    assert!(c("0.1.10").contract_warning().unwrap().contains("0.1.11"));
-    assert_eq!(c("0.1.11").contract_warning(), None);
+    assert!(c(">=0.1").contract_warning().unwrap().contains("0.1.11"));
+    assert_eq!(c("0.2").contract_warning(), None);
     // In a comp: after names a comp layer.
     let (_d, m) = comps_film(
         "shotglass = \"0.2\"\n[comps]\nc = \"c.toml\"\n[[shot]]\nid = \"s\"\ncomp = \"c\"\nduration = 1\n",
@@ -3120,8 +3120,8 @@ fn buffers_need_contract_0_1_9() {
         )
         .unwrap()
     };
-    assert!(film("0.1.8").contract_warning().unwrap().contains("0.1.9"));
-    assert_eq!(film("0.1.9").contract_warning(), None);
+    assert!(film(">=0.1").contract_warning().unwrap().contains("0.1.9"));
+    assert_eq!(film("0.2").contract_warning(), None);
 }
 
 #[test]
@@ -3238,7 +3238,7 @@ fn blur_times_trail_the_frame_and_stop_at_hard_cuts() {
 #[test]
 fn subframes_need_their_contract_and_are_film_level() {
     let m = fixture(
-        &format!("shotglass = \"0.2\"\nsubframes = 4\nshutter = 180\n{M}"),
+        &format!("shotglass = \">=0.1\"\nsubframes = 4\nshutter = 180\n{M}"),
         Path::new("."),
     )
     .unwrap();
