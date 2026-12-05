@@ -53,6 +53,8 @@ centred and accumulated in linear light. Use a shotglass-kit release that says
 - `shotglass quality`: temporal metrics, `@prev_reference`, cuts skipped (#164).
 
 ### Fixed
+- wasmtime 51.0.0 → 51.0.1 for sound stages: 13 RustSec advisories (sandbox
+  escapes, host panics, fuel amplification) fixed upstream.
 - Frozen transitions draw the freeze with the transition start's sample state (#202, #203).
 - A footage failure in any shutter sample fails the frame (#201).
 

@@ -26,5 +26,9 @@ jobs:
           tool: cargo-audit@0.23.0
       - name: Fetch current RustSec advisory database
         run: git clone --depth 1 https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/rustsec-advisory-db"
+      # cargo-audit checks for yanked versions against the local crates.io index, which
+      # --no-fetch leaves empty on a fresh runner: fill it first.
+      - name: Fetch the crates.io index for the yanked check
+        run: cargo fetch --locked
       - name: Audit Cargo.lock
         run: cargo audit --file Cargo.lock --db "$RUNNER_TEMP/rustsec-advisory-db" --no-fetch
