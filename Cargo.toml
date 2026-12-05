@@ -11,6 +11,10 @@ categories = ["multimedia", "graphics", "command-line-utilities"]
 exclude = [
     "movies/*/stills",
     "*.wav",
+    # Golden references and CI files are for the repo's own tests, not the build;
+    # the files the binary embeds (selftest fixtures under tests/) stay.
+    "tests/golden",
+    ".github",
     # SVT-AV1's docs, tests and CI files aren't needed to build it.
     "vendor/SVT-AV1/Docs",
     "vendor/SVT-AV1/test",
