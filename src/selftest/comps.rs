@@ -44,7 +44,7 @@ pub(super) fn comps_render(gl: &Gl, dir: &Path) -> Result<String> {
             std::fs::read_to_string(dir.join("cb.glsl"))?
         ),
     )?;
-    crate::project::write_fixture(&alone_dir, &format!("shotglass = \"0.1.4\"\n{COMP_BODY}"))?;
+    crate::project::write_fixture(&alone_dir, &format!("shotglass = \"0.2\"\n{COMP_BODY}"))?;
     let alone = Movie::load(&alone_dir)?;
     // The film: the comp as a shot (the whole comp), then as a channel at its size and
     // shifted in time, and a loop comp that wraps.
@@ -70,7 +70,7 @@ pub(super) fn comps_render(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.7\"\n[comps]\nc = \"c.toml\"\n\
+        "shotglass = \"0.2\"\n[comps]\nc = \"c.toml\"\n\
          small = { file = \"clock.toml\", size = [40, 20] }\n\
          wrap = { file = \"clock.toml\", loop = true }\n\
          [[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=1.5\n\
@@ -137,7 +137,7 @@ pub(super) fn comps_render(gl: &Gl, dir: &Path) -> Result<String> {
     // Held outside its range: comp "small" read at 4 s shows its last frame (iTime 59/30).
     let m2 = movie(
         dir,
-        "shotglass = \"0.1.7\"\n[comps]\nsmall = { file = \"clock.toml\", size = [40, 20] }\n\
+        "shotglass = \"0.2\"\n[comps]\nsmall = { file = \"clock.toml\", size = [40, 20] }\n\
          [[shot]]\nid=\"r\"\nscene=\"read.glsl\"\nduration=1\nchannels = [{ source = \"@small\", time_offset = 4 }]\n",
     )?;
     let mut r2 = renderer(gl, &m2)?;
@@ -175,7 +175,7 @@ pub(super) fn mattes(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.7\"\n[comps]\nhalf = \"half.toml\"\n\
+        "shotglass = \"0.2\"\n[comps]\nhalf = \"half.toml\"\n\
          [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=7\n\
          [[layer]]\nid=\"m\"\nscene=\"m.glsl\"\nto=6\nopacity=0\n\
          [[layer]]\nid=\"alpha\"\nscene=\"red.glsl\"\nfrom=0\nto=1\nmatte={ source=\"@m\" }\n\
@@ -235,7 +235,7 @@ pub(super) fn comps_ready_and_fallback(gl: &Gl, dir: &Path) -> Result<String> {
             ),
         ],
     )?;
-    let toml = "shotglass = \"0.1.7\"\n[comps]\ninner = \"in.toml\"\n\
+    let toml = "shotglass = \"0.2\"\n[comps]\ninner = \"in.toml\"\n\
                 [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
                 [[shot]]\nid=\"b\"\ncomp=\"inner\"\nduration=1\n";
     let m = movie(dir, toml)?;
@@ -296,7 +296,7 @@ pub(super) fn comps_footage(gl: &Gl, dir: &Path) -> Result<String> {
     // The comp shot starts the comp half a second in: comp frame = film frame + 15.
     let m = movie(
         dir,
-        "shotglass = \"0.1.7\"\nfps = 30\n[comps]\nft = \"ft.toml\"\n\
+        "shotglass = \"0.2\"\nfps = 30\n[comps]\nft = \"ft.toml\"\n\
          [[shot]]\nid=\"a\"\ncomp=\"ft\"\nduration=2\ntime_offset=0.5\n",
     )?;
     let cm = &m.comps[0].movie;
@@ -350,7 +350,7 @@ pub(super) fn comps_footage(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.7\"\nfps = 30\n[comps]\nft = \"ft.toml\"\nouter = \"outer.toml\"\n\
+        "shotglass = \"0.2\"\nfps = 30\n[comps]\nft = \"ft.toml\"\nouter = \"outer.toml\"\n\
          [[shot]]\nid=\"a\"\ncomp=\"outer\"\nduration=2\n",
     )?;
     let cm = &m.comps[0].movie;
@@ -396,7 +396,7 @@ pub(super) fn comps_removed_free(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.7\"\n[comps]\ninner = \"in.toml\"\n\
+        "shotglass = \"0.2\"\n[comps]\ninner = \"in.toml\"\n\
          [[shot]]\nid=\"a\"\ncomp=\"inner\"\nduration=1\n",
     )?;
     let mut r = renderer(gl, &m)?;
@@ -407,7 +407,7 @@ pub(super) fn comps_removed_free(gl: &Gl, dir: &Path) -> Result<String> {
     }
     let m2 = movie(
         dir,
-        "shotglass = \"0.1.7\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n",
+        "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n",
     )?;
     r.set_movie(&m2).map_err(|e| anyhow!("{e:?}"))?;
     let live = texs
@@ -447,7 +447,7 @@ pub(super) fn comps_freeze(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.7\"\nfps = 30\n[comps]\nc = \"c.toml\"\n\
+        "shotglass = \"0.2\"\nfps = 30\n[comps]\nc = \"c.toml\"\n\
          [[shot]]\nid=\"a\"\nscene=\"a.glsl\"\nduration=2\nchannels = [\"@c\"]\n\
          [[shot]]\nid=\"b\"\nscene=\"b.glsl\"\nduration=2\n\
          transition = { type = \"hold.glsl\", duration = 1.0, freeze = true }\n",
@@ -489,7 +489,7 @@ pub(super) fn comps_freeze(gl: &Gl, dir: &Path) -> Result<String> {
         let m = movie(
             dir,
             &format!(
-                "shotglass = \"0.1.7\"\nfps = 10\nsubframes = 4\nshutter = {shutter}\n\
+                "shotglass = \"0.2\"\nfps = 10\nsubframes = 4\nshutter = {shutter}\n\
                  [comps]\np = \"p.toml\"\n\
                  [[shot]]\nid=\"a\"\ncomp=\"p\"\nduration=1.1\n\
                  [[shot]]\nid=\"b\"\nscene=\"b.glsl\"\nduration=1\n\

@@ -1,7 +1,7 @@
 # Versioning
 
 shotglass has one version number, the crate version in `Cargo.toml`. It is also the
-**engine contract** version (`library::CONTRACT`): a project's `shotglass = "0.1"` in
+**engine contract** version (`library::CONTRACT`): a project's `shotglass = "0.2"` in
 `shotglass.toml` and a library's `requires_shotglass` are semver ranges checked against
 it, and a film is refused when the range doesn't match. Changes are recorded in
 [CHANGELOG.md](../CHANGELOG.md).

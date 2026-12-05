@@ -21,7 +21,7 @@ pub(super) fn layers_compose(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.4\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=4\n\
+        "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=4\n\
          [[layer]]\nid=\"half\"\nscene=\"half.glsl\"\nfrom=0.5\nto=1.5\nopacity=0.5\n\
          [[layer]]\nid=\"invert\"\nscene=\"invert.glsl\"\nfrom=1.0\nto=2.0\nchannels=[\"\", \"\", \"\", \"@input\"]\n\
          [[layer]]\nid=\"fade\"\nscene=\"fade.glsl\"\nfrom=2.0\nto=4.0\nfade=[1.0, 1.0]\n",
@@ -68,7 +68,7 @@ pub(super) fn layers_ready_and_fallback(gl: &Gl, dir: &Path) -> Result<String> {
             ),
         ],
     )?;
-    let toml = "shotglass = \"0.1.4\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n\
+    let toml = "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n\
                 [[layer]]\nid=\"left\"\nscene=\"l.glsl\"\n";
     let m = movie(dir, toml)?;
     let want = {
@@ -127,7 +127,7 @@ pub(super) fn layers_scale(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.4\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
+        "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
          [[layer]]\nid=\"fixed\"\nscene=\"res.glsl\"\nscale=0.5\n\
          [[layer]]\nid=\"auto\"\nscene=\"res2.glsl\"\n",
     )?;
@@ -182,7 +182,7 @@ pub(super) fn layers_blend_and_refs(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.5\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=5\n\
+        "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=5\n\
          [[layer]]\nid=\"mul\"\nscene=\"green.glsl\"\nto=1.0\nblend=\"fx/multiply.glsl\"\n\
          [[layer]]\nid=\"half\"\nscene=\"green.glsl\"\nfrom=1.0\nto=2.0\nopacity=0.5\nblend=\"fx/multiply.glsl\"\n\
          [[layer]]\nid=\"white\"\nscene=\"white.glsl\"\nfrom=2.0\nto=3.0\n\
@@ -250,7 +250,7 @@ pub(super) fn layers_hidden(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.5\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
+        "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
          [[layer]]\nid=\"red\"\nscene=\"red.glsl\"\n\
          [[layer]]\nid=\"copy\"\nscene=\"copy.glsl\"\nchannels=[\"@red\"]\n",
     )?;

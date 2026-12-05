@@ -23,7 +23,7 @@ pub(super) fn channel_binding(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.1\"\n[textures]\nquad = { file = \"t/quad.png\", filter = \"nearest\" }\n\
+        "shotglass = \"0.2\"\n[textures]\nquad = { file = \"t/quad.png\", filter = \"nearest\" }\n\
          [[shot]]\nid=\"up\"\nscene=\"s.glsl\"\nduration=1\n\
          channels = [\"quad\", \"\", { file = \"t/magenta.png\", filter = \"nearest\" }]\n\
          [[shot]]\nid=\"down\"\nscene=\"s.glsl\"\nduration=1\n\
@@ -219,7 +219,7 @@ pub(super) fn channels_high(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.3\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
+        "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
          channels = [\"\", \"\", \"\", \"\", { file = \"t/magenta.png\", filter = \"nearest\" }, \"\", \"\", \
          { file = \"t/quad.png\", filter = \"nearest\" }]\n",
     )?;

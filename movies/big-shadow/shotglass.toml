@@ -1,5 +1,5 @@
 # Big Shadow is a project of its own: the engine contract and the libraries it uses.
-shotglass = "0.1"
+shotglass = "0.2"
 
 # The film's own shared GLSL, in lib/. Nothing is fetched, so the demo and the golden
 # tests that render it never depend on anything outside this repo.

@@ -16,8 +16,7 @@ hit = { file = "audio/hit.wav" }
 
 Names are GLSL identifiers. Paths are relative to the film folder (library files come later).
 The random-access pack holds up to 256 files and 32 Mi sample frames in all
-(about 11 minutes at 48 kHz). A film with audio files needs
-`shotglass = "0.1.13"` in `shotglass.toml`.
+(about 11 minutes at 48 kHz). Audio files arrived in shotglass 0.1.13.
 
 Formats, all patent-free and royalty-free:
 

@@ -7,8 +7,8 @@ What a shot can bind to `iChannel0..7`: images, image sequences (footage) and la
 ## Textures
 
 A shot can bind up to eight PNG or JPEG images (or [text blocks](#text)) to
-`iChannel0..7`; Shadertoy has four, so pasted code uses 0–3 (needs
-`shotglass = "0.1.1"` in `shotglass.toml`, and `"0.1.3"` for channels 4–7):
+`iChannel0..7`; Shadertoy has four, so pasted code uses 0–3 (since
+shotglass 0.1.1; channels 4–7 since 0.1.3):
 
 ```toml
 channels = ["noise"]            # film-wide default for shots without their own (before any table)
@@ -91,7 +91,7 @@ out looks too dark.
 
 An image sequence is a channel whose picture changes with time: one PNG or JPEG per
 frame, from Blender or another renderer, a matte, or a shotglass `export --format png`
-(needs `shotglass = "0.1.6"`). Write the frame number as one run of `#` in the file name:
+(since shotglass 0.1.6). Write the frame number as one run of `#` in the file name:
 
 ```toml
 [textures]
@@ -156,7 +156,7 @@ channels = [{ texture = "fog", in = 4.0, speed = 0.5 }, "matte"]
 
 ### Video
 
-A video channel plays a clip (needs `shotglass = "0.1.12"`): **AV1 in WebM**, decoded
+A video channel plays a clip (since shotglass 0.1.12): **AV1 in WebM**, decoded
 by shotglass itself (rav1d, the Rust port of dav1d), with the timing options above.
 Its rate is the clip's own (`fps` reinterprets it, as for a sequence: a 23.976 clip
 played as 24).
@@ -207,7 +207,7 @@ channels = ["plate", { texture = "surf", speed = 0.5 }]
 ## Text
 
 Text is a texture: name fonts in `[fonts]` and text blocks in `[texts]`, and bind a block
-to a channel like an image (needs `shotglass = "0.1.3"`):
+to a channel like an image (since shotglass 0.1.3):
 
 ```toml
 # Google Fonts families, added with `shotglass fonts add` (see "Getting fonts")
@@ -270,7 +270,7 @@ Changing the words or the style makes a new texture and never recompiles a shade
 
 A block texture is one picture. For type that moves letter by letter, rolls for
 hundreds of lines, or shows timed subtitles, make the text a **glyph run** with
-`glyphs = true` (needs `shotglass = "0.1.8"`). It becomes two textures:
+`glyphs = true` (since shotglass 0.1.8). It becomes two textures:
 
 - **the atlas** (bind the text's name, or `{ text = "credits", part = "atlas" }`): every
   distinct glyph once, as a multi-channel signed distance field (MTSDF). The median of

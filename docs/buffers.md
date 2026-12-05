@@ -1,7 +1,7 @@
 # Feedback buffers
 
 State kept from one frame to the next: trails, echo, accumulation, reaction-diffusion,
-cellular automata, simple fluids. Needs `shotglass = "0.1.9"`.
+cellular automata, simple fluids. Since shotglass 0.1.9.
 
 [README](../README.md) · [Movies](movies.md) · [Channels](channels.md) · [Layers and blends](layers.md) · [Feedback buffers](buffers.md) · [Linear HDR](hdr.md) · [Motion blur](motion-blur.md) · [Sound](sound.md) · [Audio files](audio-files.md) · [Loop films](loop-films.md) · [The player](player.md) · [Player control channel](control.md) · [Projects and libraries](libraries.md) · [Testing GLSL and quality metrics](testing-and-quality.md) · [Command line and export](cli.md) · [Testing shotglass](testing.md)
 
@@ -177,7 +177,7 @@ reference images from another.
 
 ## Buffers in comps
 
-A [comp](layers.md#comps) file may have `[[buffer]]`s too (needs `shotglass = "0.1.10"`).
+A [comp](layers.md#comps) file may have `[[buffer]]`s too (since shotglass 0.1.10).
 They work as in a film, inside the comp: they step after the comp's shots and before
 its layers, `@picture` is the comp's picture track, the comp's layers read them, and
 spans, resets and seconds are comp-local:
@@ -224,7 +224,7 @@ channels = ["@input", "@trail"]
 ## Seamless loops: `loop = "warm"`
 
 In a [loop film](loop-films.md) frame 0 is a reset, so a trail is empty at the seam and
-the loop shows a jump. `loop = "warm"` (needs `shotglass = "0.1.10"`) carries the state
+the loop shows a jump. `loop = "warm"` (since shotglass 0.1.10) carries the state
 over the seam instead:
 
 ```toml
@@ -253,7 +253,7 @@ loop = "warm"
 
 ## Buffers in the layer stack: `after`
 
-`after = "<layer>"` (needs `shotglass = "0.1.11"`) makes a buffer step right after that
+`after = "<layer>"` (since shotglass 0.1.11) makes a buffer step right after that
 layer is composited instead of before every layer. It can then read the picture so far,
 layers included: temporal smear or denoise of the finished picture (titles and grade
 included), or trails of one layer without wrapping it in a comp:

@@ -26,7 +26,7 @@ project of its own; that file names the engine contract and the
 [libraries](libraries.md#libraries) it uses:
 
 ```toml
-shotglass = "0.1"             # optional: the engine contract the film was made for
+shotglass = "0.2"             # optional: the engine contract the film was made for
 [libraries]
 transitions = { source = "https://github.com/antonmarsden/shotglass-kit", subdir = "transitions" }
 ```

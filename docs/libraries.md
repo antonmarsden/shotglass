@@ -16,7 +16,7 @@ For several films that share code, put `shotglass.toml` in the folder above them
 
 ```
 my-films/
-├── shotglass.toml          shotglass = "0.1", [libraries] for every film
+├── shotglass.toml          shotglass = "0.2", [libraries] for every film
 ├── shotglass.lock          one lock: every film uses the same pins
 ├── shotglass.local.toml    uncommitted overrides, e.g. a local kit checkout
 ├── lib/                    library.toml, …: GLSL shared by the films
@@ -26,7 +26,7 @@ my-films/
 
 ```toml
 # my-films/shotglass.toml
-shotglass = "0.1"
+shotglass = "0.2"
 [libraries]
 kit   = { source = "https://github.com/antonmarsden/shotglass-kit", subdir = "core" }
 films = { path = "lib" }    # relative to the project folder
@@ -52,7 +52,7 @@ doesn't change how a finished film looks or sounds.
 
 ```toml
 # shotglass.toml
-shotglass = "0.1"        # engine contract the films need; other engines refuse with a clear message
+shotglass = "0.2"        # engine contract the films need; other engines refuse with a clear message
 
 [libraries]
 kit  = { version = "0.4", source = "https://github.com/antonmarsden/shotglass-kit", subdir = "core" }
@@ -97,7 +97,7 @@ Each library root has one:
 ```toml
 name = "shotglass-kit/core"        # canonical name
 version = "0.4.2"
-requires_shotglass = "0.1"         # engine contract it needs (optional)
+requires_shotglass = "0.2"         # engine contract it needs (optional)
 licences = ["MIT"]                 # SPDX identifiers
 glsl = 430                         # optional: needs more than the GLSL 3.30 baseline (410 or 430)
 

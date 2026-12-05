@@ -90,7 +90,7 @@ pub(super) fn footage_mapping(gl: &Gl, dir: &Path) -> Result<String> {
     // layer from 1.3 s (film frame 39), whose clock is its own.
     let m = movie(
         dir,
-        "shotglass = \"0.1.6\"\nfps = 30\n[textures]\nseq = { frames = \"f/s_##.png\", fps = 24 }\n\
+        "shotglass = \"0.2\"\nfps = 30\n[textures]\nseq = { frames = \"f/s_##.png\", fps = 24 }\n\
          [[shot]]\nid=\"lead\"\nscene=\"s.glsl\"\nduration=0.5\n\
          [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=3\n\
          channels = [\"seq\", { texture = \"seq\", in = 0.25, speed = 0.5 }, \
@@ -292,7 +292,7 @@ pub(super) fn footage_buffer_prefetch(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.9\"\nfps = 30\n\
+        "shotglass = \"0.2\"\nfps = 30\n\
          [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
          [[buffer]]\nid=\"fb\"\nscene=\"copy.glsl\"\nsize=[4, 2]\nformat=\"rgba8\"\n\
          channels = [{ frames = \"f/a_##.png\" }]\n\

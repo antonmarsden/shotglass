@@ -13,8 +13,15 @@ without tags, so the dates are those of the bump.
 
 ## [Unreleased]
 
-Contract changes since 0.1.13 that were made without a version bump. Because some are
-breaking, the next release should be **0.2.0** (see the policy).
+## [0.2.0] - 2026-12-05
+
+The first breaking contract change: films and libraries that say `shotglass = "0.1"` /
+`requires_shotglass = "0.1…"` are refused by 0.2 (and 0.2 films by 0.1 engines).
+
+**Upgrading a film:** set `shotglass = "0.2"` in `shotglass.toml`, replace
+`iSubframeJitter` (below), and re-check motion-blurred shots, whose shutter is now
+centred and accumulated in linear light. Use a shotglass-kit release that says
+`requires_shotglass = "0.2"`.
 
 ### Breaking
 - `iSubframeJitter` removed; use `iSubframeLens` / `iSubframePixel` (#193, #187).
@@ -46,6 +53,8 @@ breaking, the next release should be **0.2.0** (see the policy).
 - `shotglass quality`: temporal metrics, `@prev_reference`, cuts skipped (#164).
 
 ### Fixed
+- wasmtime 51.0.0 → 51.0.1 for sound stages: 13 RustSec advisories (sandbox
+  escapes, host panics, fuel amplification) fixed upstream.
 - Frozen transitions draw the freeze with the transition start's sample state (#202, #203).
 - A footage failure in any shutter sample fails the frame (#201).
 
