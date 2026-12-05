@@ -37,7 +37,7 @@ pub(super) fn quality_clicks(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.4\"\nfps = 30\n[sound]\nmusic = \"music.glsl\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=25\n",
+        "shotglass = \"0.2\"\nfps = 30\n[sound]\nmusic = \"music.glsl\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=25\n",
     )?;
     strict_metrics(&m)?;
     let cfg = crate::quality::Config::of_film(&m)?.ok_or_else(|| anyhow!("no quality.toml"))?;
@@ -116,7 +116,7 @@ true_peak = { max = -21 }
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.4\"
+        "shotglass = \"0.2\"
 fps = 30
 [sound]
 music = \"music.glsl\"
@@ -211,7 +211,7 @@ over = { max = 1 }
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.4\"
+        "shotglass = \"0.2\"
 fps = 30
 [[shot]]
 id=\"a\"
@@ -318,7 +318,7 @@ pub(super) fn quality_metrics(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.4\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n",
+        "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n",
     )?;
     strict_metrics(&m)?;
     let cfg = crate::quality::Config::of_film(&m)?.ok_or_else(|| anyhow!("no quality.toml"))?;
@@ -400,7 +400,7 @@ pub(super) fn glsl_tests(gl: &Gl, dir: &Path) -> Result<String> {
         &[
             (
                 "shotglass.toml",
-                "shotglass = \"0.1\"\n[libraries]\nfx = { path = \"lib\" }\n",
+                "shotglass = \"0.2\"\n[libraries]\nfx = { path = \"lib\" }\n",
             ),
             (
                 "lib/library.toml",
@@ -522,7 +522,7 @@ pub(super) fn metric_tests(gl: &Gl, dir: &Path) -> Result<String> {
         &[
             (
                 "shotglass.toml",
-                "shotglass = \"0.1\"\n[libraries]\nq = { path = \"lib\" }\n",
+                "shotglass = \"0.2\"\n[libraries]\nq = { path = \"lib\" }\n",
             ),
             (
                 "lib/library.toml",
@@ -671,7 +671,7 @@ pub(super) fn quality_temporal_alias(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let m = movie(
         dir,
-        "shotglass = \"0.1.4\"\nfps = 30\n[[shot]]\nid=\"a\"\nscene=\"point.glsl\"\nduration=1\n\
+        "shotglass = \"0.2\"\nfps = 30\n[[shot]]\nid=\"a\"\nscene=\"point.glsl\"\nduration=1\n\
          [[shot]]\nid=\"b\"\nscene=\"cover.glsl\"\nduration=1\n",
     )?;
     strict_metrics(&m)?;

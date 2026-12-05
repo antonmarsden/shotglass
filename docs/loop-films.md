@@ -8,8 +8,7 @@ Films that play forever (`loop = true`), Shadertoy-style, with a seamless pictur
 
 `loop = true` makes the film play forever, like a Shadertoy: for screensavers,
 installations or visuals behind music. The whole film repeats, and its duration is
-the period. A single-shot film is the simplest loop. Needs `shotglass = "0.1.2"` in
-`shotglass.toml`.
+the period. A single-shot film is the simplest loop. Since shotglass 0.1.2.
 
 ```toml
 loop = true

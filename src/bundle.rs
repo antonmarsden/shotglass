@@ -1253,7 +1253,7 @@ mod tests {
             &[
                 (
                     project::PROJECT_FILE,
-                    "shotglass = \"0.1\"\n[libraries]\n\
+                    "shotglass = \"0.2\"\n[libraries]\n\
                      kit = { version = \"0.4\", source = \"https://example.com/kit\", subdir = \"core\" }\n\
                      films = { path = \"lib\" }\n\
                      peer = { path = \"peer\" }\n",

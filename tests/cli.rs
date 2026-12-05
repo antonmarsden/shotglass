@@ -68,7 +68,7 @@ fn strict_counts_every_kind_of_warning() {
         dir.join("fonts/sans.ttf"),
     )
     .unwrap();
-    std::fs::write(dir.join("shotglass.toml"), "shotglass = \"0.1.8\"\n").unwrap();
+    std::fs::write(dir.join("shotglass.toml"), "shotglass = \"0.2\"\n").unwrap();
     std::fs::write(
         dir.join("subs.srt"),
         "1\n00:00:00,000 --> 00:00:01,000\n<b>bold</b>\n",

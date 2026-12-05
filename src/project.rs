@@ -65,7 +65,7 @@ impl Project {
             .and_then(|t| t.get("shotglass").cloned())
         {
             Some(toml::Value::String(v)) => library::check_engine(&v)?,
-            Some(_) => bail!("shotglass must be a version string, e.g. shotglass = \"0.1\""),
+            Some(_) => bail!("shotglass must be a version string, e.g. shotglass = \"0.2\""),
             None => {}
         }
         let f: ProjectFile = toml::from_str(text)?;
@@ -264,12 +264,12 @@ mod tests {
     #[test]
     fn fixtures_split_into_project_and_movie() {
         let (p, m) = split_fixture(
-            "shotglass = \"0.1\"\ntitle = \"x\"\n[libraries]\nkit = { path = \"k\" }\n\
+            "shotglass = \"0.2\"\ntitle = \"x\"\n[libraries]\nkit = { path = \"k\" }\n\
              [libraries.fx]\npath = \"f\"\n[[shot]]\nid = \"a\"\n",
         );
         assert_eq!(
             p,
-            "shotglass = \"0.1\"\n[libraries]\nkit = { path = \"k\" }\n[libraries.fx]\npath = \"f\"\n"
+            "shotglass = \"0.2\"\n[libraries]\nkit = { path = \"k\" }\n[libraries.fx]\npath = \"f\"\n"
         );
         assert_eq!(m, "title = \"x\"\n[[shot]]\nid = \"a\"\n");
     }

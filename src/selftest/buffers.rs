@@ -54,7 +54,7 @@ pub(super) fn buffer_film(dir: &Path, hist_chan: &str) -> Result<Movie> {
     movie(
         dir,
         &format!(
-            "shotglass = \"0.1.9\"\n\
+            "shotglass = \"0.2\"\n\
              [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
              [[shot]]\nid=\"b\"\nscene=\"s.glsl\"\nduration=1\n\
              [[buffer]]\nid=\"acc\"\nscene=\"acc.glsl\"\ninit=\"seed.glsl\"\nsize=[40, 24]\n\
@@ -123,7 +123,7 @@ pub(super) fn buffers_warm_loop(gl: &Gl, dir: &Path) -> Result<String> {
         // 24 fps: the seam (frame 30) isn't on the once-a-second checkpoint grid.
         movie(
             &d,
-            &format!("shotglass = \"0.1.10\"\nfps = 24\n{head}\n{shots}{WARM_BODY}"),
+            &format!("shotglass = \"0.2\"\nfps = 24\n{head}\n{shots}{WARM_BODY}"),
         )
     };
     let one = "[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1.25\n";
@@ -296,10 +296,7 @@ pub(super) fn buffers_in_comps(gl: &Gl, dir: &Path) -> Result<String> {
     // The comp's content as a film of its own: the reference for comp-local frames.
     let alone_dir = dir.join("alone");
     files(&alone_dir)?;
-    let alone = movie(
-        &alone_dir,
-        &format!("shotglass = \"0.1.10\"\n{COMP_BUF_BODY}"),
-    )?;
+    let alone = movie(&alone_dir, &format!("shotglass = \"0.2\"\n{COMP_BUF_BODY}"))?;
     let mut a = renderer(gl, &alone)?;
     let want: Vec<Frame> = (0..60)
         .map(|n| buf_frame(&mut a, &alone, n, 1.0))
@@ -312,7 +309,7 @@ pub(super) fn buffers_in_comps(gl: &Gl, dir: &Path) -> Result<String> {
     files(&shot_dir)?;
     let film = movie(
         &shot_dir,
-        "shotglass = \"0.1.10\"\n[comps]\nc = \"c.toml\"\n\
+        "shotglass = \"0.2\"\n[comps]\nc = \"c.toml\"\n\
          [[shot]]\nid=\"s\"\ncomp=\"c\"\ntime_offset=0.5\nduration=2.5\n",
     )?;
     let comp_frame = |n: u64| (n + 15).min(59) as usize;
@@ -387,7 +384,7 @@ pub(super) fn buffers_in_comps(gl: &Gl, dir: &Path) -> Result<String> {
     files(&loop_dir)?;
     let lfilm = movie(
         &loop_dir,
-        "shotglass = \"0.1.10\"\n[comps]\nc = { file = \"c.toml\", loop = true }\n\
+        "shotglass = \"0.2\"\n[comps]\nc = { file = \"c.toml\", loop = true }\n\
          [[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=3\n",
     )?;
     let mut l = renderer(gl, &lfilm)?;
@@ -406,7 +403,7 @@ pub(super) fn buffers_in_comps(gl: &Gl, dir: &Path) -> Result<String> {
     files(&read_dir)?;
     let rfilm = movie(
         &read_dir,
-        "shotglass = \"0.1.10\"\n[comps]\nc = \"c.toml\"\n\
+        "shotglass = \"0.2\"\n[comps]\nc = \"c.toml\"\n\
          [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n\
          [[buffer]]\nid=\"fb\"\nscene=\"acc.glsl\"\nsize=[32, 20]\nformat=\"rgba32f\"\n\
          channels=[\"@prev\", \"@c\", \"t.png\"]\n\
@@ -474,7 +471,7 @@ pub(super) fn buffers_in_comps(gl: &Gl, dir: &Path) -> Result<String> {
     files(&mid_dir)?;
     let mid = movie(
         &mid_dir,
-        "shotglass = \"0.1.10\"\n[comps]\nc = \"c.toml\"\n\
+        "shotglass = \"0.2\"\n[comps]\nc = \"c.toml\"\n\
          [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=1\n\
          [[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=2\n",
     )?;
@@ -515,7 +512,7 @@ pub(super) fn buffers_in_comps(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let sfilm = movie(
         &size_dir,
-        "shotglass = \"0.1.10\"\n[comps]\nc = \"c.toml\"\n\
+        "shotglass = \"0.2\"\n[comps]\nc = \"c.toml\"\n\
          [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n\
          [[buffer]]\nid=\"fb\"\nscene=\"acc.glsl\"\nsize=[32, 20]\nformat=\"rgba32f\"\n\
          channels=[\"@prev\", \"@c\", \"t.png\"]\n\
@@ -894,7 +891,7 @@ pub(super) fn buffers_history(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let im = movie(
         &idir,
-        "shotglass = \"0.1.9\"
+        "shotglass = \"0.2\"
 [[shot]]
 id=\"a\"
 scene=\"s.glsl\"
@@ -938,7 +935,7 @@ channels=[\"@sim\"]
     )?;
     let p = movie(
         &pdir,
-        "shotglass = \"0.1.9\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n\
+        "shotglass = \"0.2\"\n[[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n\
          [[buffer]]\nid=\"h\"\nscene=\"copy.glsl\"\nhistory=2\nchannels=[\"@picture\"]\n\
          [[layer]]\nid=\"l\"\nscene=\"copy.glsl\"\nchannels=[{ source = \"@h\", frame = -2 }]\n",
     )?;
@@ -1363,7 +1360,7 @@ pub(super) fn stack_files(d: &Path) -> Result<()> {
 pub(super) fn with_cp_movie(dir: &Path, body: &str) -> Result<Movie> {
     let d = dir.join("copy");
     stack_files(&d)?;
-    movie(&d, &format!("shotglass = \"0.1.11\"\n{body}"))
+    movie(&d, &format!("shotglass = \"0.2\"\n{body}"))
 }
 
 /// `buffers_after_layer`'s warm-loop part: a stack that doesn't read film time (shot
@@ -1381,7 +1378,7 @@ pub(super) fn buffers_after_layer(gl: &Gl, dir: &Path) -> Result<String> {
     let film = |sub: &str, top: &str| -> Result<Movie> {
         let d = dir.join(sub);
         stack_files(&d)?;
-        movie(&d, &format!("shotglass = \"0.1.11\"\n{STACK_BODY}{top}"))
+        movie(&d, &format!("shotglass = \"0.2\"\n{STACK_BODY}{top}"))
     };
     let show =
         "[[layer]]\nid=\"show\"\nscene=\"show.glsl\"\nscale=1\nchannels=[\"@stk\", \"@input\"]\n";
@@ -1510,7 +1507,7 @@ pub(super) fn buffers_after_layer(gl: &Gl, dir: &Path) -> Result<String> {
     let dp = dir.join("plain");
     stack_files(&dp)?;
     let with = with_cp_movie(dir, &with_cp)?;
-    let plain = movie(&dp, &format!("shotglass = \"0.1.11\"\n{base}"))?;
+    let plain = movie(&dp, &format!("shotglass = \"0.2\"\n{base}"))?;
     if with.buffers[0].is_pure() {
         bail!("cp's composite reads buffer state: it can't be pure");
     }
@@ -1541,12 +1538,9 @@ pub(super) fn buffers_after_layer(gl: &Gl, dir: &Path) -> Result<String> {
     stack_files(&dp)?;
     let with = movie(
         &dw,
-        &format!("shotglass = \"0.1.11\"\n{base}{cl}{}", top("@cl")),
+        &format!("shotglass = \"0.2\"\n{base}{cl}{}", top("@cl")),
     )?;
-    let plain = movie(
-        &dp,
-        &format!("shotglass = \"0.1.11\"\n{base}{}", top("@lo")),
-    )?;
+    let plain = movie(&dp, &format!("shotglass = \"0.2\"\n{base}{}", top("@lo")))?;
     let (mut a, mut b) = (renderer(gl, &with)?, renderer(gl, &plain)?);
     for n in [0, 20, 40] {
         expect_fold(
@@ -1589,7 +1583,7 @@ pub(super) fn buffers_after_layer(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let sm = movie(
         &ds,
-        &format!("shotglass = \"0.1.11\"\n{base}{seen}{}", top("@seen")),
+        &format!("shotglass = \"0.2\"\n{base}{seen}{}", top("@seen")),
     )?;
     let mut sr = renderer(gl, &sm)?;
     for (n, bound) in [
@@ -1615,7 +1609,7 @@ pub(super) fn buffers_after_layer(gl: &Gl, dir: &Path) -> Result<String> {
     write(&dc, &[("c.toml", &format!("{STACK_BODY}{show}"))])?;
     let cm = movie(
         &dc,
-        "shotglass = \"0.1.11\"\n[comps]\nc = \"c.toml\"\n\
+        "shotglass = \"0.2\"\n[comps]\nc = \"c.toml\"\n\
          [[shot]]\nid=\"s\"\ncomp=\"c\"\nduration=2\n",
     )?;
     let mut cr = renderer(gl, &cm)?;
@@ -1647,7 +1641,7 @@ pub(super) fn buffers_after_layer(gl: &Gl, dir: &Path) -> Result<String> {
         )?;
         movie(
             &d,
-            &format!("shotglass = \"0.1.11\"\n{head}\n{shots}{WARM_STACK}"),
+            &format!("shotglass = \"0.2\"\n{head}\n{shots}{WARM_STACK}"),
         )
     };
     let warm = warm_film(

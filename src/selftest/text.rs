@@ -27,7 +27,7 @@ pub(super) fn text_textures(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let toml = |words: &str| {
         format!(
-            "shotglass = \"0.1.3\"\n[fonts]\nsans = {{ file = \"fonts/sans.ttf\", licence = \"OFL-1.1\" }}\n\
+            "shotglass = \"0.2\"\n[fonts]\nsans = {{ file = \"fonts/sans.ttf\", licence = \"OFL-1.1\" }}\n\
              [texts]\ntitle = {{ text = \"{words}\", font = \"sans\", size = 120, sdf_spread = 6 }}\n\
              [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\nchannels = [\"title\", \"t/grey.png\"]\n"
         )
@@ -127,7 +127,7 @@ pub(super) fn glyph_runs(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let toml = |words: &str| {
         format!(
-            "shotglass = \"0.1.8\"\n[fonts]\nsans = {{ file = \"fonts/sans.ttf\", licence = \"OFL-1.1\" }}\n\
+            "shotglass = \"0.2\"\n[fonts]\nsans = {{ file = \"fonts/sans.ttf\", licence = \"OFL-1.1\" }}\n\
              [texts]\nrun = {{ text = \"{words}\", font = \"sans\", size = 40, glyphs = true }}\n\
              [[shot]]\nid=\"a\"\nscene=\"s.glsl\"\nduration=2\n\
              channels = [\"run\", {{ text = \"run\", part = \"glyphs\" }}]\n"

@@ -7,7 +7,7 @@ Layers over spans of the film, their opacity and scale, blend modes, reading oth
 ## Layers
 
 Layers sit above the shots: a title over a span that crosses cuts and dissolves, a logo
-for the whole film, a grade or grain over everything (needs `shotglass = "0.1.4"`).
+for the whole film, a grade or grain over everything (since shotglass 0.1.4).
 A layer is a scene shader like a shot's, drawn over everything below it while it's
 active, bottom to top in file order:
 
@@ -59,8 +59,8 @@ uniforms.uExposure = { keys = [[0, -2.0], [3, 0.0]] }
 
 ### Blend modes and reading other layers
 
-A layer is composited with source-over unless it names a **blend pass** (needs
-`shotglass = "0.1.5"`). Blend passes come from libraries or film files, like
+A layer is composited with source-over unless it names a **blend pass** (since
+shotglass 0.1.5). Blend passes come from libraries or film files, like
 transitions:
 
 ```toml
@@ -118,8 +118,8 @@ A [feedback buffer](buffers.md#buffers-in-the-layer-stack-after) can step betwee
 ## Comps
 
 A **comp** is a sequence inside the film: shots, transitions and layers of its own,
-rendered to a picture that a shot, a layer, a channel or a matte uses (needs
-`shotglass = "0.1.7"`). Declare comps in `movie.toml`; each lives in its own file:
+rendered to a picture that a shot, a layer, a channel or a matte uses (since
+shotglass 0.1.7). Declare comps in `movie.toml`; each lives in its own file:
 
 ```toml
 [comps]
@@ -171,8 +171,8 @@ inside a comp keeps that item's last working version.
 
 ## Mattes
 
-A **matte** cuts a layer out by another pass's alpha or brightness (needs
-`shotglass = "0.1.7"`):
+A **matte** cuts a layer out by another pass's alpha or brightness (since
+shotglass 0.1.7):
 
 ```toml
 [[layer]]

@@ -1014,7 +1014,7 @@ pub(super) fn gl_object_churn(gl: &Gl, dir: &Path) -> Result<String> {
     )?;
     let comp = movie(
         &cdir,
-        "shotglass = \"0.1.10\"
+        "shotglass = \"0.2\"
 [comps]
 c = \"c.toml\"
          [[shot]]
@@ -1030,7 +1030,7 @@ duration=2
     )?;
     let plain = movie(
         &pdir,
-        "shotglass = \"0.1.9\"
+        "shotglass = \"0.2\"
 [[shot]]
 id=\"a\"
 scene=\"s.glsl\"
